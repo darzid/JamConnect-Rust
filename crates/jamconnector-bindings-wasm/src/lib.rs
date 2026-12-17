@@ -44,6 +44,55 @@ pub fn render_qr_svg(payload: &str) -> Result<String, JsValue> {
     render_qr_svg_str(payload).map_err(|e| JsValue::from_str(&e))
 }
 
+/// Decode a QR code directly from an RGBA8 pixel buffer (such as Canvas `ImageData.data`).
+///
+/// Prefers JamConnect signaling payloads (`JC1:` / `JA1:`) if multiple QR codes appear in the
+/// frame, otherwise returns the first decoded UTF-8 string.
+pub fn decode_qr_rgba_bytes(rgba: &[u8], width: u32, height: u32) -> Option<String> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let w = usize::try_from(width).ok()?;
+    let h = usize::try_from(height).ok()?;
+    let expected_len = w.checked_mul(h)?.checked_mul(4)?;
+    if rgba.len() < expected_len {
+        return None;
+    }
+
+    let mut prepared = rqrr::PreparedImage::prepare_from_greyscale(w, h, |x, y| {
+        let idx = (y * w + x) * 4;
+        let r = u32::from(rgba[idx]);
+        let g = u32::from(rgba[idx + 1]);
+        let b = u32::from(rgba[idx + 2]);
+        ((77 * r + 150 * g + 29 * b) >> 8) as u8
+    });
+
+    let grids = prepared.detect_grids();
+    let mut first_decoded: Option<String> = None;
+    for grid in grids {
+        if let Ok((_meta, content)) = grid.decode()
+            && !content.is_empty()
+        {
+            if content.starts_with("JC1:") || content.starts_with("JA1:") {
+                return Some(content);
+            }
+            if first_decoded.is_none() {
+                first_decoded = Some(content);
+            }
+        }
+    }
+    first_decoded
+}
+
+/// Exported JS helper to decode a QR code from a Canvas RGBA8 `Uint8Array` frame.
+///
+/// Used as the built-in WASM fallback decoder in Firefox and Safari when native
+/// `BarcodeDetector` is unavailable.
+#[wasm_bindgen(js_name = decodeQrRgba)]
+pub fn decode_qr_rgba(rgba: &[u8], width: u32, height: u32) -> Option<String> {
+    decode_qr_rgba_bytes(rgba, width, height)
+}
+
 /// Return the `JamConnector` build version string (SemVer) embedded at compile time.
 #[wasm_bindgen(js_name = getVersion)]
 pub fn get_version() -> String {
@@ -987,5 +1036,81 @@ a=candidate:1 1 udp 2122260223 192.168.1.42 54321 typ host\r\n";
     #[test]
     fn get_version_matches_core_version() {
         assert_eq!(get_version(), jamconnector_core::JAMCONNECTOR_VERSION);
+    }
+
+    fn render_qr_to_rgba_moderate_lighting(payload: &str, module_px: usize) -> (Vec<u8>, u32, u32) {
+        let code = QrCode::with_error_correction_level(payload.as_bytes(), EcLevel::L)
+            .expect("encode QR Level L");
+        let modules = code.width();
+        let quiet = 4usize;
+        let side = (modules + quiet * 2) * module_px;
+        // Simulate moderate indoor lighting (reduced contrast, warm background tint).
+        let bg = [208u8, 204, 196, 255];
+        let fg = [48u8, 52, 58, 255];
+        let mut rgba = vec![0u8; side * side * 4];
+        for y in 0..side {
+            let my = y / module_px;
+            for x in 0..side {
+                let mx = x / module_px;
+                let is_dark = mx >= quiet
+                    && my >= quiet
+                    && mx < quiet + modules
+                    && my < quiet + modules
+                    && code[(mx - quiet, my - quiet)] == qrcode::Color::Dark;
+                let px = if is_dark { fg } else { bg };
+                let idx = (y * side + x) * 4;
+                rgba[idx..idx + 4].copy_from_slice(&px);
+            }
+        }
+        (rgba, side as u32, side as u32)
+    }
+
+    #[test]
+    fn decode_qr_rgba_round_trips_real_jc1_and_ja1_level_l_payloads_fast() {
+        let offer_sdp = "\
+v=0\r\n\
+m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n\
+a=ice-ufrag:ufrg1234\r\n\
+a=ice-pwd:superSecretIcePassword12345678\r\n\
+a=fingerprint:sha-256 AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:10:20:30:40:50:60:70:80:90:A0:B0:C0:D0:E0:F0:01\r\n\
+a=setup:actpass\r\n\
+a=candidate:1 1 udp 2122260223 192.168.1.42 54321 typ host\r\n\
+a=candidate:2 1 udp 1686052607 203.0.113.9 41234 typ srflx raddr 192.168.1.42 rport 54321\r\n";
+
+        let answer_sdp = "\
+v=0\r\n\
+m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n\
+a=ice-ufrag:answ5678\r\n\
+a=ice-pwd:answerSecretIcePassword98765432\r\n\
+a=fingerprint:sha-256 11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:01:02:03:04:05:06:07:08:09:0A:0B:0C:0D:0E:0F:10\r\n\
+a=setup:active\r\n\
+a=candidate:1 1 udp 2122260223 192.168.1.99 61234 typ host\r\n";
+
+        for (sdp, kind, prefix) in [
+            (offer_sdp, CompactSdpKind::Offer, "JC1:"),
+            (answer_sdp, CompactSdpKind::Answer, "JA1:"),
+        ] {
+            let payload = compress_sdp_to_qr(sdp, kind).expect("compress SDP");
+            assert!(payload.starts_with(prefix));
+            assert!(payload.len() <= 600);
+
+            let (rgba, width, height) = render_qr_to_rgba_moderate_lighting(&payload, 4);
+            let started = std::time::Instant::now();
+            let decoded = decode_qr_rgba_bytes(&rgba, width, height);
+            let elapsed = started.elapsed();
+
+            assert_eq!(decoded.as_deref(), Some(payload.as_str()));
+            assert!(
+                elapsed < std::time::Duration::from_secs(1),
+                "QR decode took {elapsed:?}, expected < 1s"
+            );
+        }
+    }
+
+    #[test]
+    fn decode_qr_rgba_rejects_invalid_and_blank_frames_safely() {
+        assert_eq!(decode_qr_rgba_bytes(&[], 0, 0), None);
+        assert_eq!(decode_qr_rgba_bytes(&[255; 12], 4, 4), None);
+        assert_eq!(decode_qr_rgba_bytes(&[240; 64 * 64 * 4], 64, 64), None);
     }
 }

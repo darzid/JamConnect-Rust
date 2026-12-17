@@ -219,12 +219,22 @@ export interface JamConnectorConstructor {
 }
 
 /**
+ * Low-level RGBA8 QR frame decoder (e.g., Rust/WASM `decodeQrRgba` powered by `rqrr`).
+ */
+export type RgbaQrDecoder = (
+  rgba: Uint8Array,
+  width: number,
+  height: number,
+) => string | null | undefined;
+
+/**
  * High-level API returned by `initJamConnector()` after initializing the WASM module.
  */
 export interface JamConnectorWasmModule {
   JamConnector: JamConnectorConstructor;
   getVersion(): string;
   renderQrSvg(payload: string): string;
+  decodeQrRgba?: RgbaQrDecoder;
 }
 
 /**
@@ -238,7 +248,7 @@ export interface InitJamConnectorOptions {
 }
 
 /**
- * Optional pluggable QR frame decoder (e.g., jsQR or a WASM QR decoder) for browsers
- * that do not expose the native `BarcodeDetector` API.
+ * Optional pluggable QR frame decoder (e.g., built-in WASM `rqrr` decoder or custom decoder)
+ * for browsers that do not expose the native `BarcodeDetector` API.
  */
 export type QrFrameDecoder = (video: HTMLVideoElement) => Promise<string | null> | string | null;
