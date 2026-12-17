@@ -425,9 +425,10 @@ FodyWeavers.xsd
 # Official VS Code C# Dev Kit Extension exclusion
 #*.lscache
 
-# Rust / Cargo
+# Rust / Cargo / WASM build outputs
 /target/
 **/*.rs.bk
+/clients/web/pkg/
 
 # Secrets, local env files, and signing keys (store as environment secrets, never in repo)
 .env

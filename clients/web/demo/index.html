@@ -1,0 +1,547 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>JamConnect Rust/WASM Studio Demo</title>
+  <style>
+    :root {
+      --bg: #090d16;
+      --surface: #111827;
+      --surface-alt: #0b1120;
+      --border: #1f2937;
+      --border-hi: #334155;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --accent: #10b981;
+      --accent-hover: #34d399;
+      --amber: #f59e0b;
+      --sky: #38bdf8;
+      --danger: #f43f5e;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background: radial-gradient(circle at top, #132038 0%, var(--bg) 55%);
+      color: var(--text);
+      font-family: var(--mono);
+      line-height: 1.45;
+      padding: 20px;
+    }
+
+    .app {
+      max-width: 1120px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      background: var(--surface);
+      border: 1px solid var(--border-hi);
+      border-radius: 14px;
+      padding: 14px 18px;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .status-dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 999px;
+      background: #64748b;
+    }
+    .status-dot.online { background: var(--accent); box-shadow: 0 0 10px var(--accent); }
+    .status-dot.pending { background: var(--amber); }
+
+    h1 {
+      margin: 0;
+      font-size: 16px;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+    }
+
+    .subtitle {
+      font-size: 11px;
+      color: var(--muted);
+    }
+
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+      gap: 16px;
+    }
+
+    .panel {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .panel-title {
+      margin: 0;
+      font-size: 12px;
+      letter-spacing: 0.1em;
+      text-transform: uppercase;
+      color: var(--sky);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+
+    .row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      flex: 1;
+      min-width: 140px;
+    }
+
+    label {
+      font-size: 11px;
+      color: var(--muted);
+      text-transform: uppercase;
+    }
+
+    input[type="text"],
+    input[type="number"],
+    select,
+    textarea {
+      width: 100%;
+      background: var(--surface-alt);
+      color: var(--text);
+      border: 1px solid var(--border-hi);
+      border-radius: 8px;
+      padding: 8px 10px;
+      font-family: var(--mono);
+      font-size: 12px;
+    }
+
+    textarea { resize: vertical; }
+
+    button {
+      background: var(--accent);
+      color: #020617;
+      border: none;
+      border-radius: 8px;
+      padding: 8px 14px;
+      font-family: var(--mono);
+      font-size: 12px;
+      font-weight: 700;
+      cursor: pointer;
+      transition: transform 0.05s ease, opacity 0.15s ease;
+    }
+
+    button:hover:not(:disabled) { background: var(--accent-hover); }
+    button:active:not(:disabled) { transform: scale(0.98); }
+    button:disabled { opacity: 0.35; cursor: not-allowed; }
+
+    button.secondary { background: #1e293b; color: var(--text); border: 1px solid var(--border-hi); }
+    button.secondary:hover:not(:disabled) { background: #334155; }
+    button.danger { background: var(--danger); color: #fff; }
+    button.amber { background: var(--amber); color: #020617; }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 4px 9px;
+      border-radius: 999px;
+      background: var(--surface-alt);
+      border: 1px solid var(--border-hi);
+      font-size: 11px;
+      color: var(--text);
+    }
+
+    .banner {
+      background: #451a03;
+      border: 1px solid #b45309;
+      color: #fde68a;
+      border-radius: 10px;
+      padding: 12px 14px;
+      font-size: 12px;
+    }
+
+    .banner code {
+      background: rgba(0, 0, 0, 0.35);
+      padding: 2px 6px;
+      border-radius: 4px;
+    }
+
+    .error-box {
+      background: #4c0519;
+      border: 1px solid #9f1239;
+      color: #fda4af;
+      border-radius: 8px;
+      padding: 8px 10px;
+      font-size: 12px;
+    }
+
+    .led-display {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 12px;
+      background: #020617;
+      border: 1px solid var(--border-hi);
+      border-radius: 10px;
+      padding: 12px 16px;
+    }
+
+    .led-clock {
+      font-size: 28px;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      color: var(--accent);
+    }
+
+    .qr-wrap {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      align-items: flex-start;
+    }
+
+    .qr-box {
+      background: #ffffff;
+      padding: 10px;
+      border-radius: 10px;
+      min-width: 220px;
+      min-height: 220px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .qr-box svg {
+      width: 200px;
+      height: 200px;
+      display: block;
+    }
+
+    .steps-grid {
+      display: grid;
+      grid-template-columns: repeat(16, minmax(0, 1fr));
+      gap: 6px;
+    }
+
+    @media (max-width: 720px) {
+      .steps-grid { grid-template-columns: repeat(8, minmax(0, 1fr)); }
+    }
+
+    .step-btn {
+      padding: 10px 4px;
+      background: var(--surface-alt);
+      color: var(--muted);
+      border: 1px solid var(--border-hi);
+      border-radius: 8px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 4px;
+      font-size: 10px;
+    }
+
+    .step-btn.active {
+      background: #064e3b;
+      border-color: var(--accent);
+      color: #ecfdf5;
+    }
+
+    .step-btn.playhead {
+      outline: 2px solid var(--amber);
+      outline-offset: 1px;
+    }
+
+    .pads-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(76px, 1fr));
+      gap: 8px;
+    }
+
+    .pad-btn {
+      padding: 14px 8px;
+      background: #172554;
+      color: #dbeafe;
+      border: 1px solid #1d4ed8;
+    }
+
+    .pad-btn:hover:not(:disabled) {
+      background: #1d4ed8;
+      color: #ffffff;
+    }
+
+    .peer-card {
+      background: var(--surface-alt);
+      border: 1px solid var(--border-hi);
+      border-radius: 10px;
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .perm-list {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      font-size: 11px;
+    }
+
+    .perm-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      color: var(--text);
+      text-transform: none;
+      cursor: pointer;
+    }
+
+    .log-box {
+      background: #020617;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px;
+      height: 170px;
+      overflow-y: auto;
+      font-size: 11px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .log-entry { color: var(--muted); word-break: break-word; }
+    .log-entry.highlight { color: var(--accent); }
+    .log-entry.error { color: #fda4af; }
+
+    video.qr-video {
+      width: 100%;
+      max-width: 280px;
+      border-radius: 10px;
+      border: 1px solid var(--border-hi);
+    }
+
+    [hidden] { display: none !important; }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <header>
+      <div class="brand">
+        <span id="status-dot" class="status-dot"></span>
+        <div>
+          <h1>JamConnect · Rust/WASM Demo</h1>
+          <div id="status-text" class="subtitle">Offline — pick Host or Guest below (open two tabs to test side-by-side)</div>
+        </div>
+      </div>
+      <div class="row">
+        <span id="sync-badge" class="badge">Sync: --</span>
+        <button id="mute-btn" class="secondary" type="button">Audio: ON</button>
+        <button id="disconnect-btn" class="danger" type="button" hidden>Disconnect</button>
+      </div>
+    </header>
+
+    <div id="wasm-missing-banner" class="banner" hidden>
+      <strong>WASM package not built yet.</strong> Run
+      <code>npm run build:wasm</code> inside <code>clients/web</code> (requires
+      <code>wasm-pack</code>), then reload this page via <code>npm run serve:demo</code>.
+      The local Web Audio 303/909 synth &amp; step pads still work standalone right now!
+    </div>
+
+    <div id="error-box" class="error-box" hidden></div>
+
+    <!-- Session Setup & Serverless QR Handshake -->
+    <div class="grid-2">
+      <section class="panel">
+        <h2 class="panel-title">
+          <span>1. Session &amp; Instrument</span>
+          <span id="role-badge" class="badge">Idle</span>
+        </h2>
+        <div class="row">
+          <div class="field">
+            <label for="display-name-input">Display Name</label>
+            <input id="display-name-input" type="text" value="Studio Tab" maxlength="64" />
+          </div>
+          <div class="field">
+            <label for="app-profile-select">Instrument App</label>
+            <select id="app-profile-select">
+              <option value="jam303">Acid 303 Bass (jam303.pattern.v1)</option>
+              <option value="jam909">909 Drum Machine (jam909.pattern.v1)</option>
+            </select>
+          </div>
+        </div>
+        <div class="row">
+          <button id="start-host-btn" type="button">Start as Host</button>
+          <button id="start-guest-btn" class="secondary" type="button">Join as Guest</button>
+        </div>
+
+        <!-- Serverless QR / Text-Blob Signaling -->
+        <div id="host-signaling" hidden>
+          <div class="row">
+            <button id="create-invite-btn" class="amber" type="button">Create Invite QR (JC1:)</button>
+          </div>
+          <div id="host-qr-wrap" class="qr-wrap" hidden>
+            <div id="host-qr-box" class="qr-box"></div>
+            <div class="field">
+              <label for="host-invite-out">Share Invite Payload (JC1:)</label>
+              <textarea id="host-invite-out" rows="4" readonly></textarea>
+              <div class="row">
+                <button id="copy-invite-btn" class="secondary" type="button">Copy Invite</button>
+              </div>
+              <label for="host-answer-in">Paste or Scan Guest Answer (JA1:)</label>
+              <textarea id="host-answer-in" rows="3" placeholder="Paste JA1:... from Guest"></textarea>
+              <div class="row">
+                <button id="complete-handshake-btn" type="button">Complete Handshake</button>
+                <button id="host-scan-btn" class="secondary" type="button">Scan Answer QR</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div id="guest-signaling" hidden>
+          <div class="field">
+            <label for="guest-invite-in">Paste or Scan Host Invite (JC1:)</label>
+            <textarea id="guest-invite-in" rows="3" placeholder="Paste JC1:... from Host"></textarea>
+            <div class="row">
+              <button id="accept-invite-btn" type="button">Accept Invite</button>
+              <button id="guest-scan-btn" class="secondary" type="button">Scan Invite QR</button>
+            </div>
+          </div>
+          <div id="guest-qr-wrap" class="qr-wrap" hidden>
+            <div id="guest-qr-box" class="qr-box"></div>
+            <div class="field">
+              <label for="guest-answer-out">Show or Send Answer Payload (JA1:)</label>
+              <textarea id="guest-answer-out" rows="4" readonly></textarea>
+              <div class="row">
+                <button id="copy-answer-btn" class="secondary" type="button">Copy Answer</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <video id="qr-video" class="qr-video" hidden></video>
+      </section>
+
+      <!-- Synchronized Transport & Clock -->
+      <section class="panel">
+        <h2 class="panel-title">
+          <span>2. Deterministic Transport &amp; Sync</span>
+          <span id="transport-state-badge" class="badge">Stopped</span>
+        </h2>
+
+        <div class="led-display">
+          <div id="led-clock" class="led-clock">01 : 1 : 1</div>
+          <div>
+            <div id="bpm-readout" style="font-size: 18px; font-weight: 700;">120.0 BPM</div>
+            <div id="clock-meta" class="subtitle">Offset: 0.0 ms · Rev: 0</div>
+          </div>
+        </div>
+
+        <div class="row">
+          <button id="play-btn" type="button">Play</button>
+          <button id="pause-btn" class="secondary" type="button">Pause</button>
+          <button id="stop-btn" class="secondary" type="button">Stop</button>
+          <select id="quantize-select" style="width: auto;">
+            <option value="immediate">Quantize: Immediate (150ms)</option>
+            <option value="nextBeat">Quantize: Next Beat</option>
+            <option value="nextBar">Quantize: Next Bar</option>
+          </select>
+        </div>
+
+        <div class="row">
+          <div class="field">
+            <label for="bpm-input">Tempo (20–400 BPM)</label>
+            <input id="bpm-input" type="number" min="20" max="400" step="0.5" value="120" />
+          </div>
+          <button id="apply-bpm-btn" class="secondary" type="button" style="align-self: flex-end;">Set BPM</button>
+        </div>
+
+        <div id="latency-panel" class="field" hidden>
+          <label for="latency-slider">Audio Latency Compensation: <span id="latency-value">0 ms</span></label>
+          <input id="latency-slider" type="range" min="-200" max="200" step="1" value="0" />
+        </div>
+      </section>
+    </div>
+
+    <!-- 16-Step Sequencer & Live MIDI / CC Controls -->
+    <section class="panel">
+      <h2 class="panel-title">
+        <span>3. Synchronized 16-Step Sequencer &amp; Live MIDI / CC</span>
+        <button id="broadcast-pattern-btn" class="amber" type="button">Broadcast Pattern (CBOR)</button>
+      </h2>
+
+      <div id="steps-grid" class="steps-grid"></div>
+
+      <div class="grid-2" style="margin-top: 6px;">
+        <div class="field">
+          <label>Live MIDI Note Pads (Local + Broadcast)</label>
+          <div id="pads-grid" class="pads-grid"></div>
+        </div>
+        <div class="field">
+          <label>MIDI CC Synth Parameters (Local + Broadcast)</label>
+          <div class="field">
+            <label for="cc-cutoff">CC 74 Cutoff: <span id="cc-cutoff-val">57</span></label>
+            <input id="cc-cutoff" type="range" min="0" max="127" value="57" />
+          </div>
+          <div class="field">
+            <label for="cc-res">CC 71 Resonance: <span id="cc-res-val">70</span></label>
+            <input id="cc-res" type="range" min="0" max="127" value="70" />
+          </div>
+          <div class="field">
+            <label for="cc-decay">CC 75 Decay: <span id="cc-decay-val">44</span></label>
+            <input id="cc-decay" type="range" min="0" max="127" value="44" />
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Peer Roster & Protocol Event Log -->
+    <div class="grid-2">
+      <section class="panel">
+        <h2 class="panel-title">
+          <span>4. Connected Peers &amp; Permissions</span>
+          <span id="peer-count-badge" class="badge">0 peers</span>
+        </h2>
+        <div id="roster-container" style="display: flex; flex-direction: column; gap: 8px;">
+          <div class="subtitle">No peers connected yet.</div>
+        </div>
+      </section>
+
+      <section class="panel">
+        <h2 class="panel-title">
+          <span>5. Live Protocol Event Log</span>
+          <button id="clear-log-btn" class="secondary" type="button" style="padding: 4px 8px; font-size: 11px;">Clear</button>
+        </h2>
+        <div id="event-log" class="log-box"></div>
+      </section>
+    </div>
+  </div>
+
+  <script type="module" src="./demo.mjs"></script>
+</body>
+</html>

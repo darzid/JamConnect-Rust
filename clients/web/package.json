@@ -1,15 +1,16 @@
 {
   "name": "@jamconnect/web-client",
   "version": "0.1.0",
-  "description": "Framework-agnostic Web Component UI and TypeScript client for JamConnect (Rust/WASM)",
+  "description": "Framework-agnostic Web Component UI, TypeScript client, and interactive browser demo for JamConnect (Rust/WASM)",
   "type": "module",
   "main": "./src/index.ts",
   "exports": {
     ".": "./src/index.ts"
   },
   "scripts": {
-    "test": "node --test test/web-client.test.ts",
-    "build:wasm": "wasm-pack build ../../crates/jamconnector-bindings-wasm --target web --out-dir ../../clients/web/pkg"
+    "test": "node --test test/web-client.test.ts test/demo-pattern.test.ts",
+    "build:wasm": "wasm-pack build ../../crates/jamconnector-bindings-wasm --target web --out-dir ../../clients/web/pkg",
+    "serve:demo": "node scripts/serve-demo.mjs"
   },
   "license": "MIT"
 }
