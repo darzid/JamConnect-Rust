@@ -1,0 +1,24 @@
+[package]
+name = "jamconnector-bindings-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "wasm-bindgen JavaScript/TypeScript bindings for JamConnect"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+jamconnector-core = { path = "../jamconnector-core" }
+jamconnector-transport-wasm = { path = "../jamconnector-transport-wasm" }
+js-sys.workspace = true
+qrcode.workspace = true
+serde.workspace = true
+serde-wasm-bindgen.workspace = true
+wasm-bindgen.workspace = true
+wasm-bindgen-futures.workspace = true
+
+[dependencies.web-sys]
+workspace = true
+features = ["Window"]
