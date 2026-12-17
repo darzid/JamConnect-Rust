@@ -9,7 +9,7 @@ These rules govern all human and AI-assisted contributions to `JamConnect-Rust`.
 1. **No Direct Commits to `main`:**
    All work must happen on a dedicated feature, fix, docs, or chore branch (e.g., `feat/clock-sync`, `fix/sdp-mdns`, `chore/ci-setup`). Never commit or push directly to `main`.
 2. **One Pull Request per Command / Prompt:**
-   Every user command or prompt that modifies the repository must be delivered via its own Pull Request against `main`. The PR description **must include the originating command/prompt verbatim** under the `## Prompt / Command` section.
+   Every user command or prompt that modifies the repository must be delivered via its own Pull Request against `main`. The PR description **must open with a single sentence describing what is being built** (not the literal prompt).
 3. **Design-First Documentation in `Design/`:**
    Any architectural, protocol, timing, or API change must be documented in `Design/` (starting with `Design/Technical Specification JamConnect.md` and/or focused ADRs in `Design/`) within the same PR. The Technical Specification is the leading source of truth.
 4. **CI Build & Unit Tests Gate Every Merge:**

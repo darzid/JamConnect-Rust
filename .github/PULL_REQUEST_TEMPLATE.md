@@ -1,10 +1,10 @@
-## Prompt / Command
+## What Is Being Built
 
-> _Paste the originating user command/prompt verbatim here._
+_Describe in one sentence what this Pull Request builds._
 
 ## Summary
 
-- _Brief summary of what this PR changes and why._
+- _Key implementation details and architectural notes._
 
 ## Design Documentation
 
@@ -16,5 +16,5 @@
 - [ ] Added or updated unit / simulation tests where applicable
 - [ ] `cargo fmt --all -- --check` passes
 - [ ] `cargo clippy --workspace --all-targets -- -D warnings` passes
-- [ ] `cargo test --workspace` passes
-- [ ] `cargo check -p jamconnector-core --target wasm32-unknown-unknown` passes
+- [ ] `cargo test --workspace --locked` passes
+- [ ] `cargo check -p jamconnector-core --target wasm32-unknown-unknown --locked` passes

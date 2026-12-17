@@ -143,8 +143,8 @@ pub enum CoreInput {
     PeerConnected { peer_id: PeerId, now_us: u64 },
     /// WebRTC connection to a peer closed or timed out.
     PeerDisconnected { peer_id: PeerId, now_us: u64 },
-    /// Local application command (Play, Pause, Stop, SetBpm, SendMidi, Kick, etc.).
-    LocalCommand(LocalCommand),
+    /// Local application command (Play, Pause, Stop, SetBpm, SendMidi, Kick, etc.) with timestamp.
+    LocalCommand { now_us: u64, command: LocalCommand },
 }
 
 /// Outputs drained from `JamCore` and executed by the platform driver.
