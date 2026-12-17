@@ -113,18 +113,29 @@ pub fn browser_now_us() -> u64 {
         .unwrap_or(0)
 }
 
+/// Maximum number of packets buffered on one DataChannel while waiting for the sibling
+/// DataChannel to finish opening.
+const MAX_PENDING_PRECONNECT_PACKETS: usize = 64;
+
 /// Tracks dual-channel readiness so `PeerConnected` fires once both `jam-realtime` and
-/// `jam-reliable` are open, and `PeerDisconnected` fires at most once.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+/// `jam-reliable` are open, pre-ready packets are buffered and flushed strictly after
+/// `PeerConnected`, and `PeerDisconnected` fires at most once.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct DualChannelReadiness {
     realtime_open: bool,
     reliable_open: bool,
     connected_emitted: bool,
     disconnected_emitted: bool,
+    pending_packets: Vec<WasmTransportEvent>,
 }
 
 impl DualChannelReadiness {
-    fn mark_open(&mut self, channel: ChannelKind) -> bool {
+    fn mark_open(
+        &mut self,
+        peer_id: PeerId,
+        channel: ChannelKind,
+        now_us: u64,
+    ) -> Vec<WasmTransportEvent> {
         match channel {
             ChannelKind::Realtime => self.realtime_open = true,
             ChannelKind::Reliable => self.reliable_open = true,
@@ -135,15 +146,32 @@ impl DualChannelReadiness {
             && !self.disconnected_emitted
         {
             self.connected_emitted = true;
-            true
+            let mut events = Vec::with_capacity(1 + self.pending_packets.len());
+            events.push(WasmTransportEvent::PeerConnected { peer_id, now_us });
+            events.append(&mut self.pending_packets);
+            events
         } else {
-            false
+            Vec::new()
         }
+    }
+
+    fn on_packet(&mut self, event: WasmTransportEvent) -> Option<WasmTransportEvent> {
+        if self.disconnected_emitted {
+            return None;
+        }
+        if self.connected_emitted {
+            return Some(event);
+        }
+        if self.pending_packets.len() < MAX_PENDING_PRECONNECT_PACKETS {
+            self.pending_packets.push(event);
+        }
+        None
     }
 
     fn mark_closed(&mut self) -> bool {
         if !self.disconnected_emitted {
             self.disconnected_emitted = true;
+            self.pending_packets.clear();
             true
         } else {
             false
@@ -247,21 +275,22 @@ impl WasmWebRtcTransport {
         kind: ChannelKind,
         readiness: Rc<RefCell<DualChannelReadiness>>,
         on_event: EventHandler,
-    ) -> ChannelHandles {
+    ) -> (ChannelHandles, bool) {
         dc.set_binary_type(RtcDataChannelType::Arraybuffer);
 
         let on_open_readiness = Rc::clone(&readiness);
         let on_open_cb = Rc::clone(&on_event);
         let on_open = Closure::<dyn FnMut()>::new(move || {
-            if on_open_readiness.borrow_mut().mark_open(kind) {
-                on_open_cb(WasmTransportEvent::PeerConnected {
-                    peer_id,
-                    now_us: browser_now_us(),
-                });
+            let events = on_open_readiness
+                .borrow_mut()
+                .mark_open(peer_id, kind, browser_now_us());
+            for ev in events {
+                on_open_cb(ev);
             }
         });
         dc.set_onopen(Some(on_open.as_ref().unchecked_ref()));
 
+        let on_msg_readiness = Rc::clone(&readiness);
         let on_msg_cb = Rc::clone(&on_event);
         let on_message = Closure::<dyn FnMut(MessageEvent)>::new(move |ev: MessageEvent| {
             let data = ev.data();
@@ -272,12 +301,16 @@ impl WasmWebRtcTransport {
             } else {
                 return;
             };
-            on_msg_cb(WasmTransportEvent::PacketReceived {
+            let packet_ev = WasmTransportEvent::PacketReceived {
                 peer_id,
                 channel: kind,
                 now_us: browser_now_us(),
                 bytes,
-            });
+            };
+            let to_emit = on_msg_readiness.borrow_mut().on_packet(packet_ev);
+            if let Some(ev) = to_emit {
+                on_msg_cb(ev);
+            }
         });
         dc.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
 
@@ -293,20 +326,20 @@ impl WasmWebRtcTransport {
         });
         dc.set_onclose(Some(on_close.as_ref().unchecked_ref()));
 
-        // Handle channels that are already open when `ondatachannel` fires.
-        if dc.ready_state() == RtcDataChannelState::Open && readiness.borrow_mut().mark_open(kind) {
-            on_event(WasmTransportEvent::PeerConnected {
-                peer_id,
-                now_us: browser_now_us(),
-            });
-        }
+        // Report whether the channel is already open so the caller can store the handle
+        // in `self.peers` *before* emitting `PeerConnected` (otherwise immediate sends
+        // such as `PeerHello` would fail with `ChannelNotOpen`).
+        let already_open = dc.ready_state() == RtcDataChannelState::Open;
 
-        ChannelHandles {
-            channel: dc,
-            _on_open: on_open,
-            _on_message: on_message,
-            _on_close: on_close,
-        }
+        (
+            ChannelHandles {
+                channel: dc,
+                _on_open: on_open,
+                _on_message: on_message,
+                _on_close: on_close,
+            },
+            already_open,
+        )
     }
 }
 
@@ -325,7 +358,7 @@ impl WebRtcTransport for WasmWebRtcTransport {
         rt_init.set_ordered(false);
         rt_init.set_max_retransmits(0);
         let rt_dc = pc.create_data_channel_with_data_channel_dict(REALTIME_CHANNEL_LABEL, &rt_init);
-        let realtime = Self::attach_channel(
+        let (realtime, rt_open) = Self::attach_channel(
             rt_dc,
             peer_id,
             ChannelKind::Realtime,
@@ -338,7 +371,7 @@ impl WebRtcTransport for WasmWebRtcTransport {
         rel_init.set_ordered(true);
         let rel_dc =
             pc.create_data_channel_with_data_channel_dict(RELIABLE_CHANNEL_LABEL, &rel_init);
-        let reliable = Self::attach_channel(
+        let (reliable, rel_open) = Self::attach_channel(
             rel_dc,
             peer_id,
             ChannelKind::Reliable,
@@ -365,6 +398,7 @@ impl WebRtcTransport for WasmWebRtcTransport {
             .ok_or(WasmTransportError::MissingLocalDescription)?
             .sdp();
 
+        let readiness_check = Rc::clone(&readiness);
         self.peers.borrow_mut().insert(
             peer_id,
             PeerHandle {
@@ -375,6 +409,25 @@ impl WebRtcTransport for WasmWebRtcTransport {
                 _on_data_channel: None,
             },
         );
+
+        let mut ready_events = Vec::new();
+        if rt_open {
+            ready_events.extend(readiness_check.borrow_mut().mark_open(
+                peer_id,
+                ChannelKind::Realtime,
+                browser_now_us(),
+            ));
+        }
+        if rel_open {
+            ready_events.extend(readiness_check.borrow_mut().mark_open(
+                peer_id,
+                ChannelKind::Reliable,
+                browser_now_us(),
+            ));
+        }
+        for ev in ready_events {
+            (self.on_event)(ev);
+        }
 
         Ok((peer_id, gathered_sdp))
     }
@@ -402,17 +455,32 @@ impl WebRtcTransport for WasmWebRtcTransport {
                     return;
                 };
 
-                let handles = Self::attach_channel(
+                let (handles, already_open) = Self::attach_channel(
                     dc,
                     peer_id,
                     kind,
                     Rc::clone(&readiness_ref),
                     Rc::clone(&on_event_ref),
                 );
-                if let Some(peer) = peers_ref.borrow_mut().get_mut(&peer_id) {
+                let stored = if let Some(peer) = peers_ref.borrow_mut().get_mut(&peer_id) {
                     match kind {
                         ChannelKind::Realtime => peer.realtime = Some(handles),
                         ChannelKind::Reliable => peer.reliable = Some(handles),
+                    }
+                    true
+                } else {
+                    false
+                };
+
+                // Emit `PeerConnected` (plus any buffered pre-ready packets) only after the
+                // channel handle has been stored and the `peers_ref` borrow is released.
+                if stored && already_open {
+                    let events =
+                        readiness_ref
+                            .borrow_mut()
+                            .mark_open(peer_id, kind, browser_now_us());
+                    for ev in events {
+                        on_event_ref(ev);
                     }
                 }
             });
@@ -581,11 +649,85 @@ mod tests {
     #[test]
     fn dual_channel_readiness_emits_connected_once_when_both_channels_open() {
         let mut r = DualChannelReadiness::default();
-        assert!(!r.mark_open(ChannelKind::Reliable));
-        assert!(!r.mark_open(ChannelKind::Reliable));
-        assert!(r.mark_open(ChannelKind::Realtime));
-        assert!(!r.mark_open(ChannelKind::Realtime));
+        assert!(r.mark_open(1, ChannelKind::Reliable, 100).is_empty());
+        assert!(r.mark_open(1, ChannelKind::Reliable, 110).is_empty());
+        assert_eq!(
+            r.mark_open(1, ChannelKind::Realtime, 200),
+            vec![WasmTransportEvent::PeerConnected {
+                peer_id: 1,
+                now_us: 200,
+            }]
+        );
+        assert!(r.mark_open(1, ChannelKind::Realtime, 210).is_empty());
         assert!(r.mark_closed());
         assert!(!r.mark_closed());
+    }
+
+    #[test]
+    fn dual_channel_readiness_buffers_early_packets_until_both_channels_open() {
+        let mut r = DualChannelReadiness::default();
+        assert!(r.mark_open(2, ChannelKind::Reliable, 1_000).is_empty());
+
+        // PeerHello arrives on jam-reliable before jam-realtime finishes opening.
+        let hello_pkt = WasmTransportEvent::PacketReceived {
+            peer_id: 2,
+            channel: ChannelKind::Reliable,
+            now_us: 1_500,
+            bytes: vec![0xAA, 0xBB],
+        };
+        assert!(r.on_packet(hello_pkt.clone()).is_none());
+
+        // Once jam-realtime opens, PeerConnected is emitted first, followed immediately
+        // by the buffered PeerHello packet in arrival order.
+        let flushed = r.mark_open(2, ChannelKind::Realtime, 2_000);
+        assert_eq!(
+            flushed,
+            vec![
+                WasmTransportEvent::PeerConnected {
+                    peer_id: 2,
+                    now_us: 2_000,
+                },
+                hello_pkt,
+            ]
+        );
+
+        // Subsequent packets deliver immediately.
+        let ping_pkt = WasmTransportEvent::PacketReceived {
+            peer_id: 2,
+            channel: ChannelKind::Realtime,
+            now_us: 3_000,
+            bytes: vec![0x01],
+        };
+        assert_eq!(r.on_packet(ping_pkt.clone()), Some(ping_pkt));
+
+        // After close, packets are ignored.
+        assert!(r.mark_closed());
+        let late_pkt = WasmTransportEvent::PacketReceived {
+            peer_id: 2,
+            channel: ChannelKind::Reliable,
+            now_us: 4_000,
+            bytes: vec![0x02],
+        };
+        assert!(r.on_packet(late_pkt).is_none());
+    }
+
+    #[test]
+    fn dual_channel_readiness_caps_pre_connect_buffer_and_clears_on_close() {
+        let mut r = DualChannelReadiness::default();
+        for i in 0..(MAX_PENDING_PRECONNECT_PACKETS + 10) {
+            let pkt = WasmTransportEvent::PacketReceived {
+                peer_id: 3,
+                channel: ChannelKind::Reliable,
+                now_us: i as u64,
+                bytes: vec![i as u8],
+            };
+            assert!(r.on_packet(pkt).is_none());
+        }
+        assert_eq!(r.pending_packets.len(), MAX_PENDING_PRECONNECT_PACKETS);
+
+        assert!(r.mark_closed());
+        assert!(r.pending_packets.is_empty());
+        assert!(r.mark_open(3, ChannelKind::Reliable, 999).is_empty());
+        assert!(r.mark_open(3, ChannelKind::Realtime, 1_000).is_empty());
     }
 }
