@@ -45,7 +45,7 @@ jobs:
       - run: cargo test --workspace --locked
 
   wasm-check:
-    name: WASM Core Check
+    name: WASM Check
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -53,11 +53,28 @@ jobs:
         with:
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
-      - run: cargo check -p jamconnector-core --target wasm32-unknown-unknown --locked
+      - run: >
+          cargo check
+          -p jamconnector-core
+          -p jamconnector-transport-wasm
+          -p jamconnector-bindings-wasm
+          --target wasm32-unknown-unknown
+          --locked
+
+  web-client:
+    name: Web Client Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - working-directory: clients/web
+        run: npm test
 
   ci-gate:
     name: CI Gate
-    needs: [fmt, clippy, test, wasm-check]
+    needs: [fmt, clippy, test, wasm-check, web-client]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -66,7 +83,8 @@ jobs:
           if [[ "${{ needs.fmt.result }}" != "success" || \
                 "${{ needs.clippy.result }}" != "success" || \
                 "${{ needs.test.result }}" != "success" || \
-                "${{ needs.wasm-check.result }}" != "success" ]]; then
+                "${{ needs.wasm-check.result }}" != "success" || \
+                "${{ needs.web-client.result }}" != "success" ]]; then
             echo "One or more CI jobs failed."
             exit 1
           fi

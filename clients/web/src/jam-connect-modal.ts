@@ -1,0 +1,598 @@
+import { BrowserQrScanner } from './qr-scanner.ts';
+import {
+  Permissions,
+  clampAudioLatencyCompMs,
+  type AnswerPayload,
+  type AppEvent,
+  type InvitePayload,
+  type JamConnectorLike,
+  type PeerInfo,
+  type QrFrameDecoder,
+  type SyncQuality,
+  type TransportState,
+} from './types.ts';
+
+export type SessionRole = 'idle' | 'host' | 'guest';
+
+export interface ModalViewState {
+  role: SessionRole;
+  connected: boolean;
+  assignedPeerId: number | null;
+  localPermissions: number;
+  transport: TransportState;
+  peers: PeerInfo[];
+  syncQuality: SyncQuality | null;
+  audioLatencyCompMs: number;
+  pendingInvite: InvitePayload | null;
+  pendingAnswer: AnswerPayload | null;
+  statusText: string;
+  errorText: string | null;
+}
+
+const DEFAULT_TRANSPORT: TransportState = {
+  revision: 0,
+  isPlaying: false,
+  bpm: 120,
+  anchorHostTimeUs: 0,
+  anchorBeat: 0,
+  quantum: 4,
+};
+
+/**
+ * Pure UI state controller backing `<jam-connect-modal>`.
+ * Separated from Shadow DOM plumbing so all Host/Guest flows, dual permission gating,
+ * latency clamping, and XSS-safe peer roster updates can be unit tested directly in Node.
+ */
+export class JamConnectController {
+  private connector: JamConnectorLike | null = null;
+  private state: ModalViewState;
+  private listeners: Array<(state: ModalViewState) => void> = [];
+
+  constructor() {
+    this.state = {
+      role: 'idle',
+      connected: false,
+      assignedPeerId: null,
+      localPermissions: Permissions.NONE,
+      transport: { ...DEFAULT_TRANSPORT },
+      peers: [],
+      syncQuality: null,
+      audioLatencyCompMs: 0,
+      pendingInvite: null,
+      pendingAnswer: null,
+      statusText: 'Offline',
+      errorText: null,
+    };
+  }
+
+  getState(): ModalViewState {
+    return {
+      ...this.state,
+      transport: { ...this.state.transport },
+      peers: this.state.peers.map((p) => ({ ...p })),
+      syncQuality: this.state.syncQuality ? { ...this.state.syncQuality } : null,
+    };
+  }
+
+  subscribe(listener: (state: ModalViewState) => void): () => void {
+    this.listeners.push(listener);
+    listener(this.getState());
+    return () => {
+      this.listeners = this.listeners.filter((l) => l !== listener);
+    };
+  }
+
+  attachConnector(role: 'host' | 'guest', connector: JamConnectorLike): void {
+    this.connector = connector;
+    this.state.role = role;
+    this.state.connected = role === 'host';
+    this.state.assignedPeerId = role === 'host' ? 0 : null;
+    this.state.localPermissions = role === 'host' ? Permissions.ALL : Permissions.NONE;
+    this.state.pendingInvite = null;
+    this.state.pendingAnswer = null;
+    this.state.errorText = null;
+    this.state.statusText = role === 'host' ? 'Hosting session' : 'Ready to join';
+
+    connector.setEventCallback((event) => this.handleEvent(event));
+    this.emit();
+  }
+
+  get canControlTransport(): boolean {
+    return (
+      this.state.role === 'host' ||
+      (this.state.connected && (this.state.localPermissions & Permissions.CAN_TRANSPORT) !== 0)
+    );
+  }
+
+  get canControlTempo(): boolean {
+    return (
+      this.state.role === 'host' ||
+      (this.state.connected && (this.state.localPermissions & Permissions.CAN_TEMPO) !== 0)
+    );
+  }
+
+  async createInvite(): Promise<InvitePayload> {
+    if (!this.connector || this.state.role !== 'host') {
+      throw new Error('Attach a Host connector before creating an invite');
+    }
+    this.state.errorText = null;
+    const invite = await this.connector.createInvite();
+    this.state.pendingInvite = invite;
+    this.state.statusText = `Invite ready for Guest #${invite.peerId}`;
+    this.emit();
+    return invite;
+  }
+
+  async completeHandshake(answerPayload: string): Promise<void> {
+    if (!this.connector || this.state.role !== 'host' || !this.state.pendingInvite) {
+      throw new Error('No pending invite to complete');
+    }
+    this.state.errorText = null;
+    const peerId = this.state.pendingInvite.peerId;
+    await this.connector.completeHandshake(peerId, answerPayload.trim());
+    this.state.pendingInvite = null;
+    this.state.statusText = `Connecting Guest #${peerId}...`;
+    this.emit();
+  }
+
+  async acceptInvite(invitePayload: string): Promise<AnswerPayload> {
+    if (!this.connector || this.state.role !== 'guest') {
+      throw new Error('Attach a Guest connector before accepting an invite');
+    }
+    this.state.errorText = null;
+    const answer = await this.connector.acceptInvite(invitePayload.trim());
+    this.state.pendingAnswer = answer;
+    this.state.statusText = 'Show or send Answer QR to Host';
+    this.emit();
+    return answer;
+  }
+
+  togglePeerPermission(peerId: number, flag: number, enabled: boolean): void {
+    if (!this.connector || this.state.role !== 'host') {
+      return;
+    }
+    const peer = this.state.peers.find((p) => p.peerId === peerId);
+    if (!peer) {
+      return;
+    }
+    const next = enabled ? peer.permissions | flag : peer.permissions & ~flag;
+    this.connector.setPeerPermissions(peerId, next);
+  }
+
+  kickPeer(peerId: number, reason = 'Removed by Host'): void {
+    if (!this.connector || this.state.role !== 'host') {
+      return;
+    }
+    this.connector.kickPeer(peerId, reason);
+  }
+
+  setAudioLatencyCompMs(compMs: number): number {
+    const clamped = clampAudioLatencyCompMs(compMs);
+    this.state.audioLatencyCompMs = clamped;
+    this.connector?.setAudioLatencyCompMs(clamped);
+    this.emit();
+    return clamped;
+  }
+
+  play(): void {
+    if (this.canControlTransport) {
+      this.connector?.play('immediate');
+    }
+  }
+
+  pause(): void {
+    if (this.canControlTransport) {
+      this.connector?.pause('immediate');
+    }
+  }
+
+  stop(): void {
+    if (this.canControlTransport) {
+      this.connector?.stop('immediate');
+    }
+  }
+
+  setBpm(bpm: number): void {
+    if (this.canControlTempo && Number.isFinite(bpm)) {
+      this.connector?.setBpm(bpm, 'immediate');
+    }
+  }
+
+  disconnect(): void {
+    this.connector?.disconnect();
+    this.state.connected = false;
+    this.state.role = 'idle';
+    this.state.peers = [];
+    this.state.pendingInvite = null;
+    this.state.pendingAnswer = null;
+    this.state.syncQuality = null;
+    this.state.statusText = 'Offline';
+    this.emit();
+  }
+
+  handleEvent(event: AppEvent): void {
+    switch (event.type) {
+      case 'welcomeReceived':
+        this.state.connected = true;
+        this.state.assignedPeerId = event.assignedPeerId;
+        this.state.localPermissions = event.permissions;
+        this.state.transport = { ...event.transport };
+        this.state.pendingAnswer = null;
+        this.state.statusText = `Connected as Guest #${event.assignedPeerId}`;
+        break;
+      case 'rosterUpdated':
+        this.state.peers = event.peers.map((p) => ({ ...p }));
+        break;
+      case 'transportChanged':
+        this.state.transport = { ...event.transport };
+        break;
+      case 'permissionsChanged':
+        if (this.state.assignedPeerId === event.peerId) {
+          this.state.localPermissions = event.permissions;
+        }
+        this.state.peers = this.state.peers.map((p) =>
+          p.peerId === event.peerId ? { ...p, permissions: event.permissions } : p,
+        );
+        break;
+      case 'syncQualityChanged':
+        this.state.syncQuality = { ...event.quality };
+        break;
+      case 'hostDisconnected':
+        this.state.connected = false;
+        this.state.statusText =
+          event.reason.type === 'kicked'
+            ? `Disconnected: ${event.reason.reason}`
+            : `Host disconnected (${event.reason.type})`;
+        break;
+      case 'protocolError':
+        this.state.errorText = `${event.code}: ${event.detail}`;
+        break;
+      case 'peerJoined':
+      case 'peerLeft':
+      case 'midiReceived':
+      case 'patternReceived':
+        break;
+    }
+    this.emit();
+  }
+
+  private emit(): void {
+    const snapshot = this.getState();
+    for (const listener of this.listeners) {
+      listener(snapshot);
+    }
+  }
+}
+
+/**
+ * Safely renders a peer roster list using DOM text nodes only (never `innerHTML`),
+ * preventing XSS from untrusted remote `displayName` or `appType` values.
+ */
+export function renderPeerRosterSafe(
+  doc: Pick<Document, 'createElement'>,
+  container: { replaceChildren: (...nodes: unknown[]) => void },
+  peers: PeerInfo[],
+  isHost: boolean,
+  onTogglePerm: (peerId: number, flag: number, checked: boolean) => void,
+  onKick: (peerId: number) => void,
+): void {
+  const rows: unknown[] = [];
+
+  for (const peer of peers) {
+    const row = doc.createElement('div');
+    row.className = 'jc-peer-row';
+
+    const header = doc.createElement('div');
+    header.className = 'jc-peer-header';
+
+    const nameEl = doc.createElement('span');
+    nameEl.className = 'jc-peer-name';
+    const rttMs = Math.round(peer.rttUs / 1_000);
+    nameEl.textContent = `${peer.displayName} [${peer.appType}] (${rttMs} ms)`;
+    header.appendChild(nameEl);
+
+    if (isHost && peer.peerId !== 0) {
+      const kickBtn = doc.createElement('button');
+      kickBtn.className = 'jc-btn jc-btn-danger';
+      kickBtn.textContent = 'Kick';
+      kickBtn.addEventListener('click', () => onKick(peer.peerId));
+      header.appendChild(kickBtn);
+    }
+
+    row.appendChild(header);
+
+    if (isHost && peer.peerId !== 0) {
+      const permsWrap = doc.createElement('div');
+      permsWrap.className = 'jc-perm-row';
+
+      const flags: Array<[string, number]> = [
+        ['Transport', Permissions.CAN_TRANSPORT],
+        ['Tempo', Permissions.CAN_TEMPO],
+        ['MIDI CC', Permissions.CAN_SEND_CC],
+        ['Notes', Permissions.CAN_SEND_NOTES],
+        ['Pattern', Permissions.CAN_SEND_PATTERN],
+      ];
+
+      for (const [labelText, bit] of flags) {
+        const label = doc.createElement('label');
+        label.className = 'jc-perm-label';
+        const input = doc.createElement('input') as HTMLInputElement;
+        input.type = 'checkbox';
+        input.checked = (peer.permissions & bit) !== 0;
+        input.addEventListener('change', () => onTogglePerm(peer.peerId, bit, input.checked));
+        const span = doc.createElement('span');
+        span.textContent = labelText;
+        label.appendChild(input);
+        label.appendChild(span);
+        permsWrap.appendChild(label);
+      }
+
+      row.appendChild(permsWrap);
+    }
+
+    rows.push(row);
+  }
+
+  container.replaceChildren(...rows);
+}
+
+const MODAL_STYLES = `
+:host { display: block; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; color: #e2e8f0; }
+.jc-card { background: #0f172a; border: 1px solid #334155; border-radius: 12px; padding: 16px; display: flex; flex-direction: column; gap: 12px; }
+.jc-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+.jc-badge { background: #1e293b; border: 1px solid #334155; border-radius: 6px; padding: 4px 8px; font-size: 12px; }
+.jc-btn { background: #10b981; color: #020617; border: none; border-radius: 6px; padding: 6px 12px; font-weight: 700; cursor: pointer; font-family: inherit; font-size: 12px; }
+.jc-btn:disabled { opacity: 0.4; cursor: not-allowed; }
+.jc-btn-secondary { background: #334155; color: #f8fafc; }
+.jc-btn-danger { background: #e11d48; color: #fff; }
+.jc-input { width: 100%; box-sizing: border-box; background: #020617; color: #e2e8f0; border: 1px solid #334155; border-radius: 6px; padding: 8px; font-family: inherit; font-size: 12px; }
+.jc-qr-box { background: #ffffff; padding: 12px; border-radius: 8px; display: inline-flex; justify-content: center; align-items: center; }
+.jc-peer-row { background: #020617; border: 1px solid #1e293b; border-radius: 8px; padding: 8px; display: flex; flex-direction: column; gap: 6px; }
+.jc-peer-header { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.jc-perm-row { display: flex; flex-wrap: wrap; gap: 10px; font-size: 11px; }
+.jc-perm-label { display: inline-flex; align-items: center; gap: 4px; cursor: pointer; }
+.jc-error { color: #fda4af; background: #4c0519; border: 1px solid #9f1239; border-radius: 6px; padding: 6px 8px; font-size: 12px; }
+.jc-video { width: 100%; max-width: 280px; border-radius: 8px; border: 1px solid #334155; }
+`;
+
+const BaseElement: typeof HTMLElement =
+  typeof HTMLElement !== 'undefined'
+    ? HTMLElement
+    : (class {} as unknown as typeof HTMLElement);
+
+/**
+ * Framework-agnostic `<jam-connect-modal>` Web Component (Shadow DOM).
+ * Works directly in Vanilla JS, React, Vue, and Svelte.
+ */
+export class JamConnectModalElement extends BaseElement {
+  readonly controller = new JamConnectController();
+  private scanner: BrowserQrScanner;
+  private unsubscribe: (() => void) | null = null;
+
+  constructor() {
+    super();
+    this.scanner = new BrowserQrScanner();
+    if (typeof this.attachShadow === 'function') {
+      this.attachShadow({ mode: 'open' });
+    }
+  }
+
+  setQrFrameDecoder(decoder: QrFrameDecoder | null): void {
+    this.scanner.stop();
+    this.scanner = new BrowserQrScanner(decoder);
+  }
+
+  connectedCallback(): void {
+    this.renderShell();
+    this.unsubscribe = this.controller.subscribe((state) => this.syncView(state));
+  }
+
+  disconnectedCallback(): void {
+    this.scanner.stop();
+    this.unsubscribe?.();
+    this.unsubscribe = null;
+  }
+
+  private renderShell(): void {
+    const root = this.shadowRoot;
+    if (!root) {
+      return;
+    }
+    const style = document.createElement('style');
+    style.textContent = MODAL_STYLES;
+
+    const card = document.createElement('div');
+    card.className = 'jc-card';
+    card.innerHTML = `
+      <div class="jc-row">
+        <strong id="jc-status">Offline</strong>
+        <span id="jc-sync-badge" class="jc-badge">Sync: --</span>
+      </div>
+      <div id="jc-error" class="jc-error" hidden></div>
+      <div class="jc-row">
+        <button id="jc-invite-btn" class="jc-btn" type="button">Invite Guest</button>
+        <button id="jc-play-btn" class="jc-btn jc-btn-secondary" type="button">Play</button>
+        <button id="jc-pause-btn" class="jc-btn jc-btn-secondary" type="button">Pause</button>
+        <button id="jc-stop-btn" class="jc-btn jc-btn-secondary" type="button">Stop</button>
+        <button id="jc-disconnect-btn" class="jc-btn jc-btn-danger" type="button">Disconnect</button>
+      </div>
+      <div id="jc-qr-panel" hidden>
+        <div id="jc-qr-box" class="jc-qr-box"></div>
+        <textarea id="jc-payload-out" class="jc-input" rows="3" readonly></textarea>
+        <button id="jc-copy-btn" class="jc-btn jc-btn-secondary" type="button">Copy Payload</button>
+      </div>
+      <div id="jc-input-panel" class="jc-row">
+        <textarea id="jc-payload-in" class="jc-input" rows="2" placeholder="Paste JC1: invite (Guest) or JA1: answer (Host)"></textarea>
+        <button id="jc-submit-payload-btn" class="jc-btn" type="button">Apply Payload</button>
+        <button id="jc-scan-btn" class="jc-btn jc-btn-secondary" type="button">Scan QR</button>
+        <video id="jc-video" class="jc-video" hidden></video>
+      </div>
+      <div id="jc-latency-row" class="jc-row" hidden>
+        <label for="jc-latency-slider">Audio Latency Comp: <span id="jc-latency-val">0 ms</span></label>
+        <input id="jc-latency-slider" type="range" min="-200" max="200" step="1" value="0" />
+      </div>
+      <div id="jc-roster"></div>
+    `;
+
+    root.replaceChildren(style, card);
+
+    root.getElementById('jc-invite-btn')?.addEventListener('click', () => {
+      void this.controller.createInvite();
+    });
+    root.getElementById('jc-play-btn')?.addEventListener('click', () => this.controller.play());
+    root.getElementById('jc-pause-btn')?.addEventListener('click', () => this.controller.pause());
+    root.getElementById('jc-stop-btn')?.addEventListener('click', () => this.controller.stop());
+    root
+      .getElementById('jc-disconnect-btn')
+      ?.addEventListener('click', () => this.controller.disconnect());
+
+    root.getElementById('jc-copy-btn')?.addEventListener('click', () => {
+      const outEl = root.getElementById('jc-payload-out') as HTMLTextAreaElement | null;
+      if (outEl?.value && navigator.clipboard?.writeText) {
+        void navigator.clipboard.writeText(outEl.value);
+      }
+    });
+
+    root.getElementById('jc-submit-payload-btn')?.addEventListener('click', () => {
+      const inEl = root.getElementById('jc-payload-in') as HTMLTextAreaElement | null;
+      const value = inEl?.value.trim();
+      if (!value) {
+        return;
+      }
+      const role = this.controller.getState().role;
+      if (role === 'host') {
+        void this.controller.completeHandshake(value);
+      } else if (role === 'guest') {
+        void this.controller.acceptInvite(value);
+      }
+      if (inEl) {
+        inEl.value = '';
+      }
+    });
+
+    root.getElementById('jc-scan-btn')?.addEventListener('click', () => {
+      const video = root.getElementById('jc-video') as HTMLVideoElement | null;
+      const errEl = root.getElementById('jc-error');
+      if (!video) {
+        return;
+      }
+      if (this.scanner.isRunning) {
+        this.scanner.stop(video);
+        video.hidden = true;
+        return;
+      }
+      video.hidden = false;
+      void this.scanner.start(
+        video,
+        (decoded) => {
+          video.hidden = true;
+          const role = this.controller.getState().role;
+          if (role === 'host') {
+            void this.controller.completeHandshake(decoded);
+          } else if (role === 'guest') {
+            void this.controller.acceptInvite(decoded);
+          }
+        },
+        (msg) => {
+          video.hidden = true;
+          if (errEl) {
+            errEl.textContent = msg;
+            errEl.hidden = false;
+          }
+        },
+      );
+    });
+
+    root.getElementById('jc-latency-slider')?.addEventListener('input', (ev) => {
+      const target = ev.target as HTMLInputElement;
+      this.controller.setAudioLatencyCompMs(Number(target.value));
+    });
+  }
+
+  private syncView(state: ModalViewState): void {
+    const root = this.shadowRoot;
+    if (!root) {
+      return;
+    }
+
+    const statusEl = root.getElementById('jc-status');
+    if (statusEl) {
+      statusEl.textContent = `${state.statusText} (${state.transport.bpm.toFixed(1)} BPM)`;
+    }
+
+    const syncEl = root.getElementById('jc-sync-badge');
+    if (syncEl) {
+      if (state.syncQuality?.locked) {
+        const rttMs = (state.syncQuality.rttUs / 1_000).toFixed(1);
+        syncEl.textContent = `Sync: ${rttMs} ms`;
+      } else {
+        syncEl.textContent = state.role === 'host' ? 'Clock Authority' : 'Sync: --';
+      }
+    }
+
+    const errEl = root.getElementById('jc-error');
+    if (errEl) {
+      errEl.hidden = !state.errorText;
+      errEl.textContent = state.errorText ?? '';
+    }
+
+    const inviteBtn = root.getElementById('jc-invite-btn') as HTMLButtonElement | null;
+    if (inviteBtn) {
+      inviteBtn.hidden = state.role !== 'host';
+    }
+
+    const canTx = this.controller.canControlTransport;
+    for (const id of ['jc-play-btn', 'jc-pause-btn', 'jc-stop-btn']) {
+      const btn = root.getElementById(id) as HTMLButtonElement | null;
+      if (btn) {
+        btn.disabled = !canTx;
+      }
+    }
+
+    const qrPanel = root.getElementById('jc-qr-panel');
+    const qrBox = root.getElementById('jc-qr-box');
+    const payloadOut = root.getElementById('jc-payload-out') as HTMLTextAreaElement | null;
+    const activePayload = state.pendingInvite ?? state.pendingAnswer;
+    if (qrPanel && qrBox && payloadOut) {
+      qrPanel.hidden = !activePayload;
+      if (activePayload) {
+        payloadOut.value = activePayload.payload;
+        if (activePayload.qrSvg.trimStart().startsWith('<svg')) {
+          const parsed = new DOMParser().parseFromString(activePayload.qrSvg, 'image/svg+xml');
+          const svgNode = parsed.documentElement;
+          if (svgNode && svgNode.tagName.toLowerCase() === 'svg') {
+            qrBox.replaceChildren(document.importNode(svgNode, true));
+          }
+        }
+      } else {
+        qrBox.replaceChildren();
+        payloadOut.value = '';
+      }
+    }
+
+    const latencyRow = root.getElementById('jc-latency-row');
+    const latencyVal = root.getElementById('jc-latency-val');
+    if (latencyRow && latencyVal) {
+      latencyRow.hidden = state.role !== 'guest';
+      latencyVal.textContent = `${state.audioLatencyCompMs} ms`;
+    }
+
+    const rosterEl = root.getElementById('jc-roster');
+    if (rosterEl) {
+      renderPeerRosterSafe(
+        document,
+        rosterEl,
+        state.peers,
+        state.role === 'host',
+        (peerId, flag, checked) => this.controller.togglePeerPermission(peerId, flag, checked),
+        (peerId) => this.controller.kickPeer(peerId),
+      );
+    }
+  }
+}
+
+export function registerJamConnectModal(tagName = 'jam-connect-modal'): void {
+  if (typeof customElements !== 'undefined' && !customElements.get(tagName)) {
+    customElements.define(tagName, JamConnectModalElement);
+  }
+}

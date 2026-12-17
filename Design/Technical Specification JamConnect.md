@@ -793,9 +793,9 @@ The Host **always overwrites `envelope.sender`** with the authenticated `PeerId`
 * **Events (Observer/Callback):** `on_peer_joined`, `on_peer_left`, `on_transport_changed`, `on_midi_received`, `on_pattern_received`, `on_permissions_changed`, `on_sync_quality_changed`
 
 ### 7.2 `JamConnect Web Client`
-* **Delivery:** NPM package bundling WASM + TypeScript API + optional drop-in UI (as framework-agnostic **Web Components**, e.g., `<jam-connect-modal>`, working directly in Vanilla JS, React, Vue, or Svelte).
-* **Host UI Flow:** Invite button -> displays QR code + copyable text -> opens webcam scanner (`getUserMedia` + JS/WASM QR decoder) to scan the Guest Answer QR -> displays peer list with permission toggles and sync indicator (ms).
-* **Guest UI Flow:** Join button -> opens QR scanner (or text input for pasting) -> displays Answer QR code back to the Host -> shows connection/sync status + audio latency slider.
+* **Delivery:** NPM package (`@jamconnect/web-client` under `clients/web/`) pairing `jamconnector-bindings-wasm` (`wasm-bindgen` + Error-Correction-Level-L SVG QR renderer `renderQrSvg`) with TypeScript definitions and a framework-agnostic **Web Component** (`<jam-connect-modal>` in Shadow DOM, working directly in Vanilla JS, React, Vue, or Svelte).
+* **Host UI Flow:** Invite button -> displays WASM-rendered SVG QR code + copyable `JC1:` text -> opens webcam scanner (`getUserMedia` + native `BarcodeDetector` or pluggable `QrFrameDecoder` fallback) or paste box for Guest `JA1:` Answer -> displays XSS-safe text-node peer list with per-peer permission toggles, kick button, and sync indicator (`ms`).
+* **Guest UI Flow:** Join button -> opens QR scanner (or text input for pasting `JC1:` invite) -> displays `JA1:` Answer SVG QR code + copyable text back to the Host -> shows connection/sync status, permission-gated transport controls, and audio latency compensation slider (`-200 ms` to `+200 ms`).
 
 ### 7.3 `JamConnect Android Client`
 * **Delivery:**
