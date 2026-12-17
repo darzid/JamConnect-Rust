@@ -44,3 +44,64 @@ pub use state::{
 pub use transport::{
     AppEvent, ChannelKind, CoreInput, CoreOutput, DisconnectReason, LocalCommand, WebRtcTransport,
 };
+
+/// Build version of `JamConnector` (SemVer).
+///
+/// Defaults to the workspace Cargo package version (`CARGO_PKG_VERSION`) and can be
+/// overridden at compile time by setting the `JAMCONNECTOR_VERSION` environment
+/// variable during release builds.
+pub const JAMCONNECTOR_VERSION: &str = match option_env!("JAMCONNECTOR_VERSION") {
+    Some(version) if !version.is_empty() => version,
+    _ => env!("CARGO_PKG_VERSION"),
+};
+
+/// Return the `JamConnector` build version string (SemVer).
+///
+/// Audio-thread-safe: zero heap allocations, zero locks, returns a `'static` string slice.
+pub const fn connector_version() -> &'static str {
+    JAMCONNECTOR_VERSION
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connector_version_is_valid_semver_and_consistent_across_cores() {
+        let version = connector_version();
+        assert_eq!(version, JAMCONNECTOR_VERSION);
+        assert!(!version.is_empty());
+
+        let base = version.split(['-', '+']).next().unwrap_or("");
+        let parts: Vec<&str> = base.split('.').collect();
+        assert_eq!(
+            parts.len(),
+            3,
+            "JAMCONNECTOR_VERSION '{version}' must follow SemVer MAJOR.MINOR.PATCH"
+        );
+        for part in parts {
+            assert!(
+                part.parse::<u64>().is_ok(),
+                "SemVer component '{part}' in '{version}' must be numeric"
+            );
+        }
+
+        let host = HostCore::new(
+            HostConfig::new(PeerConfig::new("Host", "jam303", "1.0.0")),
+            0,
+        )
+        .expect("host init");
+        assert_eq!(host.version(), version);
+
+        let guest = GuestCore::new(GuestConfig::new(PeerConfig::new(
+            "Guest", "jam909", "1.0.0",
+        )));
+        assert_eq!(guest.version(), version);
+
+        let core_host = JamCore::Host(host);
+        assert_eq!(core_host.version(), version);
+
+        let core_guest = JamCore::Guest(guest);
+        assert_eq!(core_guest.version(), version);
+    }
+}

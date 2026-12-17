@@ -39,6 +39,7 @@ let qrScanRaf = null;
 const $ = (id) => document.getElementById(id);
 const statusDot = $('status-dot');
 const statusText = $('status-text');
+const versionBadge = $('version-badge');
 const syncBadge = $('sync-badge');
 const roleBadge = $('role-badge');
 const transportStateBadge = $('transport-state-badge');
@@ -720,7 +721,16 @@ async function boot() {
     const mod = await import('../pkg/jamconnector_bindings_wasm.js');
     await mod.default();
     wasmModule = mod;
-    appendLog('Loaded Rust/WASM jamconnector-bindings-wasm module', 'highlight');
+    const version = typeof mod.getVersion === 'function' ? mod.getVersion() : '';
+    if (versionBadge && version) {
+      versionBadge.textContent = `v${version}`;
+    }
+    appendLog(
+      version
+        ? `Loaded Rust/WASM JamConnector v${version}`
+        : 'Loaded Rust/WASM jamconnector-bindings-wasm module',
+      'highlight',
+    );
   } catch {
     wasmMissingBanner.hidden = false;
     appendLog('WASM bundle not found at ../pkg/jamconnector_bindings_wasm.js — run `npm run build:wasm`');

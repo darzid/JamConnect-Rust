@@ -1,0 +1,175 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      increment:
+        description: "SemVer component to increment"
+        required: false
+        default: "patch"
+        type: choice
+        options:
+          - patch
+          - minor
+          - major
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: release-main
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-and-release:
+    name: Build, Version & Publish Release
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - name: Checkout repository with full tag history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Compute next incrementing SemVer release version
+        id: version
+        run: |
+          INCREMENT="${{ github.event.inputs.increment || 'patch' }}"
+          FORCE_FLAG=""
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            FORCE_FLAG="--force-bump"
+          fi
+          node scripts/release-version.mjs compute \
+            --increment "$INCREMENT" \
+            $FORCE_FLAG \
+            --github-output "$GITHUB_OUTPUT"
+
+      - name: Export JAMCONNECTOR_VERSION for Rust builds
+        run: |
+          echo "JAMCONNECTOR_VERSION=${{ steps.version.outputs.version }}" >> "$GITHUB_ENV"
+
+      - name: Setup Rust stable toolchain with wasm32 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install wasm-pack
+        uses: taiki-e/install-action@wasm-pack
+
+      - name: Stamp release version into workspace manifests
+        run: node scripts/release-version.mjs apply "${{ steps.version.outputs.version }}"
+
+      - name: Run Rust, Web Client, and release script tests with embedded version
+        run: |
+          cargo test --workspace
+          (cd clients/web && npm test)
+          node --test scripts/test/release-scripts.test.mjs
+
+      - name: Build WebAssembly and TypeScript Web Client packages
+        run: |
+          npm install --no-save -g typescript@5.8
+          (cd clients/web && npm run build)
+
+      - name: Verify compiled WASM binary returns exact release version
+        run: node scripts/verify-wasm-version.mjs "${{ steps.version.outputs.version }}"
+
+      - name: Package release archives and SHA-256 checksums
+        run: |
+          TAG="${{ steps.version.outputs.tag }}"
+          mkdir -p release-artifacts
+          (
+            cd clients/web
+            PACK_FILE="$(npm pack --silent)"
+            mv "$PACK_FILE" "../../release-artifacts/jamconnect-web-${TAG}.tgz"
+          )
+          tar -czf "release-artifacts/jamconnect-wasm-${TAG}.tar.gz" -C clients/web pkg
+          (
+            cd release-artifacts
+            sha256sum "jamconnect-web-${TAG}.tgz" "jamconnect-wasm-${TAG}.tar.gz" > SHA256SUMS.txt
+          )
+          ls -la release-artifacts
+
+      - name: Generate GitHub Pages site (demo + hosted web package + release index)
+        run: |
+          VERSION="${{ steps.version.outputs.version }}"
+          TAG="${{ steps.version.outputs.tag }}"
+          RECENT_TAGS="$(git tag -l 'v*' --sort=-v:refname | head -n 15 | paste -sd, - || true)"
+          node scripts/generate-pages.mjs \
+            --version "$VERSION" \
+            --tag "$TAG" \
+            --commit "$GITHUB_SHA" \
+            --repo "$GITHUB_REPOSITORY" \
+            --recent-tags "$RECENT_TAGS"
+
+      - name: Upload GitHub Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+      - name: Create Git tag and GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VERSION="${{ steps.version.outputs.version }}"
+          TAG="${{ steps.version.outputs.tag }}"
+          OWNER="${GITHUB_REPOSITORY%%/*}"
+          REPO="${GITHUB_REPOSITORY#*/}"
+          PAGES_URL="https://${OWNER}.github.io/${REPO}/"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if ! git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+            git tag -a "$TAG" -m "Release ${TAG}"
+            git push origin "$TAG"
+          fi
+
+          NOTES_FILE="$(mktemp)"
+          cat > "$NOTES_FILE" <<EOF
+          ## JamConnect-Rust ${TAG}
+
+          - **JamConnector embedded version:** \`${VERSION}\` (returned by \`connector_version()\` in Rust and \`getVersion()\` / \`connector.getVersion()\` in WASM/JS)
+          - **Live Interactive Studio Demo (Mobile & Desktop):** ${PAGES_URL}demo/
+          - **Release Outputs & Webapp Docs:** ${PAGES_URL}
+          - **Direct Webapp ES Module (Latest):** \`${PAGES_URL}web/latest/index.js\`
+          - **Direct Webapp ES Module (Pinned):** \`${PAGES_URL}web/${TAG}/index.js\`
+          - **Standalone WASM Glue:** \`${PAGES_URL}pkg/jamconnector_bindings_wasm.js\`
+          EOF
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-artifacts/* --clobber
+          else
+            gh release create "$TAG" release-artifacts/* \
+              --title "JamConnect-Rust ${TAG}" \
+              --notes-file "$NOTES_FILE" \
+              --generate-notes
+          fi
+
+  deploy-pages:
+    name: Deploy to GitHub Pages
+    needs: build-and-release
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

@@ -29,7 +29,7 @@ Overview of the intended components:
 
 ---
 
-# Technical Specification: JamConnect (v1.1)
+# Technical Specification: JamConnect (v1.2)
 
 > **Revision History:**
 > - **v1.0:** Initial architecture, wire protocol (`PROTOCOL_VERSION = 1`), clock sync, permissions, and 4-component roadmap.
@@ -39,6 +39,7 @@ Overview of the intended components:
 >   3. Added `last_rtt_us` to `SyncPing` for Host roster reporting and defined a 5-second inactivity disconnect timeout.
 >   4. Added explicit `TransportRequest::Pause { quantize }` alongside `Stop { quantize }` (which resets `anchor_beat` to `0.0`).
 >   5. Introduced a `SignalingProvider` abstraction so Serverless QR/text-blob (`JC1:`/`JA1:`) ships in Phases 1–2 while Rendezvous plugs in later.
+> - **v1.2:** Added `JamConnector` build-version introspection API (`JAMCONNECTOR_VERSION` / `connector_version()` / `getVersion()`) and specified the automated `main` Release workflow, incrementing SemVer tagging, GitHub Releases artifacts, and GitHub Pages webapp distribution (Section 10; wire `PROTOCOL_VERSION` remains `1`).
 
 ## 1. Objective & System Overview
 
@@ -785,6 +786,7 @@ The Host **always overwrites `envelope.sender`** with the authenticated `PeerId`
 
 ### 7.1 `JamConnector` (Rust Core)
 **Public API (conceptual, identical across all bindings):**
+* **Metadata:** `get_version() -> &'static str` (`JAMCONNECTOR_VERSION` / `connector_version()` in Rust core; `getVersion()` on both the module and `JamConnector` instances in WASM/JS; audio-thread safe with zero allocations and zero locks)
 * **Lifecycle:** `create_host(config)`, `create_guest(config)`, `disconnect()`
 * **Signaling:** `create_invite() -> InvitePayload`, `accept_invite(payload) -> AnswerPayload`, `complete_handshake(answer)`
 * **Transport:** `play(quantize)`, `pause(quantize)`, `stop(quantize)`, `set_bpm(bpm, quantize)`, `get_clock_state() -> ClockSnapshot`
@@ -793,9 +795,9 @@ The Host **always overwrites `envelope.sender`** with the authenticated `PeerId`
 * **Events (Observer/Callback):** `on_peer_joined`, `on_peer_left`, `on_transport_changed`, `on_midi_received`, `on_pattern_received`, `on_permissions_changed`, `on_sync_quality_changed`
 
 ### 7.2 `JamConnect Web Client`
-* **Delivery:** NPM package (`@jamconnect/web-client` under `clients/web/`) pairing `jamconnector-bindings-wasm` (`wasm-bindgen` + Error-Correction-Level-L SVG QR renderer `renderQrSvg`) with TypeScript definitions and a framework-agnostic **Web Component** (`<jam-connect-modal>` in Shadow DOM, working directly in Vanilla JS, React, Vue, or Svelte).
-* **Host UI Flow:** Invite button -> displays WASM-rendered SVG QR code + copyable `JC1:` text -> opens webcam scanner (`getUserMedia` + native `BarcodeDetector` or pluggable `QrFrameDecoder` fallback) or paste box for Guest `JA1:` Answer -> displays XSS-safe text-node peer list with per-peer permission toggles, kick button, and sync indicator (`ms`).
-* **Guest UI Flow:** Join button -> opens QR scanner (or text input for pasting `JC1:` invite) -> displays `JA1:` Answer SVG QR code + copyable text back to the Host -> shows connection/sync status, permission-gated transport controls, and audio latency compensation slider (`-200 ms` to `+200 ms`).
+* **Delivery:** Installable NPM package tarball (`@jamconnect/web-client` under `clients/web/`) and directly importable ES Modules hosted on **GitHub Pages** (`https://darzid.github.io/JamConnect-Rust/web/latest/index.js`), pairing compiled TypeScript/JS + `initJamConnector()` WASM loader + `jamconnector-bindings-wasm` (`wasm-bindgen` + Error-Correction-Level-L SVG QR renderer `renderQrSvg` + `getVersion()`) with a framework-agnostic **Web Component** (`<jam-connect-modal>` in Shadow DOM, working directly in Vanilla JS, React, Vue, or Svelte).
+* **Host UI Flow:** Invite button -> displays WASM-rendered SVG QR code + copyable `JC1:` text -> opens webcam scanner (`getUserMedia` + native `BarcodeDetector` or pluggable `QrFrameDecoder` fallback) or paste box for Guest `JA1:` Answer -> displays XSS-safe text-node peer list with per-peer permission toggles, kick button, connector version badge, and sync indicator (`ms`).
+* **Guest UI Flow:** Join button -> opens QR scanner (or text input for pasting `JC1:` invite) -> displays `JA1:` Answer SVG QR code + copyable text back to the Host -> shows connection/sync status, connector version badge, permission-gated transport controls, and audio latency compensation slider (`-200 ms` to `+200 ms`).
 
 ### 7.3 `JamConnect Android Client`
 * **Delivery:**
@@ -834,3 +836,34 @@ The Host **always overwrites `envelope.sender`** with the authenticated `PeerId`
 2. **Phase 2 – Web/WASM Parity:** Build `jamconnector-transport-wasm` + Web Client UI (Serverless QR/text-blob via `SignalingProvider`) and migrate the existing demo apps (303, 909, FM) onto the Rust/WASM core.
 3. **Phase 3 – Native Transport & Windows:** Build `jamconnector-transport-native` + C-ABI/C# wrapper and test cross-platform sync between a browser Host and a Windows Client.
 4. **Phase 4 – Android (Kotlin & Flutter) & Optional Rendezvous:** Add `cargo-ndk` + UniFFI/Flutter bindings and CameraX QR UI, including Wi-Fi jitter and latency tests on physical phones, plus optional Rendezvous `SignalingProvider` implementations (stateless relay / LAN mDNS).
+
+---
+
+## 10. Release Build, Versioning & Distribution
+
+### 10.1 Automated `main` Release Pipeline
+While `CI` (`.github/workflows/ci.yml`) gates every pull request and push on formatting, Clippy, unit/simulation tests, WASM compilation, and Web Client / release script tests, a dedicated **Release** workflow (`.github/workflows/release.yml`) runs automatically on every push/merge to `main` (and supports manual `workflow_dispatch` with an optional `patch` / `minor` / `major` increment selector).
+
+### 10.2 Incrementing SemVer Strategy
+Because `main` is protected by a pull-request ruleset, release versions are tracked via Git tags (`vMAJOR.MINOR.PATCH`) rather than direct commits to `main`:
+1. Inspect existing `vMAJOR.MINOR.PATCH` tags and the workspace `[workspace.package].version` in `Cargo.toml`.
+2. If no release tags exist yet, start at the `Cargo.toml` workspace version (e.g., `0.1.0`).
+3. If tags exist and a PR intentionally raised `Cargo.toml` above the highest tag (e.g., `0.2.0` or `1.0.0`), adopt the higher `Cargo.toml` version; otherwise increment the highest tag (`patch` by default on `push`, or `minor`/`major` via `workflow_dispatch`).
+4. Before building artifacts in the release runner, stamp the computed SemVer into `Cargo.toml`, `Cargo.lock` (workspace members only), `clients/web/package.json`, and the `JAMCONNECTOR_VERSION` build environment variable.
+5. Verify the compiled WASM binary directly in Node by calling `getVersion()` and asserting it matches the computed release version.
+
+### 10.3 Compile-Time Version Embedding in `JamConnector`
+* `jamconnector-core` defines `pub const JAMCONNECTOR_VERSION: &str` using `option_env!("JAMCONNECTOR_VERSION")` with a fallback to `env!("CARGO_PKG_VERSION")`, exposed via `connector_version()` as well as `HostCore::version()`, `GuestCore::version()`, and `JamCore::version()` (all `const fn` returning `&'static str`, preserving the zero-allocation audio-thread invariant).
+* `jamconnector-bindings-wasm` exposes `getVersion()` both as a module-level export and as an instance method on `JamConnector`.
+* `@jamconnect/web-client` exposes `getVersion()` on `JamConnectorLike` / `JamConnectorWasmModule` and surfaces the attached connector version in `JamConnectController` (`ModalViewState.connectorVersion`) and `<jam-connect-modal>`.
+
+### 10.4 Published Release Outputs (GitHub Releases & GitHub Pages)
+Each successful `main` release publishes to both:
+1. **GitHub Releases (`https://github.com/darzid/JamConnect-Rust/releases`):**
+   * Annotated/lightweight Git tag `v<VERSION>` and corresponding GitHub Release with attached archives (`jamconnect-web-v<VERSION>.tgz`, `jamconnect-wasm-v<VERSION>.tar.gz`, and `SHA256SUMS.txt`).
+2. **GitHub Pages (`https://darzid.github.io/JamConnect-Rust/`):**
+   * Landing page (`index.html`) listing the latest version, commit SHA, wire protocol version, a prominent link to the interactive mobile-ready browser demo (`/demo/`), copyable webapp import snippets, live browser WASM version verification, all downloadable artifacts with sizes and SHA-256 checksums, and platform roadmap status.
+   * Interactive 303/909 Rust/WASM studio demo at `/demo/` backed by the compiled WASM package at `/pkg/` (served over HTTPS so phone camera QR scanning, Web Audio, and WebRTC work out of the box), displaying the live `JamConnector` version badge.
+   * Directly importable ES Module web package at `/web/latest/index.js` (and version-pinned `/web/v<VERSION>/index.js`) with sibling `pkg/jamconnector_bindings_wasm.js` + `pkg/jamconnector_bindings_wasm_bg.wasm` and `.d.ts` type declarations.
+   * Machine-readable release manifest at `/manifest.json` and downloadable packages under `/downloads/`.
+   * Future Windows (`.dll` / NuGet) and Android (`.aar` / Flutter) release jobs plug directly into the same release manifest and Pages index as Phases 3–4 land.

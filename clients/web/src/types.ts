@@ -170,6 +170,7 @@ export type AppEvent =
  * and mock connectors in unit tests.
  */
 export interface JamConnectorLike {
+  getVersion(): string;
   setEventCallback(cb: (event: AppEvent) => void): void;
   createInvite(): Promise<InvitePayload>;
   acceptInvite(invitePayload: string): Promise<AnswerPayload>;
@@ -207,6 +208,33 @@ export interface JamConnectorLike {
   setDefaultGuestPermissions(permissionsBits: number): void;
   kickPeer(peerId: number, reason: string): void;
   disconnect(): void;
+}
+
+/**
+ * Constructor / static factory interface exported by the compiled WASM `JamConnector`.
+ */
+export interface JamConnectorConstructor {
+  createHost(config: HostConfig): JamConnectorLike;
+  createGuest(config: GuestConfig): JamConnectorLike;
+}
+
+/**
+ * High-level API returned by `initJamConnector()` after initializing the WASM module.
+ */
+export interface JamConnectorWasmModule {
+  JamConnector: JamConnectorConstructor;
+  getVersion(): string;
+  renderQrSvg(payload: string): string;
+}
+
+/**
+ * Optional overrides for `initJamConnector()`.
+ */
+export interface InitJamConnectorOptions {
+  /** Override URL for the compiled `.wasm` binary (defaults to sibling `pkg/jamconnector_bindings_wasm_bg.wasm`). */
+  wasmUrl?: string | URL | Response | BufferSource | WebAssembly.Module;
+  /** Override URL for the `wasm-bindgen` JS glue module (defaults to sibling `./pkg/jamconnector_bindings_wasm.js`). */
+  moduleUrl?: string | URL;
 }
 
 /**

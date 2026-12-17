@@ -62,7 +62,7 @@ jobs:
           --locked
 
   web-client:
-    name: Web Client Tests
+    name: Web Client & Release Scripts Tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -71,6 +71,7 @@ jobs:
           node-version: "22"
       - working-directory: clients/web
         run: npm test
+      - run: node --test scripts/test/release-scripts.test.mjs
 
   ci-gate:
     name: CI Gate

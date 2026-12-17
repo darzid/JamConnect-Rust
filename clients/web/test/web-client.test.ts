@@ -4,6 +4,8 @@ import {
   JamConnectController,
   Permissions,
   clampAudioLatencyCompMs,
+  createJamConnectorLoader,
+  defaultWasmModuleUrl,
   renderPeerRosterSafe,
   type AppEvent,
   type JamConnectorLike,
@@ -13,6 +15,11 @@ import {
 class MockConnector implements JamConnectorLike {
   eventCallback: ((event: AppEvent) => void) | null = null;
   calls: Array<{ method: string; args: unknown[] }> = [];
+  version = '0.1.0';
+
+  getVersion(): string {
+    return this.version;
+  }
 
   setEventCallback(cb: (event: AppEvent) => void): void {
     this.eventCallback = cb;
@@ -300,4 +307,52 @@ test('renderPeerRosterSafe renders hostile peer names strictly as text nodes, ne
   assert.ok(kickBtn);
   kickBtn.listeners.click?.[0]?.();
   assert.deepEqual(kicked, [1]);
+});
+
+test('JamConnectController surfaces attached JamConnector version', () => {
+  const controller = new JamConnectController();
+  assert.equal(controller.connectorVersion, null);
+  assert.equal(controller.getState().connectorVersion, null);
+
+  const mock = new MockConnector();
+  mock.version = '0.2.3';
+  controller.attachConnector('host', mock);
+
+  assert.equal(controller.connectorVersion, '0.2.3');
+  assert.equal(controller.getState().connectorVersion, '0.2.3');
+});
+
+test('createJamConnectorLoader initializes once, caches default module, and returns getVersion()', async () => {
+  const calls: Array<{ moduleUrl: string; initArg: unknown }> = [];
+  const fakeCtor = {
+    createHost: () => new MockConnector(),
+    createGuest: () => new MockConnector(),
+  };
+
+  const loader = createJamConnectorLoader(async (moduleUrl) => ({
+    default: async (arg?: unknown) => {
+      calls.push({ moduleUrl, initArg: arg });
+    },
+    JamConnector: fakeCtor,
+    getVersion: () => '1.4.2',
+    renderQrSvg: (payload: string) => `<svg>${payload}</svg>`,
+  }));
+
+  assert.ok(defaultWasmModuleUrl().endsWith('/pkg/jamconnector_bindings_wasm.js'));
+
+  const first = await loader();
+  const second = await loader();
+  assert.equal(first, second);
+  assert.equal(calls.length, 1);
+  assert.equal(first.getVersion(), '1.4.2');
+  assert.equal(first.renderQrSvg('JC1:TEST'), '<svg>JC1:TEST</svg>');
+
+  const custom = await loader({
+    moduleUrl: 'https://example.com/custom.js',
+    wasmUrl: 'https://example.com/custom.wasm',
+  });
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].moduleUrl, 'https://example.com/custom.js');
+  assert.deepEqual(calls[1].initArg, { module_or_path: 'https://example.com/custom.wasm' });
+  assert.equal(custom.getVersion(), '1.4.2');
 });
