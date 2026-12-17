@@ -1,9 +1,10 @@
 //! Platform-independent Sans-IO core for JamConnect.
 //!
-//! This crate contains protocol definitions, CBOR framing, SDP compaction types,
-//! signaling abstractions, and (in Phase 1+) clock synchronization and Host/Guest
-//! state machines. It intentionally avoids OS sockets, threads, wall-clock calls,
-//! and async runtimes so it compiles cleanly on native and `wasm32-unknown-unknown`.
+//! This crate contains protocol definitions, CBOR framing, SDP compaction and
+//! reconstruction, signaling abstractions, and (in Phase 1+) clock synchronization
+//! and Host/Guest state machines. It intentionally avoids OS sockets, threads,
+//! wall-clock calls, and async runtimes so it compiles cleanly on native and
+//! `wasm32-unknown-unknown`.
 
 pub mod protocol;
 pub mod sdp;
@@ -18,7 +19,9 @@ pub use protocol::{
 };
 pub use sdp::{
     ANSWER_PREFIX, CompactAddress, CompactCandidate, CompactSdp, CompactSdpKind,
-    MAX_QR_PAYLOAD_CHARS, OFFER_PREFIX, SdpCodecError, decode_compact_sdp, encode_compact_sdp,
+    MAX_COMPACT_CANDIDATES, MAX_QR_PAYLOAD_CHARS, OFFER_PREFIX, SdpCodecError, compact_to_sdp,
+    compress_sdp_to_qr, decode_compact_sdp, decompress_qr_to_sdp, encode_compact_sdp,
+    sdp_to_compact,
 };
-pub use signaling::SignalingProvider;
+pub use signaling::{ServerlessQrSignaling, SignalingProvider};
 pub use transport::{ChannelKind, WebRtcTransport};
