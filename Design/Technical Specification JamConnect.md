@@ -351,9 +351,9 @@ $$\text{current\_beat} = \text{anchor\_beat} + \frac{(t_{\text{local}} + \text{c
 ### 4.5 Audio-Thread Safety (Lock-Free SeqLock Snapshot)
 `JamConnector` must never lock a mutex or allocate memory on the audio thread:
 * Network I/O runs on a background thread (native) or event loop (WASM).
-* `jamconnector-core::clock` publishes `ClockSnapshot` (`current_offset_us`, `TransportState`, `audio_latency_comp_us`) into a **SeqLock** (an `AtomicU64` sequence counter paired with the POD struct).
-* The audio thread calls `get_clock_state()` in $O(1)$ time with zero blocking; if a concurrent write occurs, the reader retries immediately (typically $< 50\text{ ns}$).
-* Incoming MIDI events are pushed into a **single-producer, single-consumer (SPSC) lock-free ring buffer** with pre-computed `scheduled_local_time_us` timestamps.
+* `jamconnector-core::clock` publishes `ClockSnapshot` (`current_offset_us`, `TransportState`, optional `previous_transport` for seamless evaluation prior to a future-scheduled `anchor_host_time_us`, and `audio_latency_comp_us`) through a **100% safe, zero-`unsafe` atomic-word SeqLock** (`clock_channel` → `(ClockWriter, ClockReader)`). Single-writer exclusivity is enforced at compile time via `ClockWriter::publish(&mut self, ...)`.
+* The audio thread calls `ClockReader::get_clock_state()` in $O(1)$ time with zero blocking and zero heap allocations; if a concurrent write occurs, the reader retries immediately (typically $< 50\text{ ns}$).
+* Incoming MIDI events (`ScheduledMidiEvent` for Notes and 7-bit/14-bit CCs with pre-computed `scheduled_local_time_us`) are pushed into a **zero-`unsafe`, power-of-two SPSC lock-free ring buffer** (`midi_ring_buffer::<N>()` → `(MidiProducer<N>, MidiConsumer<N>)`, packed into two `AtomicU64` words per slot with zero heap allocations on push/pop).
 
 ---
 
