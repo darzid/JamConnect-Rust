@@ -2,15 +2,15 @@
 //!
 //! This crate contains protocol definitions, CBOR framing, SDP compaction and
 //! reconstruction, signaling abstractions, NTP clock synchronization with smooth
-//! slewing, lock-free audio-thread primitives, and (in upcoming Phase 1 PRs)
-//! Host/Guest state machines. It intentionally avoids OS sockets, threads,
-//! wall-clock calls, and async runtimes so it compiles cleanly on native and
-//! `wasm32-unknown-unknown`.
+//! slewing, lock-free audio-thread primitives, and Host/Guest Sans-IO state machines.
+//! It intentionally avoids OS sockets, threads, wall-clock calls, and async runtimes
+//! so it compiles cleanly on native and `wasm32-unknown-unknown`.
 
 pub mod clock;
 pub mod protocol;
 pub mod sdp;
 pub mod signaling;
+pub mod state;
 pub mod transport;
 
 pub use clock::{
@@ -24,10 +24,11 @@ pub use clock::{
     host_time_for_beat, initial_transport_state, midi_ring_buffer, schedule_transport_request,
 };
 pub use protocol::{
-    CcParameterSpec, ErrorCode, HOST_PEER_ID, KickPeer, LIVENESS_TIMEOUT_US, MidiCC, MidiNote,
-    PROTOCOL_VERSION, PatternChange, PeerHello, PeerId, PeerInfo, Permissions, PermissionsUpdate,
-    ProtocolError, QuantizeGrid, RosterUpdate, SyncPing, SyncPong, TargetPeer, TransportRequest,
-    TransportState, Welcome, WireEnvelope, WireMessage, decode_envelope, encode_envelope,
+    CcParameterSpec, ErrorCode, HOST_PEER_ID, KickPeer, LIVENESS_TIMEOUT_US,
+    MAX_REALTIME_DATAGRAM_BYTES, MidiCC, MidiNote, PROTOCOL_VERSION, PatternChange, PeerHello,
+    PeerId, PeerInfo, Permissions, PermissionsUpdate, ProtocolError, QuantizeGrid, RosterUpdate,
+    SyncPing, SyncPong, TargetPeer, TransportRequest, TransportState, Welcome, WireEnvelope,
+    WireMessage, decode_envelope, encode_envelope,
 };
 pub use sdp::{
     ANSWER_PREFIX, CompactAddress, CompactCandidate, CompactSdp, CompactSdpKind,
@@ -36,4 +37,10 @@ pub use sdp::{
     sdp_to_compact,
 };
 pub use signaling::{ServerlessQrSignaling, SignalingProvider};
-pub use transport::{ChannelKind, WebRtcTransport};
+pub use state::{
+    DEFAULT_MAX_MESSAGES_PER_SEC, GuestConfig, GuestCore, GuestPhase, HostConfig, HostCore,
+    JamCore, PeerConfig, expected_channel,
+};
+pub use transport::{
+    AppEvent, ChannelKind, CoreInput, CoreOutput, DisconnectReason, LocalCommand, WebRtcTransport,
+};

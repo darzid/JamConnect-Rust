@@ -1,0 +1,1485 @@
+//! Sans-IO Host and Guest state machines (`HostCore`, `GuestCore`, `JamCore`).
+//!
+//! Neither state machine spawns threads, touches OS sockets, or reads wall-clock time.
+//! The platform driver (Tokio, browser event loop, or `jamconnector-sim`) feeds discrete
+//! [`CoreInput`] events and executes the returned [`CoreOutput`] commands.
+
+use crate::clock::{
+    ClockError, ClockSnapshot, ClockSync, ClockWriter, DEFAULT_SCHEDULE_LEAD_TIME_US,
+    ScheduledMidiEvent, clamp_audio_latency_comp_us, initial_transport_state,
+    schedule_transport_request,
+};
+use crate::protocol::{
+    CcParameterSpec, CodecError, ErrorCode, HOST_PEER_ID, KickPeer, LIVENESS_TIMEOUT_US,
+    MAX_REALTIME_DATAGRAM_BYTES, MidiCC, MidiNote, PROTOCOL_VERSION, PatternChange, PeerHello,
+    PeerId, PeerInfo, Permissions, PermissionsUpdate, ProtocolError, RosterUpdate, SyncPing,
+    SyncPong, TargetPeer, TransportRequest, TransportState, Welcome, WireEnvelope, WireMessage,
+    decode_envelope, encode_envelope,
+};
+use crate::transport::{
+    AppEvent, ChannelKind, CoreInput, CoreOutput, DisconnectReason, LocalCommand,
+};
+use std::collections::BTreeMap;
+
+/// Default maximum packets per second accepted from a single Guest before rate limiting.
+pub const DEFAULT_MAX_MESSAGES_PER_SEC: u32 = 500;
+const MAX_DISPLAY_STR_LEN: usize = 64;
+const ONE_SECOND_US: u64 = 1_000_000;
+
+/// Identity and capability manifest for a local JamConnect peer (Host or Guest).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerConfig {
+    pub display_name: String,
+    pub app_type: String,
+    pub app_version: String,
+    pub supported_cc: Vec<CcParameterSpec>,
+    pub pattern_schema: Option<String>,
+}
+
+impl PeerConfig {
+    /// Construct a minimal peer configuration with no CC manifest or pattern schema.
+    pub fn new(
+        display_name: impl Into<String>,
+        app_type: impl Into<String>,
+        app_version: impl Into<String>,
+    ) -> Self {
+        Self {
+            display_name: display_name.into(),
+            app_type: app_type.into(),
+            app_version: app_version.into(),
+            supported_cc: Vec::new(),
+            pattern_schema: None,
+        }
+    }
+
+    fn to_hello(&self) -> PeerHello {
+        PeerHello {
+            display_name: sanitize_str(&self.display_name, "Jammer"),
+            app_type: sanitize_str(&self.app_type, "unknown"),
+            app_version: sanitize_str(&self.app_version, "0.1.0"),
+            supported_cc: self.supported_cc.clone(),
+            pattern_schema: self.pattern_schema.clone(),
+        }
+    }
+}
+
+/// Configuration for initializing a [`HostCore`].
+#[derive(Debug, Clone)]
+pub struct HostConfig {
+    pub peer: PeerConfig,
+    pub initial_bpm: f64,
+    pub quantum: u8,
+    pub default_guest_permissions: Permissions,
+    pub schedule_lead_time_us: u64,
+    pub audio_latency_comp_us: i64,
+    /// Per-guest packet rate limit (`0` disables rate limiting).
+    pub max_messages_per_second: u32,
+}
+
+impl HostConfig {
+    /// Create a sensible default Host configuration (`120 BPM`, `4/4`, `DEFAULT_GUEST` permissions).
+    pub fn new(peer: PeerConfig) -> Self {
+        Self {
+            peer,
+            initial_bpm: 120.0,
+            quantum: 4,
+            default_guest_permissions: Permissions::DEFAULT_GUEST,
+            schedule_lead_time_us: DEFAULT_SCHEDULE_LEAD_TIME_US,
+            audio_latency_comp_us: 0,
+            max_messages_per_second: DEFAULT_MAX_MESSAGES_PER_SEC,
+        }
+    }
+}
+
+/// Configuration for initializing a [`GuestCore`].
+#[derive(Debug, Clone)]
+pub struct GuestConfig {
+    pub peer: PeerConfig,
+    pub audio_latency_comp_us: i64,
+}
+
+impl GuestConfig {
+    /// Create a default Guest configuration with zero audio latency compensation.
+    pub fn new(peer: PeerConfig) -> Self {
+        Self {
+            peer,
+            audio_latency_comp_us: 0,
+        }
+    }
+}
+
+/// Returns the required WebRTC DataChannel for a given [`WireMessage`] (Section 6.1).
+pub const fn expected_channel(msg: &WireMessage) -> ChannelKind {
+    match msg {
+        WireMessage::SyncPing(_)
+        | WireMessage::SyncPong(_)
+        | WireMessage::MidiNote(_)
+        | WireMessage::MidiCC(_) => ChannelKind::Realtime,
+        WireMessage::PeerHello(_)
+        | WireMessage::Welcome(_)
+        | WireMessage::RosterUpdate(_)
+        | WireMessage::KickPeer(_)
+        | WireMessage::Goodbye
+        | WireMessage::TransportRequest(_)
+        | WireMessage::TransportState(_)
+        | WireMessage::PatternChange(_)
+        | WireMessage::PermissionsUpdate(_)
+        | WireMessage::ProtocolError(_) => ChannelKind::Reliable,
+    }
+}
+
+struct PeerSession {
+    authenticated: bool,
+    info: Option<PeerInfo>,
+    last_seen_us: u64,
+    rate_window_start_us: u64,
+    rate_window_count: u32,
+}
+
+/// Authoritative Sans-IO Host state machine.
+pub struct HostCore {
+    config: HostConfig,
+    host_info: PeerInfo,
+    peers: BTreeMap<PeerId, PeerSession>,
+    transport: TransportState,
+    snapshot: ClockSnapshot,
+    clock_writer: Option<ClockWriter>,
+}
+
+impl HostCore {
+    /// Create a new [`HostCore`] initialized at monotonic timestamp `start_time_us`.
+    pub fn new(config: HostConfig, start_time_us: u64) -> Result<Self, ClockError> {
+        let transport = initial_transport_state(config.initial_bpm, config.quantum, start_time_us)?;
+        let host_info = PeerInfo {
+            peer_id: HOST_PEER_ID,
+            display_name: sanitize_str(&config.peer.display_name, "Host"),
+            app_type: sanitize_str(&config.peer.app_type, "unknown"),
+            permissions: Permissions::ALL,
+            rtt_us: 0,
+            pattern_schema: config.peer.pattern_schema.clone(),
+            supported_cc: config.peer.supported_cc.clone(),
+        };
+        let snapshot = ClockSnapshot {
+            current_offset_us: 0,
+            audio_latency_comp_us: clamp_audio_latency_comp_us(config.audio_latency_comp_us),
+            transport,
+            previous_transport: None,
+        };
+        Ok(Self {
+            config,
+            host_info,
+            peers: BTreeMap::new(),
+            transport,
+            snapshot,
+            clock_writer: None,
+        })
+    }
+
+    /// Attach a lock-free [`ClockWriter`] so every clock/transport update is published automatically.
+    pub fn with_clock_writer(mut self, mut writer: ClockWriter) -> Self {
+        writer.publish(self.snapshot);
+        self.clock_writer = Some(writer);
+        self
+    }
+
+    /// Current authoritative [`ClockSnapshot`].
+    pub const fn clock_snapshot(&self) -> ClockSnapshot {
+        self.snapshot
+    }
+
+    /// Current authoritative [`TransportState`].
+    pub const fn transport(&self) -> TransportState {
+        self.transport
+    }
+
+    /// Current roster including the Host (`PeerId = 0`) and all authenticated Guests.
+    pub fn roster(&self) -> Vec<PeerInfo> {
+        let mut list = Vec::with_capacity(1 + self.peers.len());
+        list.push(self.host_info.clone());
+        for session in self.peers.values() {
+            if session.authenticated
+                && let Some(info) = &session.info
+            {
+                list.push(info.clone());
+            }
+        }
+        list
+    }
+
+    /// Feed a discrete [`CoreInput`] event into the Host state machine and drain all [`CoreOutput`]s.
+    pub fn handle_input(&mut self, input: CoreInput) -> Vec<CoreOutput> {
+        let mut out = Vec::new();
+        match input {
+            CoreInput::Tick { now_us } => self.on_tick(now_us, &mut out),
+            CoreInput::PeerConnected { peer_id, now_us } => {
+                self.on_peer_connected(peer_id, now_us, &mut out);
+            }
+            CoreInput::PeerDisconnected { peer_id, .. } => {
+                self.remove_peer(peer_id, DisconnectReason::Closed, &mut out);
+            }
+            CoreInput::PacketReceived {
+                peer_id,
+                channel,
+                now_us,
+                bytes,
+            } => {
+                self.on_packet_received(peer_id, channel, now_us, &bytes, &mut out);
+            }
+            CoreInput::LocalCommand { now_us, command } => {
+                self.on_local_command(now_us, command, &mut out);
+            }
+        }
+        out
+    }
+
+    fn on_peer_connected(&mut self, peer_id: PeerId, now_us: u64, out: &mut Vec<CoreOutput>) {
+        if peer_id == HOST_PEER_ID {
+            return;
+        }
+        self.peers.insert(
+            peer_id,
+            PeerSession {
+                authenticated: false,
+                info: None,
+                last_seen_us: now_us,
+                rate_window_start_us: now_us,
+                rate_window_count: 0,
+            },
+        );
+        self.schedule_next_liveness_wakeup(out);
+    }
+
+    fn on_tick(&mut self, now_us: u64, out: &mut Vec<CoreOutput>) {
+        let timed_out: Vec<PeerId> = self
+            .peers
+            .iter()
+            .filter(|(_, session)| {
+                now_us.saturating_sub(session.last_seen_us) >= LIVENESS_TIMEOUT_US
+            })
+            .map(|(&peer_id, _)| peer_id)
+            .collect();
+
+        for peer_id in timed_out {
+            out.push(CoreOutput::ClosePeer { peer_id });
+            self.remove_peer(peer_id, DisconnectReason::TimedOut, out);
+        }
+
+        self.schedule_next_liveness_wakeup(out);
+    }
+
+    fn on_packet_received(
+        &mut self,
+        peer_id: PeerId,
+        channel: ChannelKind,
+        now_us: u64,
+        bytes: &[u8],
+        out: &mut Vec<CoreOutput>,
+    ) {
+        let Some(session) = self.peers.get_mut(&peer_id) else {
+            return;
+        };
+        session.last_seen_us = now_us;
+
+        // Per-guest rate limiting
+        if self.config.max_messages_per_second > 0 {
+            if now_us.saturating_sub(session.rate_window_start_us) >= ONE_SECOND_US {
+                session.rate_window_start_us = now_us;
+                session.rate_window_count = 0;
+            }
+            session.rate_window_count = session.rate_window_count.saturating_add(1);
+            if session.rate_window_count > self.config.max_messages_per_second {
+                if session.rate_window_count == self.config.max_messages_per_second + 1 {
+                    self.send_error(
+                        peer_id,
+                        ErrorCode::RateLimited,
+                        "packet rate limit exceeded",
+                        out,
+                    );
+                }
+                return;
+            }
+        }
+
+        if channel == ChannelKind::Realtime && bytes.len() > MAX_REALTIME_DATAGRAM_BYTES {
+            self.send_error(
+                peer_id,
+                ErrorCode::MalformedPacket,
+                "realtime datagram exceeds 1200-byte MTU",
+                out,
+            );
+            return;
+        }
+
+        let envelope = match decode_envelope(bytes) {
+            Ok(env) => env,
+            Err(CodecError::UnsupportedVersion { expected, actual }) => {
+                self.send_error(
+                    peer_id,
+                    ErrorCode::UnsupportedVersion,
+                    format!("expected protocol v{expected}, got v{actual}"),
+                    out,
+                );
+                return;
+            }
+            Err(err) => {
+                self.send_error(peer_id, ErrorCode::MalformedPacket, err.to_string(), out);
+                return;
+            }
+        };
+
+        // Enforce channel affinity (Section 6.1)
+        if expected_channel(&envelope.message) != channel {
+            self.send_error(
+                peer_id,
+                ErrorCode::MalformedPacket,
+                "message arrived on unexpected DataChannel",
+                out,
+            );
+            return;
+        }
+
+        // Anti-spoofing (Section 6.6): always trust the authenticated transport peer_id,
+        // never `envelope.sender`.
+        let sender = peer_id;
+
+        let is_authenticated = self
+            .peers
+            .get(&sender)
+            .is_some_and(|session| session.authenticated);
+
+        if !is_authenticated {
+            match envelope.message {
+                WireMessage::PeerHello(hello) => {
+                    self.handle_peer_hello(sender, hello, now_us, out);
+                }
+                WireMessage::Goodbye => {
+                    out.push(CoreOutput::ClosePeer { peer_id: sender });
+                    self.remove_peer(sender, DisconnectReason::Goodbye, out);
+                }
+                _ => {
+                    self.send_error(
+                        sender,
+                        ErrorCode::MalformedPacket,
+                        "PeerHello required before session messages",
+                        out,
+                    );
+                }
+            }
+            return;
+        }
+
+        match envelope.message {
+            WireMessage::PeerHello(_) => {
+                self.send_error(
+                    sender,
+                    ErrorCode::MalformedPacket,
+                    "duplicate PeerHello",
+                    out,
+                );
+            }
+            WireMessage::Goodbye => {
+                out.push(CoreOutput::ClosePeer { peer_id: sender });
+                self.remove_peer(sender, DisconnectReason::Goodbye, out);
+            }
+            WireMessage::SyncPing(ping) => {
+                self.handle_sync_ping(sender, ping, now_us, out);
+            }
+            WireMessage::TransportRequest(req) => {
+                self.handle_transport_request(sender, req, now_us, out);
+            }
+            WireMessage::MidiNote(note) => {
+                self.handle_midi_note(sender, note, now_us, out);
+            }
+            WireMessage::MidiCC(cc) => {
+                self.handle_midi_cc(sender, cc, now_us, out);
+            }
+            WireMessage::PatternChange(pattern) => {
+                self.handle_pattern_change(sender, pattern, out);
+            }
+            // Host-only messages are never accepted from Guests.
+            WireMessage::Welcome(_)
+            | WireMessage::RosterUpdate(_)
+            | WireMessage::TransportState(_)
+            | WireMessage::PermissionsUpdate(_)
+            | WireMessage::KickPeer(_)
+            | WireMessage::SyncPong(_) => {
+                self.send_error(
+                    sender,
+                    ErrorCode::PermissionDenied,
+                    "host-only message rejected from guest",
+                    out,
+                );
+            }
+            WireMessage::ProtocolError(error) => {
+                out.push(CoreOutput::AppEvent(AppEvent::ProtocolError {
+                    peer_id: sender,
+                    error,
+                }));
+            }
+        }
+    }
+
+    fn handle_peer_hello(
+        &mut self,
+        peer_id: PeerId,
+        hello: PeerHello,
+        now_us: u64,
+        out: &mut Vec<CoreOutput>,
+    ) {
+        let permissions = self.config.default_guest_permissions;
+        let info = PeerInfo {
+            peer_id,
+            display_name: sanitize_str(&hello.display_name, "Jammer"),
+            app_type: sanitize_str(&hello.app_type, "unknown"),
+            permissions,
+            rtt_us: 0,
+            pattern_schema: hello.pattern_schema,
+            supported_cc: hello.supported_cc,
+        };
+
+        if let Some(session) = self.peers.get_mut(&peer_id) {
+            session.authenticated = true;
+            session.info = Some(info.clone());
+        }
+
+        let roster = self.roster();
+        self.send_to(
+            peer_id,
+            HOST_PEER_ID,
+            WireMessage::Welcome(Welcome {
+                assigned_peer_id: peer_id,
+                permissions,
+                transport: self.transport,
+                host_time_us: now_us,
+                roster: roster.clone(),
+            }),
+            out,
+        );
+
+        out.push(CoreOutput::AppEvent(AppEvent::PeerJoined(info)));
+        self.broadcast_roster(out);
+    }
+
+    fn handle_sync_ping(
+        &mut self,
+        peer_id: PeerId,
+        ping: SyncPing,
+        now_us: u64,
+        out: &mut Vec<CoreOutput>,
+    ) {
+        if let Some(session) = self.peers.get_mut(&peer_id)
+            && let Some(info) = session.info.as_mut()
+        {
+            info.rtt_us = ping.last_rtt_us;
+        }
+
+        self.send_to(
+            peer_id,
+            HOST_PEER_ID,
+            WireMessage::SyncPong(SyncPong {
+                seq: ping.seq,
+                t_client_send_us: ping.t_client_send_us,
+                t_host_recv_us: now_us,
+                t_host_send_us: now_us,
+            }),
+            out,
+        );
+    }
+
+    fn handle_transport_request(
+        &mut self,
+        sender: PeerId,
+        req: TransportRequest,
+        now_us: u64,
+        out: &mut Vec<CoreOutput>,
+    ) {
+        let required = match req {
+            TransportRequest::Play { .. }
+            | TransportRequest::Pause { .. }
+            | TransportRequest::Stop { .. } => Permissions::CAN_TRANSPORT,
+            TransportRequest::SetBpm { .. } => Permissions::CAN_TEMPO,
+        };
+
+        if !self.peer_has_permission(sender, required) {
+            self.send_error(
+                sender,
+                ErrorCode::PermissionDenied,
+                "missing transport or tempo permission",
+                out,
+            );
+            return;
+        }
+
+        match schedule_transport_request(
+            &self.transport,
+            now_us,
+            self.config.schedule_lead_time_us,
+            req,
+        ) {
+            Ok(next) => self.apply_and_broadcast_transport(next, out),
+            Err(err) => {
+                self.send_error(sender, ErrorCode::MalformedPacket, err.to_string(), out);
+            }
+        }
+    }
+
+    fn handle_midi_note(
+        &mut self,
+        sender: PeerId,
+        note: MidiNote,
+        now_us: u64,
+        out: &mut Vec<CoreOutput>,
+    ) {
+        if sender != HOST_PEER_ID && !self.peer_has_permission(sender, Permissions::CAN_SEND_NOTES)
+        {
+            self.send_error(
+                sender,
+                ErrorCode::PermissionDenied,
+                "missing CAN_SEND_NOTES permission",
+                out,
+            );
+            return;
+        }
+        if note.channel > 15
+            || note.note > 127
+            || note.velocity > 127
+            || note.scheduled_beat.is_some_and(|b| !b.is_finite())
+        {
+            self.send_error(
+                sender,
+                ErrorCode::MalformedPacket,
+                "MIDI note fields out of range",
+                out,
+            );
+            return;
+        }
+
+        let deliver_to_host = |this: &Self, out: &mut Vec<CoreOutput>| {
+            let local_time_us = note
+                .scheduled_beat
+                .and_then(|beat| this.snapshot.beat_to_local_time_us(beat))
+                .unwrap_or(now_us);
+            out.push(CoreOutput::AppEvent(AppEvent::MidiReceived(
+                ScheduledMidiEvent::from_note(sender, note, local_time_us),
+            )));
+        };
+
+        match note.target {
+            TargetPeer::Host => {
+                if sender != HOST_PEER_ID {
+                    deliver_to_host(self, out);
+                }
+            }
+            TargetPeer::Peer(dest) => {
+                if dest == HOST_PEER_ID {
+                    deliver_to_host(self, out);
+                } else if self.is_authenticated_guest(dest) {
+                    self.send_to(dest, sender, WireMessage::MidiNote(note), out);
+                } else {
+                    self.report_unknown_target(sender, dest, out);
+                }
+            }
+            TargetPeer::Broadcast => {
+                if sender != HOST_PEER_ID {
+                    deliver_to_host(self, out);
+                }
+                self.broadcast_except(sender, sender, WireMessage::MidiNote(note), out);
+            }
+        }
+    }
+
+    fn handle_midi_cc(
+        &mut self,
+        sender: PeerId,
+        cc: MidiCC,
+        now_us: u64,
+        out: &mut Vec<CoreOutput>,
+    ) {
+        if sender != HOST_PEER_ID && !self.peer_has_permission(sender, Permissions::CAN_SEND_CC) {
+            self.send_error(
+                sender,
+                ErrorCode::PermissionDenied,
+                "missing CAN_SEND_CC permission",
+                out,
+            );
+            return;
+        }
+        let max_val = if cc.is_14bit { 16_383 } else { 127 };
+        if cc.channel > 15 || cc.cc > 127 || cc.value > max_val {
+            self.send_error(
+                sender,
+                ErrorCode::MalformedPacket,
+                "MIDI CC fields out of range",
+                out,
+            );
+            return;
+        }
+
+        let deliver_to_host = |out: &mut Vec<CoreOutput>| {
+            out.push(CoreOutput::AppEvent(AppEvent::MidiReceived(
+                ScheduledMidiEvent::from_cc(sender, cc, now_us),
+            )));
+        };
+
+        match cc.target {
+            TargetPeer::Host => {
+                if sender != HOST_PEER_ID {
+                    deliver_to_host(out);
+                }
+            }
+            TargetPeer::Peer(dest) => {
+                if dest == HOST_PEER_ID {
+                    deliver_to_host(out);
+                } else if self.is_authenticated_guest(dest) {
+                    self.send_to(dest, sender, WireMessage::MidiCC(cc), out);
+                } else {
+                    self.report_unknown_target(sender, dest, out);
+                }
+            }
+            TargetPeer::Broadcast => {
+                if sender != HOST_PEER_ID {
+                    deliver_to_host(out);
+                }
+                self.broadcast_except(sender, sender, WireMessage::MidiCC(cc), out);
+            }
+        }
+    }
+
+    fn handle_pattern_change(
+        &mut self,
+        sender: PeerId,
+        pattern: PatternChange,
+        out: &mut Vec<CoreOutput>,
+    ) {
+        if sender != HOST_PEER_ID
+            && !self.peer_has_permission(sender, Permissions::CAN_SEND_PATTERN)
+        {
+            self.send_error(
+                sender,
+                ErrorCode::PermissionDenied,
+                "missing CAN_SEND_PATTERN permission",
+                out,
+            );
+            return;
+        }
+        if pattern.apply_at_beat.is_some_and(|b| !b.is_finite()) {
+            self.send_error(
+                sender,
+                ErrorCode::MalformedPacket,
+                "pattern apply_at_beat must be finite",
+                out,
+            );
+            return;
+        }
+
+        let schema_matches =
+            |peer_schema: Option<&str>| peer_schema == Some(pattern.schema_version.as_str());
+
+        match pattern.target {
+            TargetPeer::Host | TargetPeer::Peer(HOST_PEER_ID) => {
+                if !schema_matches(self.host_info.pattern_schema.as_deref()) {
+                    self.report_schema_mismatch(sender, &pattern.schema_version, out);
+                    return;
+                }
+                out.push(CoreOutput::AppEvent(AppEvent::PatternReceived {
+                    sender,
+                    pattern,
+                }));
+            }
+            TargetPeer::Peer(dest) => {
+                let Some(dest_session) = self.peers.get(&dest).filter(|s| s.authenticated) else {
+                    self.report_unknown_target(sender, dest, out);
+                    return;
+                };
+                let dest_schema = dest_session
+                    .info
+                    .as_ref()
+                    .and_then(|info| info.pattern_schema.as_deref());
+                if !schema_matches(dest_schema) {
+                    self.report_schema_mismatch(sender, &pattern.schema_version, out);
+                    return;
+                }
+                self.send_to(dest, sender, WireMessage::PatternChange(pattern), out);
+            }
+            TargetPeer::Broadcast => {
+                if sender != HOST_PEER_ID
+                    && schema_matches(self.host_info.pattern_schema.as_deref())
+                {
+                    out.push(CoreOutput::AppEvent(AppEvent::PatternReceived {
+                        sender,
+                        pattern: pattern.clone(),
+                    }));
+                }
+                let recipients: Vec<PeerId> = self
+                    .peers
+                    .iter()
+                    .filter(|(id, s)| {
+                        **id != sender
+                            && s.authenticated
+                            && schema_matches(
+                                s.info.as_ref().and_then(|i| i.pattern_schema.as_deref()),
+                            )
+                    })
+                    .map(|(&id, _)| id)
+                    .collect();
+
+                for dest in recipients {
+                    self.send_to(
+                        dest,
+                        sender,
+                        WireMessage::PatternChange(pattern.clone()),
+                        out,
+                    );
+                }
+            }
+        }
+    }
+
+    fn on_local_command(&mut self, now_us: u64, command: LocalCommand, out: &mut Vec<CoreOutput>) {
+        match command {
+            LocalCommand::Play { quantize } => {
+                self.apply_local_transport(TransportRequest::Play { quantize }, now_us, out);
+            }
+            LocalCommand::Pause { quantize } => {
+                self.apply_local_transport(TransportRequest::Pause { quantize }, now_us, out);
+            }
+            LocalCommand::Stop { quantize } => {
+                self.apply_local_transport(TransportRequest::Stop { quantize }, now_us, out);
+            }
+            LocalCommand::SetBpm { bpm, quantize } => {
+                self.apply_local_transport(TransportRequest::SetBpm { bpm, quantize }, now_us, out);
+            }
+            LocalCommand::SendMidiNote(note) => {
+                self.handle_midi_note(HOST_PEER_ID, note, now_us, out);
+            }
+            LocalCommand::SendMidiCC(cc) => {
+                self.handle_midi_cc(HOST_PEER_ID, cc, now_us, out);
+            }
+            LocalCommand::SendPattern(pattern) => {
+                self.handle_pattern_change(HOST_PEER_ID, pattern, out);
+            }
+            LocalCommand::SetAudioLatencyComp { comp_us } => {
+                self.snapshot.audio_latency_comp_us = clamp_audio_latency_comp_us(comp_us);
+                self.publish_snapshot();
+            }
+            LocalCommand::SetPeerPermissions {
+                peer_id,
+                permissions,
+            } => {
+                let updated = self.peers.get_mut(&peer_id).and_then(|s| {
+                    if s.authenticated
+                        && let Some(info) = s.info.as_mut()
+                    {
+                        info.permissions = permissions;
+                        return Some(());
+                    }
+                    None
+                });
+                if updated.is_none() {
+                    self.report_unknown_target(HOST_PEER_ID, peer_id, out);
+                    return;
+                }
+                self.send_to(
+                    peer_id,
+                    HOST_PEER_ID,
+                    WireMessage::PermissionsUpdate(PermissionsUpdate {
+                        target_peer: peer_id,
+                        permissions,
+                    }),
+                    out,
+                );
+                out.push(CoreOutput::AppEvent(AppEvent::PermissionsChanged {
+                    peer_id,
+                    permissions,
+                }));
+                self.broadcast_roster(out);
+            }
+            LocalCommand::SetDefaultGuestPermissions { permissions } => {
+                self.config.default_guest_permissions = permissions;
+            }
+            LocalCommand::KickPeer { peer_id, reason } => {
+                if !self.peers.contains_key(&peer_id) {
+                    self.report_unknown_target(HOST_PEER_ID, peer_id, out);
+                    return;
+                }
+                self.send_to(
+                    peer_id,
+                    HOST_PEER_ID,
+                    WireMessage::KickPeer(KickPeer {
+                        reason: reason.clone(),
+                    }),
+                    out,
+                );
+                out.push(CoreOutput::ClosePeer { peer_id });
+                self.remove_peer(peer_id, DisconnectReason::Kicked(reason), out);
+            }
+            LocalCommand::Disconnect => {
+                let ids: Vec<PeerId> = self.peers.keys().copied().collect();
+                for peer_id in ids {
+                    self.send_to(peer_id, HOST_PEER_ID, WireMessage::Goodbye, out);
+                    out.push(CoreOutput::ClosePeer { peer_id });
+                    self.remove_peer(peer_id, DisconnectReason::Goodbye, out);
+                }
+            }
+        }
+    }
+
+    fn apply_local_transport(
+        &mut self,
+        req: TransportRequest,
+        now_us: u64,
+        out: &mut Vec<CoreOutput>,
+    ) {
+        match schedule_transport_request(
+            &self.transport,
+            now_us,
+            self.config.schedule_lead_time_us,
+            req,
+        ) {
+            Ok(next) => self.apply_and_broadcast_transport(next, out),
+            Err(err) => {
+                out.push(CoreOutput::AppEvent(AppEvent::ProtocolError {
+                    peer_id: HOST_PEER_ID,
+                    error: ProtocolError {
+                        code: ErrorCode::MalformedPacket,
+                        detail: err.to_string(),
+                    },
+                }));
+            }
+        }
+    }
+
+    fn apply_and_broadcast_transport(&mut self, next: TransportState, out: &mut Vec<CoreOutput>) {
+        let prev = self.transport;
+        self.transport = next;
+        self.snapshot.previous_transport = Some(prev);
+        self.snapshot.transport = next;
+        self.publish_snapshot();
+
+        self.broadcast_except(
+            HOST_PEER_ID,
+            HOST_PEER_ID,
+            WireMessage::TransportState(next),
+            out,
+        );
+        out.push(CoreOutput::AppEvent(AppEvent::TransportChanged(next)));
+    }
+
+    fn remove_peer(
+        &mut self,
+        peer_id: PeerId,
+        reason: DisconnectReason,
+        out: &mut Vec<CoreOutput>,
+    ) {
+        let Some(removed) = self.peers.remove(&peer_id) else {
+            return;
+        };
+        if removed.authenticated {
+            out.push(CoreOutput::AppEvent(AppEvent::PeerLeft { peer_id, reason }));
+            self.broadcast_roster(out);
+        }
+    }
+
+    fn broadcast_roster(&self, out: &mut Vec<CoreOutput>) {
+        let peers = self.roster();
+        self.broadcast_except(
+            HOST_PEER_ID,
+            HOST_PEER_ID,
+            WireMessage::RosterUpdate(RosterUpdate {
+                peers: peers.clone(),
+            }),
+            out,
+        );
+        out.push(CoreOutput::AppEvent(AppEvent::RosterUpdated(peers)));
+    }
+
+    fn peer_has_permission(&self, peer_id: PeerId, required: Permissions) -> bool {
+        self.peers
+            .get(&peer_id)
+            .filter(|s| s.authenticated)
+            .and_then(|s| s.info.as_ref())
+            .is_some_and(|info| info.permissions.contains(required))
+    }
+
+    fn is_authenticated_guest(&self, peer_id: PeerId) -> bool {
+        self.peers
+            .get(&peer_id)
+            .is_some_and(|session| session.authenticated)
+    }
+
+    fn send_to(
+        &self,
+        dest_peer_id: PeerId,
+        sender: PeerId,
+        message: WireMessage,
+        out: &mut Vec<CoreOutput>,
+    ) {
+        let channel = expected_channel(&message);
+        let envelope = WireEnvelope {
+            version: PROTOCOL_VERSION,
+            sender,
+            message,
+        };
+        if let Ok(bytes) = encode_envelope(&envelope) {
+            out.push(CoreOutput::SendPacket {
+                peer_id: dest_peer_id,
+                channel,
+                bytes,
+            });
+        }
+    }
+
+    fn broadcast_except(
+        &self,
+        exclude_peer_id: PeerId,
+        sender: PeerId,
+        message: WireMessage,
+        out: &mut Vec<CoreOutput>,
+    ) {
+        let channel = expected_channel(&message);
+        let envelope = WireEnvelope {
+            version: PROTOCOL_VERSION,
+            sender,
+            message,
+        };
+        let Ok(bytes) = encode_envelope(&envelope) else {
+            return;
+        };
+        for (&peer_id, session) in &self.peers {
+            if peer_id != exclude_peer_id && session.authenticated {
+                out.push(CoreOutput::SendPacket {
+                    peer_id,
+                    channel,
+                    bytes: bytes.clone(),
+                });
+            }
+        }
+    }
+
+    fn send_error(
+        &self,
+        peer_id: PeerId,
+        code: ErrorCode,
+        detail: impl Into<String>,
+        out: &mut Vec<CoreOutput>,
+    ) {
+        self.send_to(
+            peer_id,
+            HOST_PEER_ID,
+            WireMessage::ProtocolError(ProtocolError {
+                code,
+                detail: detail.into(),
+            }),
+            out,
+        );
+    }
+
+    fn report_unknown_target(&self, sender: PeerId, target: PeerId, out: &mut Vec<CoreOutput>) {
+        let detail = format!("unknown target peer {target}");
+        if sender == HOST_PEER_ID {
+            out.push(CoreOutput::AppEvent(AppEvent::ProtocolError {
+                peer_id: HOST_PEER_ID,
+                error: ProtocolError {
+                    code: ErrorCode::UnknownTargetPeer,
+                    detail,
+                },
+            }));
+        } else {
+            self.send_error(sender, ErrorCode::UnknownTargetPeer, detail, out);
+        }
+    }
+
+    fn report_schema_mismatch(&self, sender: PeerId, schema: &str, out: &mut Vec<CoreOutput>) {
+        let detail = format!("incompatible pattern schema '{schema}'");
+        if sender == HOST_PEER_ID {
+            out.push(CoreOutput::AppEvent(AppEvent::ProtocolError {
+                peer_id: HOST_PEER_ID,
+                error: ProtocolError {
+                    code: ErrorCode::SchemaMismatch,
+                    detail,
+                },
+            }));
+        } else {
+            self.send_error(sender, ErrorCode::SchemaMismatch, detail, out);
+        }
+    }
+
+    fn schedule_next_liveness_wakeup(&self, out: &mut Vec<CoreOutput>) {
+        if let Some(earliest_deadline) = self
+            .peers
+            .values()
+            .map(|s| s.last_seen_us.saturating_add(LIVENESS_TIMEOUT_US))
+            .min()
+        {
+            out.push(CoreOutput::ScheduleWakeup {
+                next_wakeup_us: earliest_deadline,
+            });
+        }
+    }
+
+    fn publish_snapshot(&mut self) {
+        if let Some(writer) = self.clock_writer.as_mut() {
+            writer.publish(self.snapshot);
+        }
+    }
+}
+
+/// Lifecycle state of a [`GuestCore`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuestPhase {
+    Disconnected,
+    Handshaking,
+    Connected,
+}
+
+/// Guest Sans-IO state machine with clock sync, slewing, dual permission gating, and liveness detection.
+pub struct GuestCore {
+    config: GuestConfig,
+    phase: GuestPhase,
+    assigned_peer_id: Option<PeerId>,
+    permissions: Permissions,
+    roster: Vec<PeerInfo>,
+    clock_sync: ClockSync,
+    last_host_seen_us: u64,
+    snapshot: ClockSnapshot,
+    clock_writer: Option<ClockWriter>,
+}
+
+impl GuestCore {
+    /// Create a new [`GuestCore`] in [`GuestPhase::Disconnected`].
+    pub fn new(config: GuestConfig) -> Self {
+        let mut snapshot = ClockSnapshot::default_stopped();
+        snapshot.audio_latency_comp_us = clamp_audio_latency_comp_us(config.audio_latency_comp_us);
+        Self {
+            config,
+            phase: GuestPhase::Disconnected,
+            assigned_peer_id: None,
+            permissions: Permissions::NONE,
+            roster: Vec::new(),
+            clock_sync: ClockSync::new(0),
+            last_host_seen_us: 0,
+            snapshot,
+            clock_writer: None,
+        }
+    }
+
+    /// Attach a lock-free [`ClockWriter`] so every clock/transport/latency update is published automatically.
+    pub fn with_clock_writer(mut self, mut writer: ClockWriter) -> Self {
+        writer.publish(self.snapshot);
+        self.clock_writer = Some(writer);
+        self
+    }
+
+    /// Current Guest lifecycle phase.
+    pub const fn phase(&self) -> GuestPhase {
+        self.phase
+    }
+
+    /// Host-assigned `PeerId` once `Welcome` has been received.
+    pub const fn assigned_peer_id(&self) -> Option<PeerId> {
+        self.assigned_peer_id
+    }
+
+    /// Current Guest permissions granted by the Host.
+    pub const fn permissions(&self) -> Permissions {
+        self.permissions
+    }
+
+    /// Latest [`ClockSnapshot`] synchronized with the Host.
+    pub const fn clock_snapshot(&self) -> ClockSnapshot {
+        self.snapshot
+    }
+
+    /// Reference to the underlying [`ClockSync`] filter.
+    pub const fn clock_sync(&self) -> &ClockSync {
+        &self.clock_sync
+    }
+
+    /// Latest session roster received from the Host.
+    pub fn roster(&self) -> &[PeerInfo] {
+        &self.roster
+    }
+
+    /// Feed a discrete [`CoreInput`] event into the Guest state machine and drain all [`CoreOutput`]s.
+    pub fn handle_input(&mut self, input: CoreInput) -> Vec<CoreOutput> {
+        let mut out = Vec::new();
+        match input {
+            CoreInput::Tick { now_us } => self.on_tick(now_us, &mut out),
+            CoreInput::PeerConnected { peer_id, now_us } => {
+                if peer_id == HOST_PEER_ID {
+                    self.on_host_connected(now_us, &mut out);
+                }
+            }
+            CoreInput::PeerDisconnected { peer_id, .. } => {
+                if peer_id == HOST_PEER_ID && self.phase != GuestPhase::Disconnected {
+                    self.phase = GuestPhase::Disconnected;
+                    out.push(CoreOutput::AppEvent(AppEvent::HostDisconnected {
+                        reason: DisconnectReason::Closed,
+                    }));
+                }
+            }
+            CoreInput::PacketReceived {
+                peer_id,
+                channel,
+                now_us,
+                bytes,
+            } => {
+                if peer_id == HOST_PEER_ID {
+                    self.on_host_packet(channel, now_us, &bytes, &mut out);
+                }
+            }
+            CoreInput::LocalCommand { now_us, command } => {
+                self.on_local_command(now_us, command, &mut out);
+            }
+        }
+        out
+    }
+
+    fn on_host_connected(&mut self, now_us: u64, out: &mut Vec<CoreOutput>) {
+        self.phase = GuestPhase::Handshaking;
+        self.assigned_peer_id = None;
+        self.permissions = Permissions::NONE;
+        self.last_host_seen_us = now_us;
+        self.clock_sync = ClockSync::new(now_us);
+
+        // Send PeerHello on jam-reliable
+        self.send_to_host(WireMessage::PeerHello(self.config.peer.to_hello()), out);
+
+        // Begin rapid clock acquisition immediately on jam-realtime
+        if let Some(ping) = self.clock_sync.poll_ping(now_us) {
+            self.send_to_host(WireMessage::SyncPing(ping), out);
+        }
+        self.schedule_wakeup(out);
+    }
+
+    fn on_tick(&mut self, now_us: u64, out: &mut Vec<CoreOutput>) {
+        if self.phase == GuestPhase::Disconnected {
+            return;
+        }
+
+        // Enforce 5-second Host liveness timeout (Section 4.1 & Section 8)
+        if now_us.saturating_sub(self.last_host_seen_us) >= LIVENESS_TIMEOUT_US {
+            self.phase = GuestPhase::Disconnected;
+            out.push(CoreOutput::ClosePeer {
+                peer_id: HOST_PEER_ID,
+            });
+            // Intentionally leave `self.snapshot` intact so local audio can free-run cleanly.
+            out.push(CoreOutput::AppEvent(AppEvent::HostDisconnected {
+                reason: DisconnectReason::TimedOut,
+            }));
+            return;
+        }
+
+        if let Some(ping) = self.clock_sync.poll_ping(now_us) {
+            self.send_to_host(WireMessage::SyncPing(ping), out);
+        }
+
+        let prev_offset = self.snapshot.current_offset_us;
+        let new_offset = self.clock_sync.tick(now_us);
+        if new_offset != prev_offset {
+            self.snapshot.current_offset_us = new_offset;
+            self.publish_snapshot();
+        }
+
+        self.schedule_wakeup(out);
+    }
+
+    fn on_host_packet(
+        &mut self,
+        channel: ChannelKind,
+        now_us: u64,
+        bytes: &[u8],
+        out: &mut Vec<CoreOutput>,
+    ) {
+        if self.phase == GuestPhase::Disconnected {
+            return;
+        }
+        if channel == ChannelKind::Realtime && bytes.len() > MAX_REALTIME_DATAGRAM_BYTES {
+            return;
+        }
+
+        let Ok(envelope) = decode_envelope(bytes) else {
+            return;
+        };
+        if expected_channel(&envelope.message) != channel {
+            return;
+        }
+
+        self.last_host_seen_us = now_us;
+
+        match envelope.message {
+            WireMessage::Welcome(welcome) => {
+                self.assigned_peer_id = Some(welcome.assigned_peer_id);
+                self.permissions = welcome.permissions;
+                self.roster = welcome.roster.clone();
+                self.phase = GuestPhase::Connected;
+                self.snapshot.previous_transport = None;
+                self.snapshot.transport = welcome.transport;
+                self.publish_snapshot();
+
+                out.push(CoreOutput::AppEvent(AppEvent::WelcomeReceived {
+                    assigned_peer_id: welcome.assigned_peer_id,
+                    permissions: welcome.permissions,
+                    transport: welcome.transport,
+                }));
+                out.push(CoreOutput::AppEvent(AppEvent::TransportChanged(
+                    welcome.transport,
+                )));
+                out.push(CoreOutput::AppEvent(AppEvent::PermissionsChanged {
+                    peer_id: welcome.assigned_peer_id,
+                    permissions: welcome.permissions,
+                }));
+                out.push(CoreOutput::AppEvent(AppEvent::RosterUpdated(
+                    welcome.roster,
+                )));
+            }
+            WireMessage::SyncPong(pong) => {
+                let was_locked = self.clock_sync.valid_sample_count() > 0;
+                if let Some(update) = self.clock_sync.handle_pong(pong, now_us) {
+                    self.snapshot.current_offset_us = self.clock_sync.current_offset_us();
+                    self.publish_snapshot();
+                    if !was_locked || update.discontinuity {
+                        out.push(CoreOutput::AppEvent(AppEvent::SyncQualityChanged(
+                            update.quality,
+                        )));
+                    }
+                }
+            }
+            WireMessage::TransportState(next) => {
+                if next.revision <= self.snapshot.transport.revision {
+                    return;
+                }
+                let prev = self.snapshot.transport;
+                self.snapshot.previous_transport = Some(prev);
+                self.snapshot.transport = next;
+                self.publish_snapshot();
+                out.push(CoreOutput::AppEvent(AppEvent::TransportChanged(next)));
+            }
+            WireMessage::PermissionsUpdate(update) => {
+                if self.assigned_peer_id == Some(update.target_peer) {
+                    self.permissions = update.permissions;
+                    out.push(CoreOutput::AppEvent(AppEvent::PermissionsChanged {
+                        peer_id: update.target_peer,
+                        permissions: update.permissions,
+                    }));
+                }
+            }
+            WireMessage::RosterUpdate(roster) => {
+                self.roster = roster.peers.clone();
+                out.push(CoreOutput::AppEvent(AppEvent::RosterUpdated(roster.peers)));
+            }
+            WireMessage::MidiNote(note) => {
+                let local_time_us = note
+                    .scheduled_beat
+                    .and_then(|beat| self.snapshot.beat_to_local_time_us(beat))
+                    .unwrap_or(now_us);
+                out.push(CoreOutput::AppEvent(AppEvent::MidiReceived(
+                    ScheduledMidiEvent::from_note(envelope.sender, note, local_time_us),
+                )));
+            }
+            WireMessage::MidiCC(cc) => {
+                out.push(CoreOutput::AppEvent(AppEvent::MidiReceived(
+                    ScheduledMidiEvent::from_cc(envelope.sender, cc, now_us),
+                )));
+            }
+            WireMessage::PatternChange(pattern) => {
+                out.push(CoreOutput::AppEvent(AppEvent::PatternReceived {
+                    sender: envelope.sender,
+                    pattern,
+                }));
+            }
+            WireMessage::KickPeer(kick) => {
+                self.phase = GuestPhase::Disconnected;
+                out.push(CoreOutput::ClosePeer {
+                    peer_id: HOST_PEER_ID,
+                });
+                out.push(CoreOutput::AppEvent(AppEvent::HostDisconnected {
+                    reason: DisconnectReason::Kicked(kick.reason),
+                }));
+            }
+            WireMessage::Goodbye => {
+                self.phase = GuestPhase::Disconnected;
+                out.push(CoreOutput::ClosePeer {
+                    peer_id: HOST_PEER_ID,
+                });
+                out.push(CoreOutput::AppEvent(AppEvent::HostDisconnected {
+                    reason: DisconnectReason::Goodbye,
+                }));
+            }
+            WireMessage::ProtocolError(error) => {
+                out.push(CoreOutput::AppEvent(AppEvent::ProtocolError {
+                    peer_id: HOST_PEER_ID,
+                    error,
+                }));
+            }
+            // Guests never process PeerHello, SyncPing, or TransportRequest.
+            WireMessage::PeerHello(_)
+            | WireMessage::SyncPing(_)
+            | WireMessage::TransportRequest(_) => {}
+        }
+    }
+
+    fn on_local_command(&mut self, _now_us: u64, command: LocalCommand, out: &mut Vec<CoreOutput>) {
+        if let LocalCommand::SetAudioLatencyComp { comp_us } = command {
+            self.snapshot.audio_latency_comp_us = clamp_audio_latency_comp_us(comp_us);
+            self.publish_snapshot();
+            return;
+        }
+
+        if let LocalCommand::Disconnect = command {
+            if self.phase != GuestPhase::Disconnected {
+                self.send_to_host(WireMessage::Goodbye, out);
+                self.phase = GuestPhase::Disconnected;
+                out.push(CoreOutput::ClosePeer {
+                    peer_id: HOST_PEER_ID,
+                });
+            }
+            return;
+        }
+
+        if self.phase != GuestPhase::Connected {
+            return;
+        }
+
+        match command {
+            LocalCommand::Play { quantize } => {
+                self.send_if_permitted(
+                    Permissions::CAN_TRANSPORT,
+                    WireMessage::TransportRequest(TransportRequest::Play { quantize }),
+                    out,
+                );
+            }
+            LocalCommand::Pause { quantize } => {
+                self.send_if_permitted(
+                    Permissions::CAN_TRANSPORT,
+                    WireMessage::TransportRequest(TransportRequest::Pause { quantize }),
+                    out,
+                );
+            }
+            LocalCommand::Stop { quantize } => {
+                self.send_if_permitted(
+                    Permissions::CAN_TRANSPORT,
+                    WireMessage::TransportRequest(TransportRequest::Stop { quantize }),
+                    out,
+                );
+            }
+            LocalCommand::SetBpm { bpm, quantize } => {
+                self.send_if_permitted(
+                    Permissions::CAN_TEMPO,
+                    WireMessage::TransportRequest(TransportRequest::SetBpm { bpm, quantize }),
+                    out,
+                );
+            }
+            LocalCommand::SendMidiNote(note) => {
+                self.send_if_permitted(
+                    Permissions::CAN_SEND_NOTES,
+                    WireMessage::MidiNote(note),
+                    out,
+                );
+            }
+            LocalCommand::SendMidiCC(cc) => {
+                self.send_if_permitted(Permissions::CAN_SEND_CC, WireMessage::MidiCC(cc), out);
+            }
+            LocalCommand::SendPattern(pattern) => {
+                self.send_if_permitted(
+                    Permissions::CAN_SEND_PATTERN,
+                    WireMessage::PatternChange(pattern),
+                    out,
+                );
+            }
+            LocalCommand::SetPeerPermissions { .. }
+            | LocalCommand::SetDefaultGuestPermissions { .. }
+            | LocalCommand::KickPeer { .. } => {
+                let peer_id = self.assigned_peer_id.unwrap_or(0);
+                out.push(CoreOutput::AppEvent(AppEvent::ProtocolError {
+                    peer_id,
+                    error: ProtocolError {
+                        code: ErrorCode::PermissionDenied,
+                        detail: "host-only command cannot be executed by a guest".to_string(),
+                    },
+                }));
+            }
+            LocalCommand::SetAudioLatencyComp { .. } | LocalCommand::Disconnect => {}
+        }
+    }
+
+    fn send_if_permitted(
+        &self,
+        required: Permissions,
+        message: WireMessage,
+        out: &mut Vec<CoreOutput>,
+    ) {
+        if !self.permissions.contains(required) {
+            let peer_id = self.assigned_peer_id.unwrap_or(0);
+            out.push(CoreOutput::AppEvent(AppEvent::ProtocolError {
+                peer_id,
+                error: ProtocolError {
+                    code: ErrorCode::PermissionDenied,
+                    detail: format!("local guest lacks required permission {required:?}"),
+                },
+            }));
+            return;
+        }
+        self.send_to_host(message, out);
+    }
+
+    fn send_to_host(&self, message: WireMessage, out: &mut Vec<CoreOutput>) {
+        let channel = expected_channel(&message);
+        let envelope = WireEnvelope {
+            version: PROTOCOL_VERSION,
+            sender: self.assigned_peer_id.unwrap_or(0),
+            message,
+        };
+        if let Ok(bytes) = encode_envelope(&envelope) {
+            out.push(CoreOutput::SendPacket {
+                peer_id: HOST_PEER_ID,
+                channel,
+                bytes,
+            });
+        }
+    }
+
+    fn schedule_wakeup(&self, out: &mut Vec<CoreOutput>) {
+        let liveness_deadline = self.last_host_seen_us.saturating_add(LIVENESS_TIMEOUT_US);
+        let next_wakeup_us = self.clock_sync.next_ping_at_us().min(liveness_deadline);
+        out.push(CoreOutput::ScheduleWakeup { next_wakeup_us });
+    }
+
+    fn publish_snapshot(&mut self) {
+        if let Some(writer) = self.clock_writer.as_mut() {
+            writer.publish(self.snapshot);
+        }
+    }
+}
+
+/// Role-polymorphic Sans-IO core wrapper for platform drivers and bindings.
+pub enum JamCore {
+    Host(HostCore),
+    Guest(GuestCore),
+}
+
+impl JamCore {
+    /// Feed a discrete [`CoreInput`] event into the active Host or Guest state machine.
+    pub fn handle_input(&mut self, input: CoreInput) -> Vec<CoreOutput> {
+        match self {
+            Self::Host(host) => host.handle_input(input),
+            Self::Guest(guest) => guest.handle_input(input),
+        }
+    }
+
+    /// Read the current [`ClockSnapshot`] synchronously.
+    pub const fn clock_snapshot(&self) -> ClockSnapshot {
+        match self {
+            Self::Host(host) => host.clock_snapshot(),
+            Self::Guest(guest) => guest.clock_snapshot(),
+        }
+    }
+}
+
+fn sanitize_str(input: &str, fallback: &str) -> String {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return fallback.to_string();
+    }
+    trimmed.chars().take(MAX_DISPLAY_STR_LEN).collect()
+}
