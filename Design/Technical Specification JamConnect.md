@@ -272,21 +272,22 @@ A raw browser WebRTC SDP with ICE candidates is typically **2,500 to 4,000 bytes
        pub cand_type: u8,
    }
    ```
-   *Candidate filtering rules:* Keep at most 4 UDP candidates (prioritizing IPv4 LAN `host` candidates, then `<uuid>.local` mDNS `host` candidates so clipboard-only desktop browser sessions work without camera/mic permission or STUN, followed by `srflx` and IPv6 if present). Discard TCP candidates, link-local `169.254.x.x` addresses, duplicate candidates, and redundant `raddr`/`rport` fields.
+   *Candidate filtering rules:* Keep at most 4 UDP component-1 candidates (prioritizing IPv4 LAN `host` candidates, then `<uuid>.local` mDNS `host` candidates so clipboard-only desktop browser sessions work without camera/mic permission or STUN, followed by IPv4 `srflx`, IPv6 `host`/`srflx`, `relay`, and loopback fallback). Discard TCP candidates, link-local IPv4 (`169.254.x.x`) and IPv6 (`fe80::/10`) addresses, unspecified/zero-port candidates, duplicate candidates (keeping the highest priority), and redundant `raddr`/`rport` fields.
 
 2. **Binary Serialization & Deflate:**
    * Serialize `CompactSdp` with CBOR (typical size: **110–185 bytes**).
    * Prefix with a 1-byte flags header (`0x00` = uncompressed, `0x01` = raw Deflate). Apply raw Deflate (`flate2`, level 9) only if it reduces byte length.
+   * On decode, enforce a **4 KiB decompressed CBOR ceiling** to prevent Deflate decompression bombs and reject invalid/control-character ICE credentials.
 
 3. **Base45 QR-Optimized Encoding:**
    * Encode the final bytes using **Base45** (RFC 9285, alphabet `0-9A-Z $%*+-./:`).
    * Because Base45 uses only characters from the **QR Alphanumeric mode** (11 bits per 2 characters), it is ~33% denser inside a QR code than Base64URL (which forces 8-bit Byte mode).
-   * Prepend a 4-character prefix: `"JC1:"` for a Host Offer or `"JA1:"` for a Guest Answer.
+   * Prepend a 4-character prefix: `"JC1:"` for a Host Offer or `"JA1:"` for a Guest Answer. `ServerlessQrSignaling` trims surrounding clipboard whitespace and rejects role-prefix mismatches (`JC1:` vs. `JA1:`).
    * **Resulting QR string:** Typically **180–300 characters** (well below the 600-character limit).
 
 4. **SDP Reconstruction (`compact_to_sdp`):**
-   * Strip prefix, Base45-decode, optionally inflate, and deserialize `CompactSdp`.
-   * Interpolate the fields into a deterministic, standards-compliant WebRTC DataChannel SDP template (`m=application 9 UDP/DTLS/SCTP webrtc-datachannel`, `a=sctp-port:5000`, `a=ice-options:trickle`, reconstructed `a=fingerprint:sha-256 ...`, and `a=candidate:...` lines with `CompactAddress::MdnsUuid` formatted back to `<uuid>.local`).
+   * Strip prefix, Base45-decode, optionally inflate, validate, and deserialize `CompactSdp`.
+   * Interpolate the fields into a deterministic, standards-compliant CRLF (`\r\n`) WebRTC DataChannel SDP template (`a=group:BUNDLE 0`, `m=application 9 UDP/DTLS/SCTP webrtc-datachannel`, `a=mid:0`, `a=sctp-port:5000`, `a=max-message-size:262144`, `a=ice-options:trickle`, uppercase `a=fingerprint:sha-256 ...`, `a=candidate:...` lines with `CompactAddress::MdnsUuid` formatted back to `<uuid>.local`, placeholder `raddr 0.0.0.0 rport 0` — or `::` for IPv6 — on `srflx`/`relay` candidates per RFC 8839, and `a=end-of-candidates`).
 
 ### WebRTC Channels (DataChannels & Media)
 Each peer connection opens two separate DataChannels with opposing delivery guarantees:
