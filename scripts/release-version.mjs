@@ -200,6 +200,74 @@ export function applyVersionToManifests({ cargoTomlText, packageJsonText, versio
   };
 }
 
+/**
+ * Extract relative member paths from `[workspace].members` in `Cargo.toml`.
+ */
+export function extractWorkspaceMembers(cargoTomlText) {
+  const match = /\[workspace\][\s\S]*?members\s*=\s*\[([\s\S]*?)\]/.exec(cargoTomlText);
+  if (!match) {
+    return [];
+  }
+  const members = [];
+  for (const m of match[1].matchAll(/"([^"]+)"/g)) {
+    members.push(m[1]);
+  }
+  return members;
+}
+
+/**
+ * Update `version = "..."` inside `Cargo.lock` ONLY for local workspace packages
+ * (matching `workspacePackageNames` and having no `source =` line).
+ *
+ * Works completely offline on cold CI runners without touching external crate pins.
+ */
+export function applyVersionToCargoLock({ cargoLockText, workspacePackageNames, version }) {
+  if (!parseSemVer(version)) {
+    throw new Error(`Invalid SemVer '${version}'`);
+  }
+  const names = new Set(workspacePackageNames);
+  const lineEnding = cargoLockText.includes('\r\n') ? '\r\n' : '\n';
+  const blocks = cargoLockText.split(/\r?\n(?=\[\[package\]\])/);
+  const updatedNames = new Set();
+
+  const updatedBlocks = blocks.map((block) => {
+    if (!block.startsWith('[[package]]')) {
+      return block;
+    }
+    const nameMatch = /^name\s*=\s*"([^"]+)"/m.exec(block);
+    if (!nameMatch || !names.has(nameMatch[1])) {
+      return block;
+    }
+    if (/^source\s*=/m.test(block)) {
+      return block;
+    }
+    updatedNames.add(nameMatch[1]);
+    return block.replace(/^version\s*=\s*"[^"]+"/m, `version = "${version}"`);
+  });
+
+  for (const expectedName of names) {
+    if (!updatedNames.has(expectedName)) {
+      throw new Error(`Workspace package '${expectedName}' was not found in Cargo.lock`);
+    }
+  }
+
+  return updatedBlocks.join(lineEnding);
+}
+
+function readWorkspacePackageNames(repoRoot, cargoTomlText) {
+  const memberPaths = extractWorkspaceMembers(cargoTomlText);
+  const names = [];
+  for (const relPath of memberPaths) {
+    const memberCargoPath = path.join(repoRoot, relPath, 'Cargo.toml');
+    const text = fs.readFileSync(memberCargoPath, 'utf8');
+    const match = /\[package\][\s\S]*?^name\s*=\s*"([^"]+)"/m.exec(text);
+    if (match) {
+      names.push(match[1]);
+    }
+  }
+  return names;
+}
+
 function readGitLines(args, cwd) {
   const out = execFileSync('git', args, { cwd, encoding: 'utf8' });
   return out
@@ -261,10 +329,12 @@ function runCli() {
     const skipLockUpdate = rest.includes('--no-lock-update');
 
     const cargoPath = path.join(repoRoot, 'Cargo.toml');
+    const lockPath = path.join(repoRoot, 'Cargo.lock');
     const pkgPath = path.join(repoRoot, 'clients', 'web', 'package.json');
+    const originalCargoToml = fs.readFileSync(cargoPath, 'utf8');
 
     const updated = applyVersionToManifests({
-      cargoTomlText: fs.readFileSync(cargoPath, 'utf8'),
+      cargoTomlText: originalCargoToml,
       packageJsonText: fs.readFileSync(pkgPath, 'utf8'),
       version,
     });
@@ -272,13 +342,16 @@ function runCli() {
     fs.writeFileSync(cargoPath, updated.cargoTomlText, 'utf8');
     fs.writeFileSync(pkgPath, updated.packageJsonText, 'utf8');
 
-    if (!skipLockUpdate) {
-      execFileSync('cargo', ['update', '--workspace', '--offline'], {
-        cwd: repoRoot,
-        stdio: 'inherit',
+    if (!skipLockUpdate && fs.existsSync(lockPath)) {
+      const workspacePackageNames = readWorkspacePackageNames(repoRoot, originalCargoToml);
+      const updatedLock = applyVersionToCargoLock({
+        cargoLockText: fs.readFileSync(lockPath, 'utf8'),
+        workspacePackageNames,
+        version,
       });
+      fs.writeFileSync(lockPath, updatedLock, 'utf8');
     }
-    process.stdout.write(`Applied version ${version} to workspace manifests.\n`);
+    process.stdout.write(`Applied version ${version} to workspace manifests and Cargo.lock.\n`);
     return;
   }
 
