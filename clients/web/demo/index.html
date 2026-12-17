@@ -346,6 +346,37 @@
       border: 1px solid var(--border-hi);
     }
 
+    .visualizer-canvas {
+      width: 100%;
+      height: 300px;
+      display: block;
+      background: #020617;
+      border: 1px solid var(--border-hi);
+      border-radius: 10px;
+    }
+
+    .cc-targets-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+      gap: 12px;
+    }
+
+    .cc-target-card {
+      background: var(--surface-alt);
+      border: 1px solid var(--border-hi);
+      border-radius: 10px;
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .cc-slider-row {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
     [hidden] { display: none !important; }
   </style>
 </head>
@@ -389,10 +420,13 @@
             <input id="display-name-input" type="text" value="Studio Tab" maxlength="64" />
           </div>
           <div class="field">
-            <label for="app-profile-select">Instrument App</label>
+            <label for="app-profile-select">Studio App Mode</label>
             <select id="app-profile-select">
               <option value="jam303">Acid 303 Bass (jam303.pattern.v1)</option>
               <option value="jam909">909 Drum Machine (jam909.pattern.v1)</option>
+              <option value="jam-fm">FM Synth 2-Op (jam-fm.pattern.v1)</option>
+              <option value="controller">Dynamic Remote CC Controller (controller)</option>
+              <option value="visualizer">Music Visualizer (visualizer)</option>
             </select>
           </div>
         </div>
@@ -489,33 +523,48 @@
       </section>
     </div>
 
-    <!-- 16-Step Sequencer & Live MIDI / CC Controls -->
+    <!-- Mode-Specific Workspace (Instrument / Remote CC Controller / Music Visualizer) -->
     <section class="panel">
       <h2 class="panel-title">
-        <span>3. Synchronized 16-Step Sequencer &amp; Live MIDI / CC</span>
+        <span id="workspace-panel-title">3. Synchronized 16-Step Sequencer &amp; Live MIDI / CC</span>
         <button id="broadcast-pattern-btn" class="amber" type="button">Broadcast Pattern (CBOR)</button>
       </h2>
 
-      <div id="steps-grid" class="steps-grid"></div>
+      <!-- Instrument Mode: jam303 / jam909 / jam-fm -->
+      <div id="instrument-panel" style="display: flex; flex-direction: column; gap: 12px;">
+        <div id="steps-grid" class="steps-grid"></div>
 
-      <div class="grid-2" style="margin-top: 6px;">
-        <div class="field">
-          <label>Live MIDI Note Pads (Local + Broadcast)</label>
-          <div id="pads-grid" class="pads-grid"></div>
+        <div class="grid-2" style="margin-top: 6px;">
+          <div class="field">
+            <label>Live MIDI Note Pads (Local + Broadcast)</label>
+            <div id="pads-grid" class="pads-grid"></div>
+          </div>
+          <div class="field">
+            <label>MIDI CC Synth Parameters (Local + Broadcast)</label>
+            <div id="local-cc-container" style="display: flex; flex-direction: column; gap: 8px;"></div>
+          </div>
         </div>
+      </div>
+
+      <!-- Dynamic Remote CC Controller Mode -->
+      <div id="controller-panel" style="display: flex; flex-direction: column; gap: 12px;" hidden>
+        <div class="subtitle">
+          Discovers each connected peer's advertised <code>PeerHello.supported_cc</code> parameters from <code>RosterUpdate</code> and sends unicast <code>MidiCC</code> messages in real time.
+        </div>
+        <div id="remote-cc-container" class="cc-targets-grid"></div>
         <div class="field">
-          <label>MIDI CC Synth Parameters (Local + Broadcast)</label>
-          <div class="field">
-            <label for="cc-cutoff">CC 74 Cutoff: <span id="cc-cutoff-val">57</span></label>
-            <input id="cc-cutoff" type="range" min="0" max="127" value="57" />
-          </div>
-          <div class="field">
-            <label for="cc-res">CC 71 Resonance: <span id="cc-res-val">70</span></label>
-            <input id="cc-res" type="range" min="0" max="127" value="70" />
-          </div>
-          <div class="field">
-            <label for="cc-decay">CC 75 Decay: <span id="cc-decay-val">44</span></label>
-            <input id="cc-decay" type="range" min="0" max="127" value="44" />
+          <label>Remote MIDI Note Trigger Pads (Broadcast)</label>
+          <div id="controller-pads-grid" class="pads-grid"></div>
+        </div>
+      </div>
+
+      <!-- Synchronized Music Visualizer Mode -->
+      <div id="visualizer-panel" style="display: flex; flex-direction: column; gap: 12px;" hidden>
+        <canvas id="visualizer-canvas" class="visualizer-canvas" width="960" height="300"></canvas>
+        <div class="row" style="justify-content: space-between;">
+          <span id="viz-stats-badge" class="badge">Beat Pulse: 0% · Bursts: 0</span>
+          <div class="row">
+            <button id="viz-test-note-btn" class="secondary" type="button">Trigger Test Burst</button>
           </div>
         </div>
       </div>

@@ -1,9 +1,28 @@
 import { midiNoteToFreq } from './pattern.mjs';
 
+export const FM_HARMONIC_RATIOS = [0.5, 1, 1.5, 2, 3, 4, 5, 7];
+
+/**
+ * Map a normalized 0..1 control value to a musical FM modulator:carrier harmonic ratio.
+ */
+export function fmRatioFromNorm(norm) {
+  const clamped = Math.max(0, Math.min(1, Number.isFinite(norm) ? norm : 0));
+  const idx = Math.min(
+    FM_HARMONIC_RATIOS.length - 1,
+    Math.floor(clamped * FM_HARMONIC_RATIOS.length),
+  );
+  return FM_HARMONIC_RATIOS[idx];
+}
+
 /**
  * Zero-dependency Web Audio synthesizer for the JamConnect browser demo.
- * Supports two switchable voices (`jam303` acid bassline and `jam909` analog drums)
- * with live MIDI CC modulation (CC 74 Cutoff, CC 71 Resonance, CC 75 Decay).
+ * Supports three switchable voices (`jam303` acid bassline, `jam909` analog drums,
+ * and `jam-fm` 2-operator FM synth) with live MIDI CC modulation:
+ * - CC 74: Cutoff / Tone / FM Index
+ * - CC 71: Resonance / Punch / FM Harmonic Ratio
+ * - CC 75: Decay
+ * - CC 73: Attack (FM)
+ * - CC 76: Modulator Detune (14-bit or 7-bit, FM)
  */
 export class DemoSynthEngine {
   constructor() {
@@ -13,6 +32,8 @@ export class DemoSynthEngine {
     this.cutoffNorm = 0.45;
     this.resonanceNorm = 0.55;
     this.decayNorm = 0.35;
+    this.attackNorm = 0.08;
+    this.detuneNorm = 0.5;
   }
 
   ensureContext() {
@@ -54,10 +75,58 @@ export class DemoSynthEngine {
       this.decayNorm = norm;
       return { param: 'decay', norm };
     }
+    if (cc === 73) {
+      this.attackNorm = norm;
+      return { param: 'attack', norm };
+    }
+    if (cc === 76) {
+      this.detuneNorm = norm;
+      return { param: 'detune', norm };
+    }
     return null;
   }
 
+  getCcValue(cc, is14bit = false) {
+    const scale = is14bit ? 16383 : 127;
+    if (cc === 74) return Math.round(this.cutoffNorm * scale);
+    if (cc === 71) return Math.round(this.resonanceNorm * scale);
+    if (cc === 75) return Math.round(this.decayNorm * scale);
+    if (cc === 73) return Math.round(this.attackNorm * scale);
+    if (cc === 76) return Math.round(this.detuneNorm * scale);
+    return 0;
+  }
+
+  getFmPatch() {
+    return {
+      fmIndex: Math.round(this.cutoffNorm * 127),
+      fmRatio: Math.round(this.resonanceNorm * 127),
+      attack: Math.round(this.attackNorm * 127),
+      decay: Math.round(this.decayNorm * 127),
+    };
+  }
+
+  applyFmPatch(patch) {
+    if (!patch) {
+      return;
+    }
+    if (Number.isFinite(patch.fmIndex)) {
+      this.cutoffNorm = Math.max(0, Math.min(1, patch.fmIndex / 127));
+    }
+    if (Number.isFinite(patch.fmRatio)) {
+      this.resonanceNorm = Math.max(0, Math.min(1, patch.fmRatio / 127));
+    }
+    if (Number.isFinite(patch.attack)) {
+      this.attackNorm = Math.max(0, Math.min(1, patch.attack / 127));
+    }
+    if (Number.isFinite(patch.decay)) {
+      this.decayNorm = Math.max(0, Math.min(1, patch.decay / 127));
+    }
+  }
+
   triggerNote(appType, note, velocity = 100, whenOffsetSec = 0) {
+    if (appType === 'controller' || appType === 'visualizer') {
+      return;
+    }
     const ctx = this.ensureContext();
     if (!ctx || !this.master || this.muted) {
       return;
@@ -67,6 +136,8 @@ export class DemoSynthEngine {
 
     if (appType === 'jam909') {
       this.triggerDrum(ctx, note, vel, startTime);
+    } else if (appType === 'jam-fm') {
+      this.triggerFmSynth(ctx, note, vel, startTime);
     } else {
       this.triggerAcid303(ctx, note, vel, startTime);
     }
@@ -99,6 +170,51 @@ export class DemoSynthEngine {
 
     osc.start(startTime);
     osc.stop(startTime + decaySec + 0.08);
+  }
+
+  triggerFmSynth(ctx, note, vel, startTime) {
+    const carrierFreq = midiNoteToFreq(note);
+    const ratio = fmRatioFromNorm(this.resonanceNorm);
+    const detuneCents = (this.detuneNorm - 0.5) * 100;
+    const attackSec = 0.004 + this.attackNorm * 0.22;
+    const decaySec = 0.1 + this.decayNorm * 0.75;
+    const stopTime = startTime + attackSec + decaySec + 0.06;
+
+    // 2-operator FM: Modulator -> modGain -> Carrier.frequency -> amp -> master
+    const carrier = ctx.createOscillator();
+    const modulator = ctx.createOscillator();
+    const modGain = ctx.createGain();
+    const amp = ctx.createGain();
+
+    carrier.type = 'sine';
+    carrier.frequency.setValueAtTime(carrierFreq, startTime);
+
+    modulator.type = 'sine';
+    modulator.frequency.setValueAtTime(carrierFreq * ratio, startTime);
+    if (modulator.detune && typeof modulator.detune.setValueAtTime === 'function') {
+      modulator.detune.setValueAtTime(detuneCents, startTime);
+    }
+
+    const peakModHz = Math.max(1, carrierFreq * (0.25 + this.cutoffNorm * 4.5) * vel);
+    modGain.gain.setValueAtTime(peakModHz, startTime);
+    modGain.gain.exponentialRampToValueAtTime(
+      Math.max(0.5, peakModHz * 0.08),
+      startTime + attackSec + decaySec * 0.85,
+    );
+
+    amp.gain.setValueAtTime(0.0001, startTime);
+    amp.gain.linearRampToValueAtTime(0.42 * vel, startTime + attackSec);
+    amp.gain.exponentialRampToValueAtTime(0.0001, startTime + attackSec + decaySec);
+
+    modulator.connect(modGain);
+    modGain.connect(carrier.frequency);
+    carrier.connect(amp);
+    amp.connect(this.master);
+
+    carrier.start(startTime);
+    modulator.start(startTime);
+    carrier.stop(stopTime);
+    modulator.stop(stopTime);
   }
 
   triggerDrum(ctx, note, vel, startTime) {
