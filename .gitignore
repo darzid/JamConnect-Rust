@@ -429,3 +429,16 @@ FodyWeavers.xsd
 /target/
 **/*.rs.bk
 
+# Secrets, local env files, and signing keys (store as environment secrets, never in repo)
+.env
+.env.*
+!.env.example
+local.properties
+*.keystore
+*.jks
+*.p12
+*.pfx
+*.pem
+*.key
+
+
