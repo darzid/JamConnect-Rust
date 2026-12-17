@@ -3,14 +3,33 @@
   "version": "0.1.0",
   "description": "Framework-agnostic Web Component UI, TypeScript client, and interactive browser demo for JamConnect (Rust/WASM)",
   "type": "module",
-  "main": "./src/index.ts",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
   "exports": {
-    ".": "./src/index.ts"
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./wasm": {
+      "types": "./dist/pkg/jamconnector_bindings_wasm.d.ts",
+      "import": "./dist/pkg/jamconnector_bindings_wasm.js"
+    }
   },
+  "files": [
+    "dist"
+  ],
   "scripts": {
     "test": "node --test test/web-client.test.ts test/demo-pattern.test.ts",
-    "build:wasm": "wasm-pack build ../../crates/jamconnector-bindings-wasm --target web --out-dir ../../clients/web/pkg",
+    "build:wasm": "wasm-pack build ../../crates/jamconnector-bindings-wasm --release --target web --out-dir ../../clients/web/pkg",
+    "build:ts": "tsc -p tsconfig.build.json",
+    "build": "npm run build:wasm && npm run build:ts && node --input-type=module -e \"import fs from 'node:fs'; fs.rmSync('dist/pkg',{recursive:true,force:true}); fs.cpSync('pkg','dist/pkg',{recursive:true}); fs.rmSync('dist/pkg/.gitignore',{force:true});\"",
     "serve:demo": "node scripts/serve-demo.mjs"
   },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/darzid/JamConnect-Rust.git",
+    "directory": "clients/web"
+  },
+  "homepage": "https://darzid.github.io/JamConnect-Rust/",
   "license": "MIT"
 }

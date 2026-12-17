@@ -11,8 +11,11 @@ export {
   type DisconnectReason,
   type GuestConfig,
   type HostConfig,
+  type InitJamConnectorOptions,
   type InvitePayload,
+  type JamConnectorConstructor,
   type JamConnectorLike,
+  type JamConnectorWasmModule,
   type MidiEvent,
   type PeerInfo,
   type QrFrameDecoder,
@@ -30,3 +33,10 @@ export {
   type ModalViewState,
   type SessionRole,
 } from './jam-connect-modal.ts';
+export {
+  createJamConnectorLoader,
+  defaultWasmModuleUrl,
+  initJamConnector,
+  type RawWasmBindingsModule,
+  type WasmModuleImporter,
+} from './wasm.ts';

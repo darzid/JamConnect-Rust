@@ -17,6 +17,7 @@ export type SessionRole = 'idle' | 'host' | 'guest';
 export interface ModalViewState {
   role: SessionRole;
   connected: boolean;
+  connectorVersion: string | null;
   assignedPeerId: number | null;
   localPermissions: number;
   transport: TransportState;
@@ -52,6 +53,7 @@ export class JamConnectController {
     this.state = {
       role: 'idle',
       connected: false,
+      connectorVersion: null,
       assignedPeerId: null,
       localPermissions: Permissions.NONE,
       transport: { ...DEFAULT_TRANSPORT },
@@ -86,6 +88,7 @@ export class JamConnectController {
     this.connector = connector;
     this.state.role = role;
     this.state.connected = role === 'host';
+    this.state.connectorVersion = connector.getVersion();
     this.state.assignedPeerId = role === 'host' ? 0 : null;
     this.state.localPermissions = role === 'host' ? Permissions.ALL : Permissions.NONE;
     this.state.pendingInvite = null;
@@ -95,6 +98,10 @@ export class JamConnectController {
 
     connector.setEventCallback((event) => this.handleEvent(event));
     this.emit();
+  }
+
+  get connectorVersion(): string | null {
+    return this.state.connectorVersion;
   }
 
   get canControlTransport(): boolean {
@@ -270,13 +277,13 @@ export class JamConnectController {
  */
 export function renderPeerRosterSafe(
   doc: Pick<Document, 'createElement'>,
-  container: { replaceChildren: (...nodes: unknown[]) => void },
+  container: { replaceChildren: (...nodes: Array<Node | string>) => void },
   peers: PeerInfo[],
   isHost: boolean,
   onTogglePerm: (peerId: number, flag: number, checked: boolean) => void,
   onKick: (peerId: number) => void,
 ): void {
-  const rows: unknown[] = [];
+  const rows: HTMLElement[] = [];
 
   for (const peer of peers) {
     const row = doc.createElement('div');
@@ -406,7 +413,10 @@ export class JamConnectModalElement extends BaseElement {
     card.innerHTML = `
       <div class="jc-row">
         <strong id="jc-status">Offline</strong>
-        <span id="jc-sync-badge" class="jc-badge">Sync: --</span>
+        <div class="jc-row">
+          <span id="jc-version-badge" class="jc-badge" hidden></span>
+          <span id="jc-sync-badge" class="jc-badge">Sync: --</span>
+        </div>
       </div>
       <div id="jc-error" class="jc-error" hidden></div>
       <div class="jc-row">
@@ -518,6 +528,12 @@ export class JamConnectModalElement extends BaseElement {
     const statusEl = root.getElementById('jc-status');
     if (statusEl) {
       statusEl.textContent = `${state.statusText} (${state.transport.bpm.toFixed(1)} BPM)`;
+    }
+
+    const versionEl = root.getElementById('jc-version-badge');
+    if (versionEl) {
+      versionEl.hidden = !state.connectorVersion;
+      versionEl.textContent = state.connectorVersion ? `v${state.connectorVersion}` : '';
     }
 
     const syncEl = root.getElementById('jc-sync-badge');

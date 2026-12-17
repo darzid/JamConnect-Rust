@@ -44,6 +44,12 @@ pub fn render_qr_svg(payload: &str) -> Result<String, JsValue> {
     render_qr_svg_str(payload).map_err(|e| JsValue::from_str(&e))
 }
 
+/// Return the `JamConnector` build version string (SemVer) embedded at compile time.
+#[wasm_bindgen(js_name = getVersion)]
+pub fn get_version() -> String {
+    jamconnector_core::connector_version().to_string()
+}
+
 /// Parse a JS quantize grid name (`"immediate"`, `"nextBeat"`, `"nextBar"`).
 pub fn parse_quantize(value: Option<&str>) -> Result<QuantizeGrid, String> {
     match value.unwrap_or("immediate").trim() {
@@ -664,6 +670,12 @@ impl WasmJamConnector {
         self.inner.borrow_mut().on_event = Some(callback);
     }
 
+    /// Return the `JamConnector` build version string (SemVer) embedded at compile time.
+    #[wasm_bindgen(js_name = getVersion)]
+    pub fn get_version(&self) -> String {
+        self.inner.borrow().core.version().to_string()
+    }
+
     /// Host: create a WebRTC Offer, compress it to `JC1:...`, and return `{ peerId, payload, qrSvg }`.
     #[wasm_bindgen(js_name = createInvite)]
     pub async fn create_invite(&self) -> Result<JsValue, JsValue> {
@@ -970,5 +982,10 @@ a=candidate:1 1 udp 2122260223 192.168.1.42 54321 typ host\r\n";
         );
         assert_eq!(TargetPeer::from(JsTargetPeer::Host), TargetPeer::Host);
         assert_eq!(TargetPeer::from(JsTargetPeer::Peer(7)), TargetPeer::Peer(7));
+    }
+
+    #[test]
+    fn get_version_matches_core_version() {
+        assert_eq!(get_version(), jamconnector_core::JAMCONNECTOR_VERSION);
     }
 }

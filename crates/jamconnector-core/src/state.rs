@@ -187,6 +187,13 @@ impl HostCore {
         self.snapshot
     }
 
+    /// Return the `JamConnector` build version string (SemVer).
+    ///
+    /// Audio-thread-safe: zero allocations, zero locks.
+    pub const fn version(&self) -> &'static str {
+        crate::JAMCONNECTOR_VERSION
+    }
+
     /// Current authoritative [`TransportState`].
     pub const fn transport(&self) -> TransportState {
         self.transport
@@ -1090,6 +1097,13 @@ impl GuestCore {
         self.snapshot
     }
 
+    /// Return the `JamConnector` build version string (SemVer).
+    ///
+    /// Audio-thread-safe: zero allocations, zero locks.
+    pub const fn version(&self) -> &'static str {
+        crate::JAMCONNECTOR_VERSION
+    }
+
     /// Reference to the underlying [`ClockSync`] filter.
     pub const fn clock_sync(&self) -> &ClockSync {
         &self.clock_sync
@@ -1484,6 +1498,16 @@ impl JamCore {
         match self {
             Self::Host(host) => host.clock_snapshot(),
             Self::Guest(guest) => guest.clock_snapshot(),
+        }
+    }
+
+    /// Return the `JamConnector` build version string (SemVer).
+    ///
+    /// Audio-thread-safe: zero allocations, zero locks.
+    pub const fn version(&self) -> &'static str {
+        match self {
+            Self::Host(host) => host.version(),
+            Self::Guest(guest) => guest.version(),
         }
     }
 }
