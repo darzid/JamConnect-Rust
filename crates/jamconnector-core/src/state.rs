@@ -236,16 +236,16 @@ impl HostCore {
         if peer_id == HOST_PEER_ID {
             return;
         }
-        self.peers.insert(
-            peer_id,
-            PeerSession {
-                authenticated: false,
-                info: None,
-                last_seen_us: now_us,
-                rate_window_start_us: now_us,
-                rate_window_count: 0,
-            },
-        );
+        // DataChannels open independently per peer, so a Guest's PeerHello may already
+        // have been processed (lazy registration in `on_packet_received`) before both
+        // local channels are open. Never reset an existing session's authentication.
+        self.peers.entry(peer_id).or_insert_with(|| PeerSession {
+            authenticated: false,
+            info: None,
+            last_seen_us: now_us,
+            rate_window_start_us: now_us,
+            rate_window_count: 0,
+        });
         self.schedule_next_liveness_wakeup(out);
     }
 
@@ -275,6 +275,24 @@ impl HostCore {
         bytes: &[u8],
         out: &mut Vec<CoreOutput>,
     ) {
+        if peer_id == HOST_PEER_ID {
+            return;
+        }
+        // Each DataChannel is an independent SCTP stream and opens independently per
+        // peer (W3C WebRTC §6.2), so a Guest's PeerHello can arrive on jam-reliable
+        // before both local channels are open and `PeerConnected` fires. Register the
+        // session lazily — the transport peer_id is already DTLS-authenticated — so
+        // the handshake is never silently dropped (Section 6.6).
+        if let std::collections::btree_map::Entry::Vacant(e) = self.peers.entry(peer_id) {
+            e.insert(PeerSession {
+                authenticated: false,
+                info: None,
+                last_seen_us: now_us,
+                rate_window_start_us: now_us,
+                rate_window_count: 0,
+            });
+            self.schedule_next_liveness_wakeup(out);
+        }
         let Some(session) = self.peers.get_mut(&peer_id) else {
             return;
         };
@@ -1142,13 +1160,12 @@ impl GuestCore {
         self.last_host_seen_us = now_us;
         self.clock_sync = ClockSync::new(now_us);
 
-        // Send PeerHello on jam-reliable
+        // Send PeerHello on jam-reliable. Clock acquisition starts only after Welcome
+        // (see the Welcome handler): jam-realtime and jam-reliable are independent SCTP
+        // streams with no cross-channel ordering, so an immediate SyncPing could reach
+        // the Host before PeerHello and be rejected as a pre-handshake session message.
         self.send_to_host(WireMessage::PeerHello(self.config.peer.to_hello()), out);
 
-        // Begin rapid clock acquisition immediately on jam-realtime
-        if let Some(ping) = self.clock_sync.poll_ping(now_us) {
-            self.send_to_host(WireMessage::SyncPing(ping), out);
-        }
         self.schedule_wakeup(out);
     }
 
@@ -1170,7 +1187,9 @@ impl GuestCore {
             return;
         }
 
-        if let Some(ping) = self.clock_sync.poll_ping(now_us) {
+        if self.phase == GuestPhase::Connected
+            && let Some(ping) = self.clock_sync.poll_ping(now_us)
+        {
             self.send_to_host(WireMessage::SyncPing(ping), out);
         }
 
@@ -1232,6 +1251,17 @@ impl GuestCore {
                 out.push(CoreOutput::AppEvent(AppEvent::RosterUpdated(
                     welcome.roster,
                 )));
+
+                // Handshake complete: begin rapid clock acquisition now that the Host
+                // has authenticated us, so SyncPing never races PeerHello across the
+                // independent DataChannels.
+                if let Some(ping) = self.clock_sync.poll_ping(now_us) {
+                    self.send_to_host(WireMessage::SyncPing(ping), out);
+                }
+                // Re-arm the timer: the pending wakeup is still the (5 s) liveness
+                // deadline from the handshake, so without this the next 250 ms
+                // acquisition ping would not be emitted.
+                self.schedule_wakeup(out);
             }
             WireMessage::SyncPong(pong) => {
                 let was_locked = self.clock_sync.valid_sample_count() > 0;
@@ -1441,7 +1471,13 @@ impl GuestCore {
 
     fn schedule_wakeup(&self, out: &mut Vec<CoreOutput>) {
         let liveness_deadline = self.last_host_seen_us.saturating_add(LIVENESS_TIMEOUT_US);
-        let next_wakeup_us = self.clock_sync.next_ping_at_us().min(liveness_deadline);
+        // While handshaking, no pings are emitted; wake only for the liveness timeout
+        // so a pending (past-due) ping deadline doesn't busy-loop the timer.
+        let next_wakeup_us = if self.phase == GuestPhase::Connected {
+            self.clock_sync.next_ping_at_us().min(liveness_deadline)
+        } else {
+            liveness_deadline
+        };
         out.push(CoreOutput::ScheduleWakeup { next_wakeup_us });
     }
 

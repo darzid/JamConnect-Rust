@@ -414,6 +414,8 @@ Immediately after `jam-reliable` opens, each app sends its identity and capabili
 | **`jam-realtime`** | `ordered: false`, `maxRetransmits: 0` | `SyncPing`, `SyncPong`, `MidiNote`, `MidiCC` |
 | **`jam-reliable`** | `ordered: true`, reliable | `PeerHello`, `Welcome`, `RosterUpdate`, `TransportRequest`, `TransportState`, `PatternChange`, `PermissionsUpdate`, `KickPeer`, `ProtocolError`, `Goodbye` |
 
+* **Cross-Channel Ordering (Handshake Invariants):** Each DataChannel is an independent SCTP stream, so `ordered: true` only guarantees ordering *within* one channel and channels open on independent schedules. The Host therefore registers a peer session lazily on the first packet from an authenticated transport `peer_id` (never silently dropping `PeerHello` that arrives before `PeerConnected`, which waits for both channels), and a Guest emits its first `SyncPing` only after `Welcome` so clock pings cannot overtake `PeerHello`.
+
 ### 6.2 Core Types & Permission Bitmasks
 
 ```rust
