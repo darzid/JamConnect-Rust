@@ -1,16 +1,19 @@
+import { RemoteCcController } from './controller.mjs';
 import {
   APP_PROFILES,
-  DEMO_CC_SPECS,
   DEMO_PERMISSIONS,
   PATTERN_STEPS,
   beatToTransportPosition,
-  decodePatternBytes,
-  encodePatternBytes,
+  decodePatternForSchema,
+  encodePatternForProfile,
   midiNoteName,
 } from './pattern.mjs';
 import { DemoSynthEngine } from './synth.mjs';
+import { MusicVisualizerEngine } from './visualizer.mjs';
 
 const synth = new DemoSynthEngine();
+const remoteController = new RemoteCcController();
+const visualizer = new MusicVisualizerEngine();
 
 let wasmModule = null;
 let connector = null;
@@ -48,12 +51,25 @@ const errorBox = $('error-box');
 const ledClock = $('led-clock');
 const bpmReadout = $('bpm-readout');
 const clockMeta = $('clock-meta');
+const workspacePanelTitle = $('workspace-panel-title');
+const instrumentPanel = $('instrument-panel');
+const controllerPanel = $('controller-panel');
+const visualizerPanel = $('visualizer-panel');
 const stepsGrid = $('steps-grid');
 const padsGrid = $('pads-grid');
+const localCcContainer = $('local-cc-container');
+const remoteCcContainer = $('remote-cc-container');
+const controllerPadsGrid = $('controller-pads-grid');
+const visualizerCanvas = $('visualizer-canvas');
+const vizStatsBadge = $('viz-stats-badge');
 const rosterContainer = $('roster-container');
 const peerCountBadge = $('peer-count-badge');
 const eventLog = $('event-log');
 const qrVideo = $('qr-video');
+
+function currentProfile() {
+  return APP_PROFILES[appProfileKey] ?? APP_PROFILES.jam303;
+}
 
 function appendLog(message, kind = '') {
   const entry = document.createElement('div');
@@ -107,7 +123,9 @@ function stopQrScanner() {
 async function startQrScanner(onDecoded) {
   stopQrScanner();
   if (!navigator.mediaDevices?.getUserMedia || typeof globalThis.BarcodeDetector === 'undefined') {
-    showError('Camera BarcodeDetector QR scanning is unavailable in this browser. Paste the JC1:/JA1: text payload instead.');
+    showError(
+      'Camera BarcodeDetector QR scanning is unavailable in this browser. Paste the JC1:/JA1: text payload instead.',
+    );
     return;
   }
   try {
@@ -156,12 +174,18 @@ function canControlTransport() {
 
 function canControlTempo() {
   return (
-    role === 'host' ||
-    (role === 'guest' && (localPermissions & DEMO_PERMISSIONS.CAN_TEMPO) !== 0)
+    role === 'host' || (role === 'guest' && (localPermissions & DEMO_PERMISSIONS.CAN_TEMPO) !== 0)
+  );
+}
+
+function canSendCc() {
+  return (
+    role === 'host' || (role === 'guest' && (localPermissions & DEMO_PERMISSIONS.CAN_SEND_CC) !== 0)
   );
 }
 
 function updateControlsUI() {
+  const profile = currentProfile();
   roleBadge.textContent = role === 'host' ? 'Host' : role === 'guest' ? 'Guest' : 'Idle';
   $('disconnect-btn').hidden = role === 'idle';
   $('host-signaling').hidden = role !== 'host';
@@ -177,9 +201,27 @@ function updateControlsUI() {
   $('bpm-input').disabled = !connector || !tempoAllowed;
   $('apply-bpm-btn').disabled = !connector || !tempoAllowed;
 
+  const isInstrument = profile.mode === 'instrument';
+  const isController = profile.mode === 'controller';
+  const isVisualizer = profile.mode === 'visualizer';
+
+  instrumentPanel.hidden = !isInstrument;
+  controllerPanel.hidden = !isController;
+  visualizerPanel.hidden = !isVisualizer;
+  $('broadcast-pattern-btn').hidden = !isInstrument;
+
+  if (isInstrument) {
+    workspacePanelTitle.textContent = `3. ${profile.label} — 16-Step Sequencer & Live MIDI / CC`;
+  } else if (isController) {
+    workspacePanelTitle.textContent = '3. Dynamic Remote CC Controller (Roster-Discovered)';
+  } else {
+    workspacePanelTitle.textContent = '3. Synchronized Music Visualizer (Clock + MIDI Reactive)';
+  }
+
   const patternAllowed =
-    role === 'host' ||
-    (role === 'guest' && (localPermissions & DEMO_PERMISSIONS.CAN_SEND_PATTERN) !== 0);
+    isInstrument &&
+    (role === 'host' ||
+      (role === 'guest' && (localPermissions & DEMO_PERMISSIONS.CAN_SEND_PATTERN) !== 0));
   $('broadcast-pattern-btn').disabled = !connector || !patternAllowed;
 
   transportStateBadge.textContent = transport.isPlaying ? 'Playing' : 'Stopped';
@@ -187,9 +229,13 @@ function updateControlsUI() {
 }
 
 function renderStepsGrid() {
+  if (currentProfile().mode !== 'instrument') {
+    stepsGrid.replaceChildren();
+    return;
+  }
   const buttons = [];
   for (let i = 0; i < PATTERN_STEPS; i += 1) {
-    const step = steps[i];
+    const step = steps[i] ?? { active: false, note: 60, velocity: 100 };
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'step-btn';
@@ -221,6 +267,7 @@ function drumShortName(note) {
 }
 
 function renderLivePads() {
+  const profile = currentProfile();
   const padSpecs =
     appProfileKey === 'jam909'
       ? [
@@ -229,27 +276,188 @@ function renderLivePads() {
           { label: 'Clap (39)', note: 39 },
           { label: 'Hat (42)', note: 42 },
         ]
-      : [36, 38, 39, 41, 43, 46, 48, 51].map((note) => ({ label: midiNoteName(note), note }));
+      : appProfileKey === 'jam-fm'
+        ? [60, 62, 63, 65, 67, 70, 72, 75].map((note) => ({ label: midiNoteName(note), note }))
+        : [36, 38, 39, 41, 43, 46, 48, 51].map((note) => ({ label: midiNoteName(note), note }));
 
-  const nodes = padSpecs.map(({ label, note }) => {
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = 'pad-btn';
-    btn.textContent = label;
-    btn.addEventListener('click', () => {
-      synth.triggerNote(appProfileKey, note, 115, 0);
+  const makePadNodes = (triggerLocalAudio) =>
+    padSpecs.map(({ label, note }) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'pad-btn';
+      btn.textContent = label;
+      btn.addEventListener('click', () => {
+        if (triggerLocalAudio) {
+          synth.triggerNote(appProfileKey, note, 115, 0);
+        }
+        if (connector) {
+          try {
+            connector.sendMidiNote('broadcast', 0, note, 115, true, undefined);
+            appendLog(`Sent MIDI Note ${label} (${note})`, 'highlight');
+          } catch (err) {
+            showError(String(err));
+          }
+        }
+      });
+      return btn;
+    });
+
+  padsGrid.replaceChildren(...makePadNodes(profile.mode === 'instrument'));
+  controllerPadsGrid.replaceChildren(...makePadNodes(false));
+}
+
+function renderLocalCcSliders() {
+  const profile = currentProfile();
+  const specs = profile.supportedCc ?? [];
+  const rows = specs.map((spec) => {
+    const wrap = document.createElement('div');
+    wrap.className = 'cc-slider-row';
+
+    const label = document.createElement('label');
+    const inputId = `local-cc-${spec.cc}`;
+    label.htmlFor = inputId;
+
+    const valSpan = document.createElement('span');
+    valSpan.id = `local-cc-val-${spec.cc}`;
+    const currentVal = synth.getCcValue(spec.cc, spec.is_14bit);
+    valSpan.textContent = String(currentVal);
+
+    const bitsTag = spec.is_14bit ? ' (14-bit)' : '';
+    label.textContent = `CC ${spec.cc} ${spec.name}${bitsTag}: `;
+    label.appendChild(valSpan);
+
+    const input = document.createElement('input');
+    input.id = inputId;
+    input.type = 'range';
+    input.min = String(spec.min);
+    input.max = String(spec.max);
+    input.value = String(currentVal);
+    input.dataset.cc = String(spec.cc);
+    input.dataset.is14bit = spec.is_14bit ? '1' : '0';
+
+    input.addEventListener('input', () => {
+      const value = Number(input.value);
+      valSpan.textContent = String(value);
+      synth.applyMidiCC(spec.cc, value, spec.is_14bit);
       if (connector) {
         try {
-          connector.sendMidiNote('broadcast', 0, note, 115, true, undefined);
-          appendLog(`Sent MIDI Note ${label} (${note})`, 'highlight');
-        } catch (err) {
-          showError(String(err));
+          connector.sendMidiCC('broadcast', 0, spec.cc, value, spec.is_14bit);
+        } catch {
+          // Ignore if guest lacks CAN_SEND_CC.
         }
       }
     });
-    return btn;
+
+    wrap.appendChild(label);
+    wrap.appendChild(input);
+    return wrap;
   });
-  padsGrid.replaceChildren(...nodes);
+
+  localCcContainer.replaceChildren(...rows);
+}
+
+function syncLocalCcSlidersFromSynth() {
+  const profile = currentProfile();
+  for (const spec of profile.supportedCc ?? []) {
+    const input = $(`local-cc-${spec.cc}`);
+    const valSpan = $(`local-cc-val-${spec.cc}`);
+    if (input && valSpan) {
+      const val = synth.getCcValue(spec.cc, spec.is_14bit);
+      input.value = String(val);
+      valSpan.textContent = String(val);
+    }
+  }
+}
+
+function renderRemoteControllerPanel() {
+  const targets = remoteController.getTargets();
+  if (targets.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'subtitle';
+    empty.textContent =
+      'No remote peers with advertised supported_cc parameters yet. Connect to a JamConnect session with 303, 909, or FM Synth peers.';
+    remoteCcContainer.replaceChildren(empty);
+    return;
+  }
+
+  const ccEnabled = !connector || canSendCc();
+
+  // Strictly DOM text nodes only — never innerHTML — to prevent XSS from untrusted peer names or CC names.
+  const cards = targets.map((target) => {
+    const card = document.createElement('div');
+    card.className = 'cc-target-card';
+
+    const header = document.createElement('div');
+    header.className = 'row';
+    header.style.justifyContent = 'space-between';
+
+    const title = document.createElement('strong');
+    const roleTag = target.peerId === 0 ? 'HOST' : `PEER #${target.peerId}`;
+    title.textContent = `${target.displayName} [${target.appType}]`;
+
+    const badge = document.createElement('span');
+    badge.className = 'badge';
+    badge.textContent = roleTag;
+
+    header.appendChild(title);
+    header.appendChild(badge);
+    card.appendChild(header);
+
+    for (const ctrl of target.controls) {
+      const row = document.createElement('div');
+      row.className = 'cc-slider-row';
+
+      const label = document.createElement('label');
+      const sliderId = `remote-cc-${target.peerId}-${ctrl.cc}`;
+      label.htmlFor = sliderId;
+
+      const valueSpan = document.createElement('span');
+      valueSpan.id = `remote-cc-val-${target.peerId}-${ctrl.cc}`;
+      const currentVal = remoteController.getControlValue(target.peerId, ctrl.cc);
+      valueSpan.textContent = String(currentVal);
+
+      const resolution = ctrl.is14bit ? ' 14-bit' : '';
+      label.textContent = `CC ${ctrl.cc} · ${ctrl.name} (${ctrl.min}–${ctrl.max}${resolution}): `;
+      label.appendChild(valueSpan);
+
+      const input = document.createElement('input');
+      input.id = sliderId;
+      input.type = 'range';
+      input.min = String(ctrl.min);
+      input.max = String(ctrl.max);
+      input.value = String(currentVal);
+      input.disabled = !ccEnabled;
+
+      input.addEventListener('input', () => {
+        const raw = Number(input.value);
+        const dispatched = remoteController.setControlValue(
+          target.peerId,
+          ctrl.cc,
+          raw,
+          (dest, ch, ccNum, val, is14) => {
+            if (connector) {
+              try {
+                connector.sendMidiCC(dest, ch, ccNum, val, is14);
+              } catch (err) {
+                showError(String(err));
+              }
+            }
+          },
+        );
+        if (dispatched) {
+          valueSpan.textContent = String(dispatched.value);
+        }
+      });
+
+      row.appendChild(label);
+      row.appendChild(input);
+      card.appendChild(row);
+    }
+
+    return card;
+  });
+
+  remoteCcContainer.replaceChildren(...cards);
 }
 
 function renderRoster() {
@@ -274,7 +482,9 @@ function renderRoster() {
     const info = document.createElement('span');
     const rttMs = Math.round((peer.rttUs ?? 0) / 1000);
     const tag = peer.peerId === 0 ? 'HOST' : `GUEST #${peer.peerId}`;
-    info.textContent = `${peer.displayName} [${peer.appType}] · ${tag} · ${rttMs} ms`;
+    const ccCount = Array.isArray(peer.supportedCc) ? peer.supportedCc.length : 0;
+    const ccNote = ccCount > 0 ? ` · ${ccCount} CC` : '';
+    info.textContent = `${peer.displayName} [${peer.appType}] · ${tag} · ${rttMs} ms${ccNote}`;
     top.appendChild(info);
 
     if (role === 'host' && peer.peerId !== 0) {
@@ -354,7 +564,9 @@ function handleAppEvent(event) {
       break;
     case 'rosterUpdated':
       peers = event.peers;
+      remoteController.updateRoster(peers, assignedPeerId);
       renderRoster();
+      renderRemoteControllerPanel();
       break;
     case 'transportChanged':
       transport = event.transport;
@@ -378,8 +590,11 @@ function handleAppEvent(event) {
         p.peerId === event.peerId ? { ...p, permissions: event.permissions } : p,
       );
       renderRoster();
+      renderRemoteControllerPanel();
       updateControlsUI();
-      appendLog(`Permissions updated for peer #${event.peerId} (mask 0x${event.permissions.toString(16)})`);
+      appendLog(
+        `Permissions updated for peer #${event.peerId} (mask 0x${event.permissions.toString(16)})`,
+      );
       break;
     case 'syncQualityChanged': {
       const rttMs = (event.quality.rttUs / 1000).toFixed(1);
@@ -391,22 +606,44 @@ function handleAppEvent(event) {
     case 'midiReceived': {
       const ev = event.event;
       if (ev.kind === 'note' && ev.isOn) {
-        const delaySec = Math.max(0, (ev.scheduledLocalTimeUs - performance.now() * 1000) / 1_000_000);
+        const delaySec = Math.max(
+          0,
+          (ev.scheduledLocalTimeUs - performance.now() * 1000) / 1_000_000,
+        );
         synth.triggerNote(appProfileKey, ev.note, ev.velocity, delaySec);
+        visualizer.onMidiNote({
+          sender: ev.sender,
+          note: ev.note,
+          velocity: ev.velocity,
+          isOn: ev.isOn,
+        });
         appendLog(`MIDI Note from #${ev.sender}: ${midiNoteName(ev.note)} vel ${ev.velocity}`);
       } else if (ev.kind === 'controlChange') {
         const applied = synth.applyMidiCC(ev.cc, ev.value, ev.is14bit);
         if (applied) {
-          syncCcSlidersFromSynth();
+          syncLocalCcSlidersFromSynth();
+        }
+        visualizer.onMidiCC({ cc: ev.cc, value: ev.value, is14bit: ev.is14bit });
+        if (remoteController.recordIncomingCc(ev.sender, ev.cc, ev.value)) {
+          const slider = $(`remote-cc-${ev.sender}-${ev.cc}`);
+          const valSpan = $(`remote-cc-val-${ev.sender}-${ev.cc}`);
+          if (slider && valSpan) {
+            slider.value = String(ev.value);
+            valSpan.textContent = String(ev.value);
+          }
         }
         appendLog(`MIDI CC ${ev.cc}=${ev.value} from #${ev.sender}`);
       }
       break;
     }
     case 'patternReceived': {
-      const decoded = decodePatternBytes(event.payload);
+      const decoded = decodePatternForSchema(event.schemaVersion, event.payload);
       if (decoded) {
-        steps = decoded;
+        steps = decoded.steps;
+        if (decoded.fmPatch) {
+          synth.applyFmPatch(decoded.fmPatch);
+          syncLocalCcSlidersFromSynth();
+        }
         renderStepsGrid();
         appendLog(
           `Pattern received from #${event.sender} (${event.schemaVersion}, ${event.payload.length} B)`,
@@ -419,18 +656,6 @@ function handleAppEvent(event) {
       showError(`${event.code}: ${event.detail}`);
       break;
   }
-}
-
-function syncCcSlidersFromSynth() {
-  const cutoff = Math.round(synth.cutoffNorm * 127);
-  const res = Math.round(synth.resonanceNorm * 127);
-  const decay = Math.round(synth.decayNorm * 127);
-  $('cc-cutoff').value = String(cutoff);
-  $('cc-cutoff-val').textContent = String(cutoff);
-  $('cc-res').value = String(res);
-  $('cc-res-val').textContent = String(res);
-  $('cc-decay').value = String(decay);
-  $('cc-decay-val').textContent = String(decay);
 }
 
 function disconnectSession() {
@@ -449,6 +674,7 @@ function disconnectSession() {
   pendingInvitePeerId = null;
   localPermissions = DEMO_PERMISSIONS.NONE;
   peers = [];
+  remoteController.updateRoster([], null);
   lastTriggeredTotalStep = -1;
   activeStepIndex = -1;
   statusDot.className = 'status-dot';
@@ -457,6 +683,7 @@ function disconnectSession() {
   $('host-qr-wrap').hidden = true;
   $('guest-qr-wrap').hidden = true;
   renderRoster();
+  renderRemoteControllerPanel();
   renderStepsGrid();
   updateControlsUI();
 }
@@ -470,7 +697,7 @@ function startHost() {
   disconnectSession();
   showError('');
 
-  const profile = APP_PROFILES[appProfileKey];
+  const profile = currentProfile();
   const displayName = $('display-name-input').value.trim() || 'Host';
   const initialBpm = Number($('bpm-input').value) || 120;
 
@@ -480,7 +707,7 @@ function startHost() {
       appType: profile.appType,
       appVersion: '0.1.0',
       patternSchema: profile.patternSchema,
-      supportedCc: DEMO_CC_SPECS,
+      supportedCc: profile.supportedCc,
       initialBpm,
       quantum: 4,
       defaultGuestPermissions: DEMO_PERMISSIONS.DEFAULT_GUEST,
@@ -494,6 +721,7 @@ function startHost() {
     syncBadge.textContent = 'Clock Authority';
     appendLog(`Started Host session (${profile.appType}, ${initialBpm} BPM)`, 'highlight');
     updateControlsUI();
+    renderRemoteControllerPanel();
   } catch (err) {
     showError(String(err));
   }
@@ -508,7 +736,7 @@ function startGuest() {
   disconnectSession();
   showError('');
 
-  const profile = APP_PROFILES[appProfileKey];
+  const profile = currentProfile();
   const displayName = $('display-name-input').value.trim() || 'Guest';
 
   try {
@@ -517,7 +745,7 @@ function startGuest() {
       appType: profile.appType,
       appVersion: '0.1.0',
       patternSchema: profile.patternSchema,
-      supportedCc: DEMO_CC_SPECS,
+      supportedCc: profile.supportedCc,
     });
     connector.setEventCallback(handleAppEvent);
     role = 'guest';
@@ -526,24 +754,37 @@ function startGuest() {
     syncBadge.textContent = 'Sync: waiting';
     appendLog(`Initialized Guest (${profile.appType})`, 'highlight');
     updateControlsUI();
+    renderRemoteControllerPanel();
   } catch (err) {
     showError(String(err));
   }
 }
 
-// High-resolution lookahead loop driven directly by Rust/WASM `getClockReading()`
-function clockLoop() {
+// High-resolution lookahead & visualizer loop driven directly by Rust/WASM `getClockReading()`
+function clockLoop(nowMs) {
+  let reading = {
+    isPlaying: false,
+    beat: 0,
+    phase: 0,
+    bpm: transport.bpm,
+    quantum: transport.quantum,
+  };
+
   if (connector) {
     try {
       const snap = connector.getClockState();
-      const reading = connector.getClockReading(undefined);
+      reading = connector.getClockReading(undefined);
       const pos = beatToTransportPosition(reading.beat, reading.quantum);
 
       ledClock.textContent = `${String(pos.bar).padStart(2, '0')} : ${pos.beatInBar} : ${pos.sixteenthInBeat}`;
       const offsetMs = (snap.currentOffsetUs / 1000).toFixed(1);
       clockMeta.textContent = `Offset: ${offsetMs} ms · Rev: ${snap.transport.revision}`;
 
-      if (reading.isPlaying && pos.totalStep !== lastTriggeredTotalStep) {
+      if (
+        currentProfile().mode === 'instrument' &&
+        reading.isPlaying &&
+        pos.totalStep !== lastTriggeredTotalStep
+      ) {
         lastTriggeredTotalStep = pos.totalStep;
         activeStepIndex = pos.stepIndex;
         renderStepsGrid();
@@ -556,15 +797,37 @@ function clockLoop() {
       // Ignore transient reads during disconnect.
     }
   }
+
+  if (currentProfile().mode === 'visualizer' && visualizerCanvas) {
+    const state = visualizer.updateClock(reading, nowMs);
+    const ctx = visualizerCanvas.getContext('2d');
+    if (ctx) {
+      visualizer.renderToCanvas(ctx, visualizerCanvas.width, visualizerCanvas.height);
+    }
+    const pulsePct = Math.round(state.beatPulse * 100);
+    vizStatsBadge.textContent = `Beat Pulse: ${pulsePct}% · Step: ${state.activeStep >= 0 ? state.activeStep + 1 : '--'} · Bursts: ${state.burstCount}`;
+  }
+
   requestAnimationFrame(clockLoop);
 }
 
 // Bind UI events
 $('app-profile-select').addEventListener('change', (ev) => {
   appProfileKey = ev.target.value;
-  steps = structuredClone(APP_PROFILES[appProfileKey].defaultSteps);
+  const profile = currentProfile();
+  steps = structuredClone(profile.defaultSteps);
+  lastTriggeredTotalStep = -1;
+  activeStepIndex = -1;
   renderStepsGrid();
   renderLivePads();
+  renderLocalCcSliders();
+  renderRemoteControllerPanel();
+  updateControlsUI();
+  if (connector) {
+    appendLog(
+      `Switched local mode to ${profile.label} (${profile.appType}). Restart Host/Guest to advertise the new appType in PeerHello.`,
+    );
+  }
 });
 
 $('mute-btn').addEventListener('click', () => {
@@ -578,6 +841,12 @@ $('start-guest-btn').addEventListener('click', startGuest);
 $('disconnect-btn').addEventListener('click', disconnectSession);
 $('clear-log-btn').addEventListener('click', () => eventLog.replaceChildren());
 
+$('viz-test-note-btn').addEventListener('click', () => {
+  const note = 48 + Math.floor(Math.random() * 24);
+  visualizer.onMidiNote({ sender: 0, note, velocity: 118, isOn: true });
+  appendLog(`Triggered local visualizer burst (${midiNoteName(note)})`);
+});
+
 $('create-invite-btn').addEventListener('click', async () => {
   if (!connector || role !== 'host') return;
   showError('');
@@ -588,7 +857,10 @@ $('create-invite-btn').addEventListener('click', async () => {
     $('host-invite-out').value = invite.payload;
     mountQrSvg($('host-qr-box'), invite.qrSvg);
     $('host-qr-wrap').hidden = false;
-    appendLog(`Invite ready for Guest #${invite.peerId} (${invite.payload.length} chars)`, 'highlight');
+    appendLog(
+      `Invite ready for Guest #${invite.peerId} (${invite.payload.length} chars)`,
+      'highlight',
+    );
   } catch (err) {
     showError(String(err));
   }
@@ -609,7 +881,10 @@ $('complete-handshake-btn').addEventListener('click', async () => {
   showError('');
   try {
     await connector.completeHandshake(pendingInvitePeerId, answer);
-    appendLog(`Applied Guest #${pendingInvitePeerId} answer — establishing WebRTC DataChannels...`, 'highlight');
+    appendLog(
+      `Applied Guest #${pendingInvitePeerId} answer — establishing WebRTC DataChannels...`,
+      'highlight',
+    );
     $('host-answer-in').value = '';
     $('host-qr-wrap').hidden = true;
     pendingInvitePeerId = null;
@@ -682,8 +957,9 @@ $('latency-slider').addEventListener('input', (ev) => {
 
 $('broadcast-pattern-btn').addEventListener('click', () => {
   if (!connector) return;
-  const profile = APP_PROFILES[appProfileKey];
-  const bytes = encodePatternBytes(steps);
+  const profile = currentProfile();
+  if (!profile.patternSchema) return;
+  const bytes = encodePatternForProfile(appProfileKey, steps, synth.getFmPatch());
   try {
     connector.sendPattern('broadcast', profile.appType, profile.patternSchema, bytes, undefined);
     appendLog(`Broadcasted ${bytes.length}-byte pattern (${profile.patternSchema})`, 'highlight');
@@ -692,28 +968,11 @@ $('broadcast-pattern-btn').addEventListener('click', () => {
   }
 });
 
-for (const [id, valId, cc] of [
-  ['cc-cutoff', 'cc-cutoff-val', 74],
-  ['cc-res', 'cc-res-val', 71],
-  ['cc-decay', 'cc-decay-val', 75],
-]) {
-  $(id).addEventListener('input', (ev) => {
-    const value = Number(ev.target.value);
-    $(valId).textContent = String(value);
-    synth.applyMidiCC(cc, value, false);
-    if (connector) {
-      try {
-        connector.sendMidiCC('broadcast', 0, cc, value, false);
-      } catch {
-        // Ignore if guest lacks CAN_SEND_CC.
-      }
-    }
-  });
-}
-
 async function boot() {
   renderStepsGrid();
   renderLivePads();
+  renderLocalCcSliders();
+  renderRemoteControllerPanel();
   renderRoster();
   updateControlsUI();
 
@@ -733,7 +992,9 @@ async function boot() {
     );
   } catch {
     wasmMissingBanner.hidden = false;
-    appendLog('WASM bundle not found at ../pkg/jamconnector_bindings_wasm.js — run `npm run build:wasm`');
+    appendLog(
+      'WASM bundle not found at ../pkg/jamconnector_bindings_wasm.js — run `npm run build:wasm`',
+    );
   }
 
   requestAnimationFrame(clockLoop);
