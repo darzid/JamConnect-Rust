@@ -1,0 +1,20 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/jamconnector-core",
+    "crates/jamconnector-sim",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/darzid/JamConnect-Rust"
+
+[workspace.dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_bytes = "0.11"
+ciborium = "0.2"
+bitflags = { version = "2.6", features = ["serde"] }
+flate2 = "1.0"
+base45 = "3.1"

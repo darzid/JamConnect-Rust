@@ -1,0 +1,15 @@
+[package]
+name = "jamconnector-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Platform-independent Sans-IO core for JamConnect"
+
+[dependencies]
+base45.workspace = true
+bitflags.workspace = true
+ciborium.workspace = true
+flate2.workspace = true
+serde.workspace = true
+serde_bytes.workspace = true

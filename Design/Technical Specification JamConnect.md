@@ -29,7 +29,16 @@ Overview of the intended components:
 
 ---
 
-# Technical Specification: JamConnect (v1.0)
+# Technical Specification: JamConnect (v1.1)
+
+> **Revision History:**
+> - **v1.0:** Initial architecture, wire protocol (`PROTOCOL_VERSION = 1`), clock sync, permissions, and 4-component roadmap.
+> - **v1.1:** Incorporated pre-Phase 1 design refinements (wire `PROTOCOL_VERSION` remains `1`):
+>   1. Added 16-byte mDNS UUID support (`CompactAddress::MdnsUuid`) to `CompactCandidate` for browser `.local` candidates.
+>   2. Clarified synchronous Sans-IO `jamconnector-core` vs. asynchronous platform `WebRtcTransport` adapters.
+>   3. Added `last_rtt_us` to `SyncPing` for Host roster reporting and defined a 5-second inactivity disconnect timeout.
+>   4. Added explicit `TransportRequest::Pause { quantize }` alongside `Stop { quantize }` (which resets `anchor_beat` to `0.0`).
+>   5. Introduced a `SignalingProvider` abstraction so Serverless QR/text-blob (`JC1:`/`JA1:`) ships in Phases 1–2 while Rendezvous plugs in later.
 
 ## 1. Objective & System Overview
 
@@ -65,9 +74,10 @@ jamconnect/
 │   │   └── src/
 │   │       ├── protocol.rs               # WireEnvelope, WireMessage, Permissions, CBOR codec
 │   │       ├── clock.rs                  # NTP-style sync, RTT filter, clock slewing, SeqLock snapshot
-│   │       ├── sdp.rs                    # SDP stripping, binary packing, Deflate + Base45
+│   │       ├── sdp.rs                    # SDP stripping, binary packing (IPv4/IPv6/mDNS), Deflate + Base45
+│   │       ├── signaling.rs              # SignalingProvider trait & Serverless QR/text-blob provider
 │   │       ├── state.rs                  # Host & Guest Sans-IO state machines
-│   │       └── transport.rs              # Transport trait, CoreInput, CoreOutput
+│   │       └── transport.rs              # Async WebRtcTransport adapter trait, CoreInput, CoreOutput
 │   ├── jamconnector-sim/                 # Deterministic mock network (latency, jitter, packet loss)
 │   ├── jamconnector-transport-native/    # Tokio + webrtc-rs implementation of Transport
 │   ├── jamconnector-transport-wasm/      # web-sys RTCPeerConnection implementation of Transport
@@ -104,9 +114,11 @@ flate2 = "1.0"
 base45 = "3.1"
 ```
 
-### 2.2 Sans-IO Core & `Transport` Trait Design
+### 2.2 Sans-IO Core, Async `WebRtcTransport` & `SignalingProvider`
 
-`jamconnector-core` never spawns threads, never calls `std::time::Instant::now()` directly, and never performs network I/O. Instead, the platform driver (Tokio on native, browser event loop on WASM, or the simulator in tests) drives the core via discrete `CoreInput` events and executes the returned `CoreOutput` commands.
+`jamconnector-core` is **100% synchronous Sans-IO**: it never spawns threads, never calls `std::time::Instant::now()` directly, never pulls in an async runtime, and never performs network I/O. The platform driver (Tokio on native, browser event loop on WASM, or the deterministic simulator in tests) drives the core via discrete `CoreInput` events and executes the returned `CoreOutput` commands.
+
+By contrast, WebRTC offer/answer creation and ICE gathering (up to 1,500 ms) are inherently asynchronous on both native (`webrtc-rs` / Tokio `Future`) and browsers (`web-sys` / JS `Promise`). Therefore, the platform adapter trait `WebRtcTransport` uses async handshake methods while keeping packet send/close synchronous, and `SignalingProvider` decouples invite/answer exchange from the underlying transport so Serverless QR/text-blob and future Rendezvous modes share one interface.
 
 ```rust
 /// Logical WebRTC DataChannel selector.
@@ -131,7 +143,7 @@ pub enum CoreInput {
     PeerConnected { peer_id: PeerId, now_us: u64 },
     /// WebRTC connection to a peer closed or timed out.
     PeerDisconnected { peer_id: PeerId, now_us: u64 },
-    /// Local application command (Play, Stop, SendMidi, Kick, etc.).
+    /// Local application command (Play, Pause, Stop, SetBpm, SendMidi, Kick, etc.).
     LocalCommand(LocalCommand),
 }
 
@@ -152,25 +164,54 @@ pub enum CoreOutput {
 }
 
 /// Platform-specific WebRTC adapter trait implemented by
-/// `jamconnector-transport-native` and `jamconnector-transport-wasm`.
+/// `jamconnector-transport-native` (Tokio) and `jamconnector-transport-wasm` (JS Promises).
 pub trait WebRtcTransport {
     type Error;
 
-    /// Create a new RTCPeerConnection and return the raw local SDP Offer
-    /// (after ICE gathering completes or times out).
-    fn create_offer(&mut self) -> Result<(PeerId, String), Self::Error>;
+    /// Create a new RTCPeerConnection and asynchronously return the raw local SDP Offer
+    /// (after ICE gathering completes or reaches the 1500 ms timeout).
+    fn create_offer(
+        &mut self,
+    ) -> impl core::future::Future<Output = Result<(PeerId, String), Self::Error>>;
 
-    /// Accept a remote SDP Offer, create the local Answer, and return raw SDP.
-    fn accept_offer(&mut self, remote_sdp: &str) -> Result<(PeerId, String), Self::Error>;
+    /// Accept a remote SDP Offer, create the local Answer, and return raw SDP asynchronously.
+    fn accept_offer(
+        &mut self,
+        remote_sdp: &str,
+    ) -> impl core::future::Future<Output = Result<(PeerId, String), Self::Error>>;
 
     /// Complete the handshake on the Host using the Guest's raw SDP Answer.
-    fn apply_answer(&mut self, peer_id: PeerId, remote_sdp: &str) -> Result<(), Self::Error>;
+    fn apply_answer(
+        &mut self,
+        peer_id: PeerId,
+        remote_sdp: &str,
+    ) -> impl core::future::Future<Output = Result<(), Self::Error>>;
 
     /// Send raw bytes over the specified DataChannel.
     fn send(&mut self, peer_id: PeerId, channel: ChannelKind, bytes: &[u8]) -> Result<(), Self::Error>;
 
     /// Close and clean up a peer connection.
     fn close(&mut self, peer_id: PeerId);
+}
+
+/// Pluggable signaling abstraction implemented by Serverless QR/text-blob (`JC1:`/`JA1:`)
+/// in Phases 1–2, and extensible to Rendezvous relays or LAN mDNS without breaking changes.
+pub trait SignalingProvider {
+    type Error;
+    type InvitePayload;
+    type AnswerPayload;
+
+    /// Encode or publish a Host SDP Offer into a shareable invite payload.
+    fn encode_invite(&self, raw_offer_sdp: &str) -> Result<Self::InvitePayload, Self::Error>;
+
+    /// Decode or fetch a Host SDP Offer from an invite payload.
+    fn decode_invite(&self, invite: &Self::InvitePayload) -> Result<String, Self::Error>;
+
+    /// Encode or publish a Guest SDP Answer for the Host.
+    fn encode_answer(&self, raw_answer_sdp: &str) -> Result<Self::AnswerPayload, Self::Error>;
+
+    /// Decode or fetch a Guest SDP Answer on the Host.
+    fn decode_answer(&self, answer: &Self::AnswerPayload) -> Result<String, Self::Error>;
 }
 ```
 
@@ -183,14 +224,14 @@ pub trait WebRtcTransport {
 * **Advantage:** The Host remains the single source of truth for time, transport, and permissions. Messages from Guest A to Guest B route through the Host, which validates permissions and forwards them (typically adding only 1 to 3 ms on local Wi-Fi).
 
 ### Signaling Modes (Key Design Decision)
-Establishing a WebRTC connection requires exchanging an **SDP Offer/Answer** and **ICE candidates**. Two supported flows must be distinguished in the specification:
+Establishing a WebRTC connection requires exchanging an **SDP Offer/Answer** and **ICE candidates**. Both flows sit behind the `SignalingProvider` trait:
 
-1. **Fully Serverless (QR / Text Blob):**
-   * The Host generates a WebRTC Offer, waits for ICE gathering (with a max timeout of 1500 ms), strips unnecessary SDP lines, compresses the payload (CBOR + Deflate + Base45), and displays it as a **QR code (Error Correction Level L)** as well as a copyable text string.
-   * The Guest scans the QR code and generates a compressed **Answer QR code**.
-   * The Host scans the Answer QR code -> connection is active.
-2. **Short Code + Token (Optional Rendezvous Mode):**
-   * A full SDP cannot fit into a manually typed 6-character code. If users want to manually enter a short `code + token` without scanning a QR code, one of these two mechanisms is required:
+1. **Fully Serverless (QR / Text Blob — Phases 1–2 Primary Mode):**
+   * The Host generates a WebRTC Offer, waits for ICE gathering (with a max timeout of 1500 ms), strips unnecessary SDP lines, compresses the payload (CBOR + Deflate + Base45), and displays it as a **QR code (Error Correction Level L)** as well as a copyable text string (`JC1:...`).
+   * The Guest scans the QR code (or pastes the text) and generates a compressed **Answer QR code / text string** (`JA1:...`).
+   * The Host scans or pastes the Answer -> connection is active.
+2. **Short Code + Token (Optional Rendezvous Mode — Future Plug-in):**
+   * A full SDP cannot fit into a manually typed 6-character code. Because signaling is abstracted behind `SignalingProvider`, either of these mechanisms can plug in later without breaking changes to `jamconnector-core`:
      * **LAN Discovery (mDNS / UDP Broadcast):** Works only on the same Wi-Fi network (supported on Android/Windows, not directly from a browser without a local bridge).
      * **Stateless Signaling Relay (Recommended Fallback):** A minimal, open-source WebSocket/HTTP relay that temporarily (60-second TTL) maps the SDP Offer/Answer to a session code + token. All actual music and MIDI traffic remains 100% peer-to-peer via WebRTC.
 
@@ -201,7 +242,18 @@ A raw browser WebRTC SDP with ICE candidates is typically **2,500 to 4,000 bytes
 1. **Semantic Extraction (`sdp_to_compact`):**
    Parse the raw RFC 8866 SDP and extract only the fields required for a DataChannel-only WebRTC connection:
    ```rust
-   #[derive(Debug, Clone, Serialize, Deserialize)]
+   #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+   pub enum CompactAddress {
+       /// Raw 4-byte IPv4 address.
+       V4([u8; 4]),
+       /// Raw 16-byte IPv6 address.
+       V6([u8; 16]),
+       /// Raw 16-byte UUID for browser-obfuscated `<uuid>.local` mDNS host candidates.
+       /// Reconstructed as canonical hyphenated lowercase `<uuid>.local` during SDP rebuild.
+       MdnsUuid([u8; 16]),
+   }
+
+   #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
    pub struct CompactSdp {
        pub ufrag: String,               // a=ice-ufrag (4..16 chars)
        pub pwd: String,                 // a=ice-pwd (22..32 chars)
@@ -211,32 +263,30 @@ A raw browser WebRTC SDP with ICE candidates is typically **2,500 to 4,000 bytes
        pub candidates: Vec<CompactCandidate>,
    }
 
-   #[derive(Debug, Clone, Serialize, Deserialize)]
+   #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
    pub struct CompactCandidate {
-       /// 4 bytes for IPv4, 16 bytes for IPv6 (drops TCP & redundant mDNS duplicates).
-       #[serde(with = "serde_bytes")]
-       pub ip: Vec<u8>,
+       pub address: CompactAddress,
        pub port: u16,
        pub priority: u32,
        /// 0 = host, 1 = srflx, 2 = relay
        pub cand_type: u8,
    }
    ```
-   *Candidate filtering rules:* Keep at most 4 UDP candidates (prioritizing IPv4 LAN `host` candidates, followed by `srflx` if present). Discard TCP candidates, link-local `169.254.x.x` addresses, and redundant `raddr`/`rport` fields.
+   *Candidate filtering rules:* Keep at most 4 UDP candidates (prioritizing IPv4 LAN `host` candidates, then `<uuid>.local` mDNS `host` candidates so clipboard-only desktop browser sessions work without camera/mic permission or STUN, followed by `srflx` and IPv6 if present). Discard TCP candidates, link-local `169.254.x.x` addresses, duplicate candidates, and redundant `raddr`/`rport` fields.
 
 2. **Binary Serialization & Deflate:**
-   * Serialize `CompactSdp` with CBOR (typical size: **110–180 bytes**).
+   * Serialize `CompactSdp` with CBOR (typical size: **110–185 bytes**).
    * Prefix with a 1-byte flags header (`0x00` = uncompressed, `0x01` = raw Deflate). Apply raw Deflate (`flate2`, level 9) only if it reduces byte length.
 
 3. **Base45 QR-Optimized Encoding:**
    * Encode the final bytes using **Base45** (RFC 9285, alphabet `0-9A-Z $%*+-./:`).
    * Because Base45 uses only characters from the **QR Alphanumeric mode** (11 bits per 2 characters), it is ~33% denser inside a QR code than Base64URL (which forces 8-bit Byte mode).
    * Prepend a 4-character prefix: `"JC1:"` for a Host Offer or `"JA1:"` for a Guest Answer.
-   * **Resulting QR string:** Typically **180–290 characters** (well below the 600-character limit).
+   * **Resulting QR string:** Typically **180–300 characters** (well below the 600-character limit).
 
 4. **SDP Reconstruction (`compact_to_sdp`):**
    * Strip prefix, Base45-decode, optionally inflate, and deserialize `CompactSdp`.
-   * Interpolate the fields into a deterministic, standards-compliant WebRTC DataChannel SDP template (`m=application 9 UDP/DTLS/SCTP webrtc-datachannel`, `a=sctp-port:5000`, `a=ice-options:trickle`, reconstructed `a=fingerprint:sha-256 ...`, and `a=candidate:...` lines).
+   * Interpolate the fields into a deterministic, standards-compliant WebRTC DataChannel SDP template (`m=application 9 UDP/DTLS/SCTP webrtc-datachannel`, `a=sctp-port:5000`, `a=ice-options:trickle`, reconstructed `a=fingerprint:sha-256 ...`, and `a=candidate:...` lines with `CompactAddress::MdnsUuid` formatted back to `<uuid>.local`).
 
 ### WebRTC Channels (DataChannels & Media)
 Each peer connection opens two separate DataChannels with opposing delivery guarantees:
@@ -253,10 +303,12 @@ Each peer connection opens two separate DataChannels with opposing delivery guar
 
 Synchronization is the core requirement of JamConnect. Sending traditional MIDI Clock pulses (24 PPQN) over Wi-Fi/WebRTC is unsuitable due to network jitter. JamConnect therefore uses a **deterministic timeline model** (similar to Ableton Link + NTP).
 
-### 4.1 Clock Offset & RTT Estimation
+### 4.1 Clock Offset, RTT Estimation & Liveness
 * Each Guest continuously exchanges `SyncPing` / `SyncPong` packets over `jam-realtime`:
   * **Acquisition phase (first 5 seconds):** Every `250 ms` to achieve rapid lock.
   * **Steady-state phase:** Every `2000 ms` to track crystal drift without congesting Wi-Fi.
+* Each `SyncPing` includes `last_rtt_us: u32` (the Guest's most recently measured RTT, `0` before the first valid sample) so the Host can accurately populate `PeerInfo.rtt_us` in `RosterUpdate` without sending separate reverse pings.
+* **Liveness Timeout (5 seconds):** Both Host and Guest track the timestamp of the last packet received from each remote peer. If `5_000_000 µs` (5 seconds) elapses without any packet on either channel, the core emits `ClosePeer` and surfaces `PeerDisconnected` (on Host, followed by a `RosterUpdate`) or `HostDisconnected` (on Guest).
 * Given Guest send time $t_1$, Host receive time $t_2$, Host send time $t_3$, and Guest receive time $t_4$ (all in `u64` monotonic microseconds):
   $$RTT = (t_4 - t_1) - (t_3 - t_2)$$
   $$\theta = \frac{(t_2 - t_1) + (t_3 - t_4)}{2}$$
@@ -286,8 +338,12 @@ Instead of broadcasting "ticks," the Host shares a compact `TransportState`:
 Every connected app computes its exact beat position locally at any instant without network traffic:
 $$\text{current\_beat} = \text{anchor\_beat} + \frac{(t_{\text{local}} + \text{current\_offset\_us} + \text{audio\_latency\_comp\_us}) - \text{anchor\_host\_time\_us}}{60{,}000{,}000 / \text{bpm}}$$
 
+**Stop vs. Pause semantics:**
+* **`Stop { quantize }`:** Sets `is_playing = false` and resets `anchor_beat = 0.0` at `anchor_host_time_us` (matching the existing JS prototype behavior).
+* **`Pause { quantize }`:** Sets `is_playing = false` while freezing `anchor_beat` at the exact beat reached at `anchor_host_time_us`, so a subsequent `Play` resumes cleanly from that beat.
+
 ### 4.4 Scheduled (Quantized) Changes
-* Any Start, Stop, or BPM change always includes a **future execution timestamp** (`anchor_host_time_us` = `now + 150ms` or aligned to the next beat/bar boundary).
+* Any Play, Pause, Stop, or BPM change always includes a **future execution timestamp** (`anchor_host_time_us` = `now + 150ms` or aligned to the next beat/bar boundary).
 * Each client schedules the change locally in its own audio scheduler (Web Audio `AudioContext.currentTime` or native audio callback).
 * **Audio Latency Compensation:** Each client provides a configurable local offset (`-200 ms` to `+200 ms`) to compensate for differences across speakers, headphones, and Android audio stacks.
 
@@ -338,7 +394,7 @@ Immediately after `jam-reliable` opens, each app sends its identity and capabili
 
 | Message Type | Channel | Key Fields |
 |---|---|---|
-| `SyncPing` / `SyncPong` | `jam-realtime` | `seq`, `t_client_send_us`, `t_host_recv_us`, `t_host_send_us` |
+| `SyncPing` / `SyncPong` | `jam-realtime` | `seq`, `t_client_send_us`, `last_rtt_us`, `t_host_recv_us`, `t_host_send_us` |
 | `TransportRequest` / `TransportState` | `jam-reliable` | `revision`, `is_playing`, `bpm`, `anchor_beat`, `anchor_host_time_us`, `quantum` |
 | `MidiNote` | `jam-realtime` | `target` (specific or broadcast), `channel`, `note`, `velocity`, `is_on`, `scheduled_beat` |
 | `MidiCC` | `jam-realtime` | `target`, `channel`, `cc`, `value` (0–127 or 14-bit), `is_14bit` |
@@ -525,14 +581,18 @@ pub struct KickPeer {
 #### Clock Synchronization
 
 ```rust
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncPing {
     pub seq: u32,
     /// Guest monotonic timestamp when ping was sent (microseconds).
     pub t_client_send_us: u64,
+    /// Guest's most recently measured RTT in microseconds (0 before first sample).
+    /// Allows the Host to populate `PeerInfo.rtt_us` in `RosterUpdate`.
+    #[serde(default)]
+    pub last_rtt_us: u32,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncPong {
     pub seq: u32,
     /// Echoed Guest send timestamp.
@@ -558,9 +618,12 @@ pub enum QuantizeGrid {
 }
 
 /// Guest -> Host request to change transport (validated against permissions).
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum TransportRequest {
     Play { quantize: QuantizeGrid },
+    /// Stops playback and freezes `anchor_beat` at the transition beat.
+    Pause { quantize: QuantizeGrid },
+    /// Stops playback and resets `anchor_beat` to `0.0`.
     Stop { quantize: QuantizeGrid },
     SetBpm { bpm: f64, quantize: QuantizeGrid },
 }
@@ -651,14 +714,14 @@ pub struct ProtocolError {
 
 Below are RFC 8949 CBOR diagnostic representations and encoded sizes for the most frequent packets:
 
-**`SyncPing` (~48 bytes on the wire)**
+**`SyncPing` (~60 bytes on the wire)**
 ```cbor
 {
   "v": 1,
   "s": 2,
   "m": {
     "t": "ping",
-    "d": { "seq": 42, "t_client_send_us": 1845200100 }
+    "d": { "seq": 42, "t_client_send_us": 1845200100, "last_rtt_us": 14200 }
   }
 }
 ```
@@ -707,8 +770,8 @@ The Host **always overwrites `envelope.sender`** with the authenticated `PeerId`
 | Message | Allowed Sender | Required Flag | Host Action |
 |---|---|---|---|
 | `PeerHello` | Guest (once) | None | Assign `PeerId`, reply `Welcome`, broadcast `RosterUpdate` |
-| `SyncPing` | Guest | None | Stamp `t_host_recv_us` / `t_host_send_us`, reply `SyncPong` immediately |
-| `TransportRequest::Play/Stop` | Guest | `CAN_TRANSPORT` | Compute future `anchor_host_time_us`, increment `revision`, broadcast `TransportState` |
+| `SyncPing` | Guest | None | Record `last_rtt_us` & peer liveness timestamp, stamp `t_host_recv_us` / `t_host_send_us`, reply `SyncPong` immediately |
+| `TransportRequest::Play / Pause / Stop` | Guest | `CAN_TRANSPORT` | Compute future `anchor_host_time_us` (`Stop` resets `anchor_beat = 0.0`; `Pause` freezes `anchor_beat`), increment `revision`, broadcast `TransportState` |
 | `TransportRequest::SetBpm` | Guest | `CAN_TEMPO` | Re-anchor `anchor_beat` at transition time, increment `revision`, broadcast `TransportState` |
 | `MidiNote` | Any | `CAN_SEND_NOTES` | Forward to `target` (or drop + send `PermissionDenied`) |
 | `MidiCC` | Any | `CAN_SEND_CC` | Forward to `target` (or drop + send `PermissionDenied`) |
@@ -723,7 +786,7 @@ The Host **always overwrites `envelope.sender`** with the authenticated `PeerId`
 **Public API (conceptual, identical across all bindings):**
 * **Lifecycle:** `create_host(config)`, `create_guest(config)`, `disconnect()`
 * **Signaling:** `create_invite() -> InvitePayload`, `accept_invite(payload) -> AnswerPayload`, `complete_handshake(answer)`
-* **Transport:** `play(quantize)`, `stop()`, `set_bpm(bpm, quantize)`, `get_clock_state() -> ClockSnapshot`
+* **Transport:** `play(quantize)`, `pause(quantize)`, `stop(quantize)`, `set_bpm(bpm, quantize)`, `get_clock_state() -> ClockSnapshot`
 * **Data:** `send_midi_note(...)`, `send_midi_cc(...)`, `send_pattern(...)`
 * **Host Management:** `set_peer_permissions(peer_id, flags)`, `kick_peer(peer_id)`
 * **Events (Observer/Callback):** `on_peer_joined`, `on_peer_left`, `on_transport_changed`, `on_midi_received`, `on_pattern_received`, `on_permissions_changed`, `on_sync_quality_changed`
@@ -766,7 +829,7 @@ The Host **always overwrites `envelope.sender`** with the authenticated `PeerId`
 
 ## 9. Recommended Implementation Phases
 
-1. **Phase 1 – Core & Protocol (`jamconnector-core`):** Implement the state machine, CBOR protocol, permissions engine, SDP compression, and clock synchronization against a mock network in Rust.
-2. **Phase 2 – Web/WASM Parity:** Build `jamconnector-transport-wasm` + Web Client UI and migrate the existing demo apps (303, 909, FM) onto the Rust/WASM core.
+1. **Phase 1 – Core, Protocol & Simulator (`jamconnector-core`, `jamconnector-sim`):** Implement the Sans-IO state machine, CBOR protocol, permissions engine, SDP compression (IPv4/IPv6/mDNS), `SignalingProvider` trait (Serverless QR/text-blob provider), clock synchronization with slewing, and deterministic network simulation tests in Rust.
+2. **Phase 2 – Web/WASM Parity:** Build `jamconnector-transport-wasm` + Web Client UI (Serverless QR/text-blob via `SignalingProvider`) and migrate the existing demo apps (303, 909, FM) onto the Rust/WASM core.
 3. **Phase 3 – Native Transport & Windows:** Build `jamconnector-transport-native` + C-ABI/C# wrapper and test cross-platform sync between a browser Host and a Windows Client.
-4. **Phase 4 – Android (Kotlin & Flutter):** Add `cargo-ndk` + UniFFI/Flutter bindings and CameraX QR UI, including Wi-Fi jitter and latency tests on physical phones.
+4. **Phase 4 – Android (Kotlin & Flutter) & Optional Rendezvous:** Add `cargo-ndk` + UniFFI/Flutter bindings and CameraX QR UI, including Wi-Fi jitter and latency tests on physical phones, plus optional Rendezvous `SignalingProvider` implementations (stateless relay / LAN mDNS).

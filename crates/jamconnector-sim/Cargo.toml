@@ -1,0 +1,10 @@
+[package]
+name = "jamconnector-sim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Deterministic virtual-clock network simulator for JamConnect tests"
+
+[dependencies]
+jamconnector-core = { path = "../jamconnector-core" }
