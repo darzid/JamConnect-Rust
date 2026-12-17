@@ -20,11 +20,22 @@ export {
   type PeerInfo,
   type QrFrameDecoder,
   type QuantizeGrid,
+  type RgbaQrDecoder,
   type SyncQuality,
   type TargetPeer,
   type TransportState,
 } from './types.ts';
-export { BrowserQrScanner } from './qr-scanner.ts';
+export {
+  BrowserQrScanner,
+  createCanvasQrFrameDecoder,
+  getBuiltinQrDecoder,
+  registerBuiltinQrDecoder,
+  registerBuiltinQrDecoderLoader,
+  type BrowserQrScannerOptions,
+  type Canvas2DContextLike,
+  type CanvasLike,
+  type CanvasQrDecoderOptions,
+} from './qr-scanner.ts';
 export {
   JamConnectController,
   JamConnectModalElement,

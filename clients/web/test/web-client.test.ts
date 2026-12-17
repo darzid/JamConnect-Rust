@@ -1,11 +1,16 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
+  BrowserQrScanner,
   JamConnectController,
   Permissions,
   clampAudioLatencyCompMs,
+  createCanvasQrFrameDecoder,
   createJamConnectorLoader,
   defaultWasmModuleUrl,
+  getBuiltinQrDecoder,
+  registerBuiltinQrDecoder,
+  registerBuiltinQrDecoderLoader,
   renderPeerRosterSafe,
   type AppEvent,
   type JamConnectorLike,
@@ -355,4 +360,209 @@ test('createJamConnectorLoader initializes once, caches default module, and retu
   assert.equal(calls[1].moduleUrl, 'https://example.com/custom.js');
   assert.deepEqual(calls[1].initArg, { module_or_path: 'https://example.com/custom.wasm' });
   assert.equal(custom.getVersion(), '1.4.2');
+});
+
+test('createCanvasQrFrameDecoder downscales video frames, reuses canvas, and invokes RGBA decoder', () => {
+  let canvasCount = 0;
+  let lastDraw: [number, number] = [0, 0];
+  let decodeArgs: { len: number; width: number; height: number } | null = null;
+
+  const decoder = createCanvasQrFrameDecoder(
+    (rgba, width, height) => {
+      decodeArgs = { len: rgba.length, width, height };
+      return 'JC1:DECODEDPAYLOAD';
+    },
+    {
+      maxDimension: 640,
+      createCanvas: () => {
+        canvasCount += 1;
+        return {
+          width: 0,
+          height: 0,
+          getContext() {
+            return {
+              drawImage(_img, _dx, _dy, dw, dh) {
+                lastDraw = [dw, dh];
+              },
+              getImageData(_sx, _sy, sw, sh) {
+                return {
+                  data: new Uint8ClampedArray(sw * sh * 4),
+                  width: sw,
+                  height: sh,
+                };
+              },
+            };
+          },
+        };
+      },
+    },
+  );
+
+  // Zero-sized video frame returns null without allocating a canvas
+  assert.equal(decoder({ videoWidth: 0, videoHeight: 0 } as unknown as HTMLVideoElement), null);
+  assert.equal(canvasCount, 0);
+
+  // 1920x1080 scales down proportionally to 640x360 and reuses the same canvas across calls
+  const fakeVideo = { videoWidth: 1920, videoHeight: 1080 } as unknown as HTMLVideoElement;
+  assert.equal(decoder(fakeVideo), 'JC1:DECODEDPAYLOAD');
+  assert.equal(decoder(fakeVideo), 'JC1:DECODEDPAYLOAD');
+  assert.equal(canvasCount, 1);
+  assert.deepEqual(lastDraw, [640, 360]);
+  assert.deepEqual(decodeArgs, { len: 640 * 360 * 4, width: 640, height: 360 });
+});
+
+test('BrowserQrScanner invokes built-in WASM fallback when BarcodeDetector is absent and tears down camera cleanly', async () => {
+  const prevBarcodeDetector = (globalThis as Record<string, unknown>).BarcodeDetector;
+  const prevNavigatorDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  const prevRaf = globalThis.requestAnimationFrame;
+  const prevCancelRaf = globalThis.cancelAnimationFrame;
+  const prevBuiltin = getBuiltinQrDecoder();
+
+  let tracksStopped = 0;
+  let videoPaused = false;
+  let cancelledRafId: number | null = null;
+  const rafQueue: Array<{ id: number; cb: () => void }> = [];
+  let nextRafId = 1;
+
+  try {
+    // Simulate Firefox / Safari where BarcodeDetector is undefined
+    delete (globalThis as Record<string, unknown>).BarcodeDetector;
+
+    const fakeStream = {
+      getTracks: () => [
+        {
+          stop() {
+            tracksStopped += 1;
+          },
+        },
+        {
+          stop() {
+            tracksStopped += 1;
+          },
+        },
+      ],
+    } as unknown as MediaStream;
+
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: {
+        mediaDevices: {
+          getUserMedia: async () => fakeStream,
+        },
+      },
+    });
+
+    globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+      const id = nextRafId++;
+      rafQueue.push({ id, cb: () => cb(0) });
+      return id;
+    }) as typeof requestAnimationFrame;
+    globalThis.cancelAnimationFrame = ((id: number) => {
+      cancelledRafId = id;
+    }) as typeof cancelAnimationFrame;
+
+    // 1. Verify createJamConnectorLoader auto-registers the built-in WASM QR fallback decoder
+    registerBuiltinQrDecoder(null);
+    const loader = createJamConnectorLoader(async () => ({
+      default: async () => {},
+      JamConnector: {
+        createHost: () => new MockConnector(),
+        createGuest: () => new MockConnector(),
+      },
+      getVersion: () => '0.1.0',
+      renderQrSvg: () => '<svg></svg>',
+      decodeQrRgba: () => 'JC1:FROMWASM',
+    }));
+    await loader();
+    assert.ok(getBuiltinQrDecoder() !== null, 'initJamConnector must register built-in QR decoder');
+
+    // 2. Wire a deterministic built-in fallback that succeeds on frame 2
+    let fallbackCalls = 0;
+    registerBuiltinQrDecoder(() => {
+      fallbackCalls += 1;
+      return fallbackCalls >= 2 ? 'JC1:FALLBACKSUCCESS' : null;
+    });
+
+    const video = {
+      readyState: 2,
+      videoWidth: 640,
+      videoHeight: 480,
+      srcObject: null as MediaStream | null,
+      playsInline: false,
+      play: async () => {},
+      pause() {
+        videoPaused = true;
+      },
+    } as unknown as HTMLVideoElement;
+
+    const decodedPayloads: string[] = [];
+    const errors: string[] = [];
+
+    const scanner = new BrowserQrScanner(null, { frameIntervalMs: 0 });
+    await scanner.start(
+      video,
+      (payload) => decodedPayloads.push(payload),
+      (msg) => errors.push(msg),
+    );
+
+    assert.equal(errors.length, 0);
+    assert.equal(fallbackCalls, 1);
+    assert.equal(scanner.isRunning, true);
+    assert.equal(video.srcObject, fakeStream);
+    assert.equal(rafQueue.length, 1);
+
+    // Pump frame 2 -> decodes JC1: payload and tears down camera tracks + video
+    const frame2 = rafQueue.shift();
+    frame2?.cb();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    assert.deepEqual(decodedPayloads, ['JC1:FALLBACKSUCCESS']);
+    assert.equal(scanner.isRunning, false);
+    assert.equal(tracksStopped, 2, 'all MediaStream tracks must stop upon decode');
+    assert.equal(videoPaused, true, 'video element must pause upon teardown');
+    assert.equal(video.srcObject, null, 'video.srcObject must be cleared upon teardown');
+
+    // 3. Manual stop mid-scan cancels RAF and releases camera cleanly
+    tracksStopped = 0;
+    videoPaused = false;
+    cancelledRafId = null;
+    registerBuiltinQrDecoder(() => null);
+    await scanner.start(video, () => {}, (msg) => errors.push(msg));
+    assert.equal(scanner.isRunning, true);
+    const pendingRafId = rafQueue.at(-1)?.id ?? null;
+    scanner.stop(video);
+    assert.equal(scanner.isRunning, false);
+    assert.equal(cancelledRafId, pendingRafId);
+    assert.equal(tracksStopped, 2);
+    assert.equal(videoPaused, true);
+    assert.equal(video.srcObject, null);
+
+    // 4. Failed video.play() still stops acquired camera tracks without leaking stream
+    tracksStopped = 0;
+    const failingVideo = {
+      ...video,
+      play: async () => {
+        throw new Error('Autoplay blocked');
+      },
+    } as unknown as HTMLVideoElement;
+    await scanner.start(failingVideo, () => {}, (msg) => errors.push(msg));
+    assert.equal(scanner.isRunning, false);
+    assert.equal(tracksStopped, 2, 'tracks must be released even when video.play() throws');
+    assert.equal(failingVideo.srcObject, null);
+    assert.equal(errors.length, 1);
+  } finally {
+    registerBuiltinQrDecoder(prevBuiltin);
+    registerBuiltinQrDecoderLoader(null);
+    if (prevBarcodeDetector === undefined) {
+      delete (globalThis as Record<string, unknown>).BarcodeDetector;
+    } else {
+      (globalThis as Record<string, unknown>).BarcodeDetector = prevBarcodeDetector;
+    }
+    if (prevNavigatorDesc) {
+      Object.defineProperty(globalThis, 'navigator', prevNavigatorDesc);
+    }
+    globalThis.requestAnimationFrame = prevRaf;
+    globalThis.cancelAnimationFrame = prevCancelRaf;
+  }
 });
