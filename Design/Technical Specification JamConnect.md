@@ -305,7 +305,7 @@ Each peer connection opens two separate DataChannels with opposing delivery guar
 Synchronization is the core requirement of JamConnect. Sending traditional MIDI Clock pulses (24 PPQN) over Wi-Fi/WebRTC is unsuitable due to network jitter. JamConnect therefore uses a **deterministic timeline model** (similar to Ableton Link + NTP).
 
 ### 4.1 Clock Offset, RTT Estimation & Liveness
-* Each Guest continuously exchanges `SyncPing` / `SyncPong` packets over `jam-realtime`:
+* Once authenticated via `Welcome`, each Guest continuously exchanges `SyncPing` / `SyncPong` packets over `jam-realtime`:
   * **Acquisition phase (first 5 seconds):** Every `250 ms` to achieve rapid lock.
   * **Steady-state phase:** Every `2000 ms` to track crystal drift without congesting Wi-Fi.
 * Each `SyncPing` includes `last_rtt_us: u32` (the Guest's most recently measured RTT, `0` before the first valid sample) so the Host can accurately populate `PeerInfo.rtt_us` in `RosterUpdate` without sending separate reverse pings.
@@ -383,7 +383,7 @@ The Host manages a permissions bitmask per Guest, as well as a default profile f
 All messages are serialized in a compact binary format (**CBOR**, RFC 8949, via Rust `serde` — with Postcard as an optional future alternative — prefixed with a `protocol_version: u8` header for backwards compatibility).
 
 ### App Capability Manifest (`PeerHello`)
-Immediately after `jam-reliable` opens, each app sends its identity and capabilities:
+Immediately after both `jam-reliable` and `jam-realtime` open (and the transport has stored both channel handles and armed pre-ready packet buffering before emitting `PeerConnected`), each Guest sends its identity and capabilities on `jam-reliable`, and waits for `Welcome` before transmitting `SyncPing` or other session messages on `jam-realtime`:
 * `peer_id`: Unique session ID (assigned by Host as `u32` in `Welcome`; `0` for Host)
 * `display_name`: User's display name
 * `app_type`: Standardized string, e.g., `"jam303"`, `"jam909"`, `"jam-fm"`, `"controller"`, `"visualizer"`

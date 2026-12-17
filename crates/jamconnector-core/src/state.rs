@@ -1142,13 +1142,9 @@ impl GuestCore {
         self.last_host_seen_us = now_us;
         self.clock_sync = ClockSync::new(now_us);
 
-        // Send PeerHello on jam-reliable
+        // Send PeerHello on jam-reliable first; wait for Welcome before sending
+        // SyncPing on jam-realtime so cross-channel reordering cannot race PeerHello.
         self.send_to_host(WireMessage::PeerHello(self.config.peer.to_hello()), out);
-
-        // Begin rapid clock acquisition immediately on jam-realtime
-        if let Some(ping) = self.clock_sync.poll_ping(now_us) {
-            self.send_to_host(WireMessage::SyncPing(ping), out);
-        }
         self.schedule_wakeup(out);
     }
 
@@ -1170,15 +1166,17 @@ impl GuestCore {
             return;
         }
 
-        if let Some(ping) = self.clock_sync.poll_ping(now_us) {
-            self.send_to_host(WireMessage::SyncPing(ping), out);
-        }
+        if self.phase == GuestPhase::Connected {
+            if let Some(ping) = self.clock_sync.poll_ping(now_us) {
+                self.send_to_host(WireMessage::SyncPing(ping), out);
+            }
 
-        let prev_offset = self.snapshot.current_offset_us;
-        let new_offset = self.clock_sync.tick(now_us);
-        if new_offset != prev_offset {
-            self.snapshot.current_offset_us = new_offset;
-            self.publish_snapshot();
+            let prev_offset = self.snapshot.current_offset_us;
+            let new_offset = self.clock_sync.tick(now_us);
+            if new_offset != prev_offset {
+                self.snapshot.current_offset_us = new_offset;
+                self.publish_snapshot();
+            }
         }
 
         self.schedule_wakeup(out);
@@ -1209,6 +1207,7 @@ impl GuestCore {
 
         match envelope.message {
             WireMessage::Welcome(welcome) => {
+                let was_handshaking = self.phase == GuestPhase::Handshaking;
                 self.assigned_peer_id = Some(welcome.assigned_peer_id);
                 self.permissions = welcome.permissions;
                 self.roster = welcome.roster.clone();
@@ -1232,6 +1231,15 @@ impl GuestCore {
                 out.push(CoreOutput::AppEvent(AppEvent::RosterUpdated(
                     welcome.roster,
                 )));
+
+                // Begin rapid clock acquisition immediately once the Host has authenticated us.
+                if was_handshaking {
+                    self.clock_sync = ClockSync::new(now_us);
+                    if let Some(ping) = self.clock_sync.poll_ping(now_us) {
+                        self.send_to_host(WireMessage::SyncPing(ping), out);
+                    }
+                    self.schedule_wakeup(out);
+                }
             }
             WireMessage::SyncPong(pong) => {
                 let was_locked = self.clock_sync.valid_sample_count() > 0;
@@ -1441,7 +1449,11 @@ impl GuestCore {
 
     fn schedule_wakeup(&self, out: &mut Vec<CoreOutput>) {
         let liveness_deadline = self.last_host_seen_us.saturating_add(LIVENESS_TIMEOUT_US);
-        let next_wakeup_us = self.clock_sync.next_ping_at_us().min(liveness_deadline);
+        let next_wakeup_us = if self.phase == GuestPhase::Connected {
+            self.clock_sync.next_ping_at_us().min(liveness_deadline)
+        } else {
+            liveness_deadline
+        };
         out.push(CoreOutput::ScheduleWakeup { next_wakeup_us });
     }
 

@@ -671,3 +671,148 @@ fn kick_peer_and_five_second_liveness_timeout_preserve_free_run_fault_tolerance(
         }
     )));
 }
+
+#[test]
+fn guest_sends_only_peer_hello_until_welcome_preventing_cross_channel_race() {
+    use jamconnector_core::{CoreInput, CoreOutput, GuestCore, HostCore, decode_envelope};
+
+    let mut guest = GuestCore::new(GuestConfig::new(peer_cfg("AcidGuest", "jam303", None)));
+    let mut host = HostCore::new(HostConfig::new(peer_cfg("AcidHost", "jam303", None)), 1_000)
+        .expect("create host");
+
+    // 1. On PeerConnected, Guest emits ONLY PeerHello on jam-reliable — no SyncPing yet.
+    let on_connect = guest.handle_input(CoreInput::PeerConnected {
+        peer_id: HOST_PEER_ID,
+        now_us: 10_000,
+    });
+    assert_eq!(guest.phase(), GuestPhase::Handshaking);
+
+    let connect_packets: Vec<(ChannelKind, WireMessage)> = on_connect
+        .into_iter()
+        .filter_map(|out| match out {
+            CoreOutput::SendPacket { channel, bytes, .. } => {
+                let env = decode_envelope(&bytes).expect("valid envelope");
+                Some((channel, env.message))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        connect_packets.len(),
+        1,
+        "Guest must only send PeerHello before Welcome"
+    );
+    assert_eq!(connect_packets[0].0, ChannelKind::Reliable);
+    assert!(matches!(connect_packets[0].1, WireMessage::PeerHello(_)));
+
+    // 2. Even across multiple 250 ms ticks while still Handshaking, no SyncPing is emitted.
+    for t in [260_000u64, 510_000, 760_000] {
+        let tick_out = guest.handle_input(CoreInput::Tick { now_us: t });
+        assert!(
+            tick_out
+                .iter()
+                .all(|o| !matches!(o, CoreOutput::SendPacket { .. })),
+            "Guest must not transmit SyncPing before Welcome arrives"
+        );
+    }
+
+    // 3. Deliver PeerHello to Host and relay Welcome back to Guest.
+    let _ = host.handle_input(CoreInput::PeerConnected {
+        peer_id: 1,
+        now_us: 10_000,
+    });
+    let hello_bytes = encode_envelope(&WireEnvelope {
+        version: PROTOCOL_VERSION,
+        sender: 0,
+        message: connect_packets[0].1.clone(),
+    })
+    .expect("encode hello");
+    let host_out = host.handle_input(CoreInput::PacketReceived {
+        peer_id: 1,
+        channel: ChannelKind::Reliable,
+        now_us: 15_000,
+        bytes: hello_bytes,
+    });
+    let welcome_bytes = host_out
+        .into_iter()
+        .find_map(|out| match out {
+            CoreOutput::SendPacket {
+                peer_id: 1,
+                channel: ChannelKind::Reliable,
+                bytes,
+            } => {
+                let env = decode_envelope(&bytes).ok()?;
+                matches!(env.message, WireMessage::Welcome(_)).then_some(bytes)
+            }
+            _ => None,
+        })
+        .expect("Host must reply with Welcome");
+
+    // 4. Upon receiving Welcome, Guest transitions to Connected and immediately starts SyncPing.
+    let after_welcome = guest.handle_input(CoreInput::PacketReceived {
+        peer_id: HOST_PEER_ID,
+        channel: ChannelKind::Reliable,
+        now_us: 800_000,
+        bytes: welcome_bytes,
+    });
+    assert_eq!(guest.phase(), GuestPhase::Connected);
+    let post_welcome_packets: Vec<(ChannelKind, WireMessage)> = after_welcome
+        .into_iter()
+        .filter_map(|out| match out {
+            CoreOutput::SendPacket { channel, bytes, .. } => {
+                let env = decode_envelope(&bytes).expect("valid envelope");
+                Some((channel, env.message))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(post_welcome_packets.len(), 1);
+    assert_eq!(post_welcome_packets[0].0, ChannelKind::Realtime);
+    assert!(matches!(
+        post_welcome_packets[0].1,
+        WireMessage::SyncPing(_)
+    ));
+}
+
+#[test]
+fn jittered_multi_guest_handshake_produces_zero_protocol_errors() {
+    let host_cfg = HostConfig::new(peer_cfg("Host", "jam303", None));
+    let mut net = SimNetwork::new(host_cfg, 5_000_000, 999).expect("create sim");
+
+    let high_jitter = LinkProfile {
+        base_latency_us: 5_000,
+        jitter_us: 25_000,
+        realtime_drop_percent: 15,
+        partitioned: false,
+    };
+
+    let guests: Vec<_> = (0..5)
+        .map(|i| {
+            net.connect_guest(
+                GuestConfig::new(peer_cfg(&format!("Guest{i}"), "jam909", None)),
+                (i as i64 - 2) * 1_000_000,
+                high_jitter,
+            )
+        })
+        .collect();
+
+    net.advance_us(2_000_000, 50_000);
+
+    assert!(
+        net.host_events()
+            .iter()
+            .all(|e| !matches!(e, AppEvent::ProtocolError { .. })),
+        "Host must not emit any ProtocolError during normal jittered handshakes"
+    );
+
+    for peer_id in guests {
+        assert_eq!(net.guest(peer_id).unwrap().phase(), GuestPhase::Connected);
+        assert!(
+            net.guest_events(peer_id)
+                .iter()
+                .all(|e| !matches!(e, AppEvent::ProtocolError { .. })),
+            "Guest {peer_id} received unexpected ProtocolError during handshake: {:?}",
+            net.guest_events(peer_id)
+        );
+    }
+}
