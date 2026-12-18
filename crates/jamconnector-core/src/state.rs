@@ -10,16 +10,17 @@ use crate::clock::{
     schedule_transport_request,
 };
 use crate::protocol::{
-    CcParameterSpec, CodecError, ErrorCode, HOST_PEER_ID, KickPeer, LIVENESS_TIMEOUT_US,
-    MAX_REALTIME_DATAGRAM_BYTES, MidiCC, MidiNote, PROTOCOL_VERSION, PatternChange, PeerHello,
-    PeerId, PeerInfo, Permissions, PermissionsUpdate, ProtocolError, RosterUpdate, SyncPing,
-    SyncPong, TargetPeer, TransportRequest, TransportState, Welcome, WireEnvelope, WireMessage,
-    decode_envelope, encode_envelope,
+    AudioRoutingState, AudioSignal, AudioSignalKind, CcParameterSpec, CodecError, ErrorCode,
+    HOST_PEER_ID, KickPeer, LIVENESS_TIMEOUT_US, MAX_AUDIO_SDP_BYTES, MAX_REALTIME_DATAGRAM_BYTES,
+    MidiCC, MidiNote, PROTOCOL_VERSION, PatternChange, PeerHello, PeerId, PeerInfo, Permissions,
+    PermissionsUpdate, ProtocolError, RosterUpdate, SyncPing, SyncPong, TargetPeer,
+    TransportRequest, TransportState, Welcome, WireEnvelope, WireMessage, decode_envelope,
+    encode_envelope,
 };
 use crate::transport::{
     AppEvent, ChannelKind, CoreInput, CoreOutput, DisconnectReason, LocalCommand,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Default maximum packets per second accepted from a single Guest before rate limiting.
 pub const DEFAULT_MAX_MESSAGES_PER_SEC: u32 = 500;
@@ -123,6 +124,8 @@ pub const fn expected_channel(msg: &WireMessage) -> ChannelKind {
         | WireMessage::TransportRequest(_)
         | WireMessage::TransportState(_)
         | WireMessage::PatternChange(_)
+        | WireMessage::AudioRoutingUpdate(_)
+        | WireMessage::AudioSignal(_)
         | WireMessage::PermissionsUpdate(_)
         | WireMessage::ProtocolError(_) => ChannelKind::Reliable,
     }
@@ -144,6 +147,8 @@ pub struct HostCore {
     transport: TransportState,
     snapshot: ClockSnapshot,
     clock_writer: Option<ClockWriter>,
+    audio_routing: AudioRoutingState,
+    active_audio_senders: BTreeSet<PeerId>,
 }
 
 impl HostCore {
@@ -172,6 +177,8 @@ impl HostCore {
             transport,
             snapshot,
             clock_writer: None,
+            audio_routing: AudioRoutingState::default(),
+            active_audio_senders: BTreeSet::new(),
         })
     }
 
@@ -197,6 +204,11 @@ impl HostCore {
     /// Current authoritative [`TransportState`].
     pub const fn transport(&self) -> TransportState {
         self.transport
+    }
+
+    /// Current Host-governed `jam-audio` routing & Mixer designation.
+    pub const fn audio_routing(&self) -> AudioRoutingState {
+        self.audio_routing
     }
 
     /// Current roster including the Host (`PeerId = 0`) and all authenticated Guests.
@@ -403,11 +415,15 @@ impl HostCore {
             WireMessage::PatternChange(pattern) => {
                 self.handle_pattern_change(sender, pattern, out);
             }
+            WireMessage::AudioSignal(audio_signal) => {
+                self.handle_audio_signal(sender, audio_signal, out);
+            }
             // Host-only messages are never accepted from Guests.
             WireMessage::Welcome(_)
             | WireMessage::RosterUpdate(_)
             | WireMessage::TransportState(_)
             | WireMessage::PermissionsUpdate(_)
+            | WireMessage::AudioRoutingUpdate(_)
             | WireMessage::KickPeer(_)
             | WireMessage::SyncPong(_) => {
                 self.send_error(
@@ -459,6 +475,7 @@ impl HostCore {
                 transport: self.transport,
                 host_time_us: now_us,
                 roster: roster.clone(),
+                audio_routing: self.audio_routing,
             }),
             out,
         );
@@ -769,6 +786,15 @@ impl HostCore {
                 self.snapshot.audio_latency_comp_us = clamp_audio_latency_comp_us(comp_us);
                 self.publish_snapshot();
             }
+            LocalCommand::SetAudioRouting {
+                enabled,
+                mixer_peer_id,
+            } => {
+                self.set_audio_routing(enabled, mixer_peer_id, out);
+            }
+            LocalCommand::SendAudioSignal(signal) => {
+                self.handle_audio_signal(HOST_PEER_ID, signal, out);
+            }
             LocalCommand::SetPeerPermissions {
                 peer_id,
                 permissions,
@@ -785,6 +811,9 @@ impl HostCore {
                 if updated.is_none() {
                     self.report_unknown_target(HOST_PEER_ID, peer_id, out);
                     return;
+                }
+                if !permissions.contains(Permissions::CAN_STREAM_AUDIO) {
+                    self.teardown_sender_audio_stream(peer_id, out);
                 }
                 self.send_to(
                     peer_id,
@@ -821,6 +850,13 @@ impl HostCore {
                 self.remove_peer(peer_id, DisconnectReason::Kicked(reason), out);
             }
             LocalCommand::Disconnect => {
+                self.teardown_audio_streams(out);
+                if self.audio_routing != AudioRoutingState::default() {
+                    self.audio_routing = AudioRoutingState::default();
+                    out.push(CoreOutput::AppEvent(AppEvent::AudioRoutingChanged(
+                        self.audio_routing,
+                    )));
+                }
                 let ids: Vec<PeerId> = self.peers.keys().copied().collect();
                 for peer_id in ids {
                     self.send_to(peer_id, HOST_PEER_ID, WireMessage::Goodbye, out);
@@ -828,6 +864,278 @@ impl HostCore {
                     self.remove_peer(peer_id, DisconnectReason::Goodbye, out);
                 }
             }
+        }
+    }
+
+    fn set_audio_routing(
+        &mut self,
+        enabled: bool,
+        mixer_peer_id: Option<PeerId>,
+        out: &mut Vec<CoreOutput>,
+    ) {
+        if enabled && mixer_peer_id.is_none() {
+            self.report_audio_error(
+                HOST_PEER_ID,
+                ErrorCode::MalformedPacket,
+                "enabled audio routing requires mixer_peer_id",
+                out,
+            );
+            return;
+        }
+        if let Some(mixer) = mixer_peer_id
+            && mixer != HOST_PEER_ID
+            && !self.is_authenticated_guest(mixer)
+        {
+            self.report_unknown_target(HOST_PEER_ID, mixer, out);
+            return;
+        }
+        let next = AudioRoutingState {
+            enabled,
+            mixer_peer_id,
+        };
+        if next == self.audio_routing {
+            return;
+        }
+        if self.audio_routing.enabled
+            && (!next.enabled || self.audio_routing.mixer_peer_id != next.mixer_peer_id)
+        {
+            self.teardown_audio_streams(out);
+        }
+        self.audio_routing = next;
+        self.broadcast_except(
+            HOST_PEER_ID,
+            HOST_PEER_ID,
+            WireMessage::AudioRoutingUpdate(next),
+            out,
+        );
+        out.push(CoreOutput::AppEvent(AppEvent::AudioRoutingChanged(next)));
+    }
+
+    fn handle_audio_signal(
+        &mut self,
+        sender: PeerId,
+        audio_signal: AudioSignal,
+        out: &mut Vec<CoreOutput>,
+    ) {
+        if audio_signal_exceeds_limit(&audio_signal.signal) {
+            self.report_audio_error(
+                sender,
+                ErrorCode::MalformedPacket,
+                "audio signal exceeds MAX_AUDIO_SDP_BYTES",
+                out,
+            );
+            return;
+        }
+        if !self.audio_routing.enabled {
+            self.report_audio_error(
+                sender,
+                ErrorCode::PermissionDenied,
+                "audio streaming is disabled",
+                out,
+            );
+            return;
+        }
+        let Some(mixer) = self.audio_routing.mixer_peer_id else {
+            self.report_audio_error(
+                sender,
+                ErrorCode::PermissionDenied,
+                "audio streaming has no designated mixer",
+                out,
+            );
+            return;
+        };
+        let dest = match audio_signal.target {
+            TargetPeer::Broadcast => {
+                self.report_audio_error(
+                    sender,
+                    ErrorCode::PermissionDenied,
+                    "audio signals cannot be broadcast",
+                    out,
+                );
+                return;
+            }
+            TargetPeer::Host => HOST_PEER_ID,
+            TargetPeer::Peer(id) => id,
+        };
+        if dest == sender {
+            self.report_audio_error(
+                sender,
+                ErrorCode::PermissionDenied,
+                "cannot send audio signal to self",
+                out,
+            );
+            return;
+        }
+        if dest != HOST_PEER_ID && !self.is_authenticated_guest(dest) {
+            self.report_unknown_target(sender, dest, out);
+            return;
+        }
+
+        match &audio_signal.signal {
+            AudioSignalKind::Offer { .. } => {
+                if dest != mixer {
+                    self.report_audio_error(
+                        sender,
+                        ErrorCode::PermissionDenied,
+                        "audio offer target must be the designated mixer",
+                        out,
+                    );
+                    return;
+                }
+                if !self.can_peer_stream_audio(sender) {
+                    self.report_audio_error(
+                        sender,
+                        ErrorCode::PermissionDenied,
+                        "missing CAN_STREAM_AUDIO permission",
+                        out,
+                    );
+                    return;
+                }
+                self.active_audio_senders.insert(sender);
+            }
+            AudioSignalKind::Answer { .. } => {
+                if sender != mixer {
+                    self.report_audio_error(
+                        sender,
+                        ErrorCode::PermissionDenied,
+                        "only the designated mixer may send an audio answer",
+                        out,
+                    );
+                    return;
+                }
+                if !self.can_peer_stream_audio(dest) {
+                    self.report_audio_error(
+                        sender,
+                        ErrorCode::PermissionDenied,
+                        "target peer lacks CAN_STREAM_AUDIO permission",
+                        out,
+                    );
+                    return;
+                }
+            }
+            AudioSignalKind::IceCandidate { .. } => {
+                if sender != mixer && dest != mixer {
+                    self.report_audio_error(
+                        sender,
+                        ErrorCode::PermissionDenied,
+                        "audio ICE candidates must involve the designated mixer",
+                        out,
+                    );
+                    return;
+                }
+                let stream_sender = if sender == mixer { dest } else { sender };
+                if !self.can_peer_stream_audio(stream_sender) {
+                    self.report_audio_error(
+                        sender,
+                        ErrorCode::PermissionDenied,
+                        "missing CAN_STREAM_AUDIO permission",
+                        out,
+                    );
+                    return;
+                }
+            }
+            AudioSignalKind::Stop => {
+                if sender == mixer {
+                    self.active_audio_senders.remove(&dest);
+                } else if dest == mixer {
+                    let can_stream_sender = self.can_peer_stream_audio(sender);
+                    let was_active = self.active_audio_senders.remove(&sender);
+                    if !was_active && !can_stream_sender {
+                        self.report_audio_error(
+                            sender,
+                            ErrorCode::PermissionDenied,
+                            "missing CAN_STREAM_AUDIO permission",
+                            out,
+                        );
+                        return;
+                    }
+                } else {
+                    self.report_audio_error(
+                        sender,
+                        ErrorCode::PermissionDenied,
+                        "audio stop signal must involve the designated mixer",
+                        out,
+                    );
+                    return;
+                }
+            }
+        }
+
+        self.deliver_audio_signal(dest, sender, audio_signal.signal, out);
+    }
+
+    fn can_peer_stream_audio(&self, peer_id: PeerId) -> bool {
+        peer_id == HOST_PEER_ID || self.peer_has_permission(peer_id, Permissions::CAN_STREAM_AUDIO)
+    }
+
+    fn teardown_sender_audio_stream(&mut self, sender: PeerId, out: &mut Vec<CoreOutput>) {
+        if !self.active_audio_senders.remove(&sender) {
+            return;
+        }
+        if let Some(mixer_id) = self.audio_routing.mixer_peer_id {
+            self.deliver_audio_signal(mixer_id, sender, AudioSignalKind::Stop, out);
+            if sender != mixer_id {
+                self.deliver_audio_signal(sender, mixer_id, AudioSignalKind::Stop, out);
+            }
+        }
+    }
+
+    fn teardown_audio_streams(&mut self, out: &mut Vec<CoreOutput>) {
+        let active: Vec<PeerId> = self.active_audio_senders.iter().copied().collect();
+        self.active_audio_senders.clear();
+        let Some(mixer_id) = self.audio_routing.mixer_peer_id else {
+            return;
+        };
+        for sender in active {
+            self.deliver_audio_signal(mixer_id, sender, AudioSignalKind::Stop, out);
+            if sender != mixer_id {
+                self.deliver_audio_signal(sender, mixer_id, AudioSignalKind::Stop, out);
+            }
+        }
+    }
+
+    fn deliver_audio_signal(
+        &self,
+        dest: PeerId,
+        sender: PeerId,
+        signal: AudioSignalKind,
+        out: &mut Vec<CoreOutput>,
+    ) {
+        if dest == HOST_PEER_ID {
+            out.push(CoreOutput::AppEvent(AppEvent::AudioSignalReceived {
+                sender,
+                signal,
+            }));
+        } else if self.is_authenticated_guest(dest) {
+            self.send_to(
+                dest,
+                sender,
+                WireMessage::AudioSignal(AudioSignal {
+                    target: TargetPeer::Peer(dest),
+                    signal,
+                }),
+                out,
+            );
+        }
+    }
+
+    fn report_audio_error(
+        &self,
+        sender: PeerId,
+        code: ErrorCode,
+        detail: &str,
+        out: &mut Vec<CoreOutput>,
+    ) {
+        if sender == HOST_PEER_ID {
+            out.push(CoreOutput::AppEvent(AppEvent::ProtocolError {
+                peer_id: HOST_PEER_ID,
+                error: ProtocolError {
+                    code,
+                    detail: detail.to_string(),
+                },
+            }));
+        } else {
+            self.send_error(sender, code, detail, out);
         }
     }
 
@@ -881,6 +1189,29 @@ impl HostCore {
         let Some(removed) = self.peers.remove(&peer_id) else {
             return;
         };
+        if self.audio_routing.mixer_peer_id == Some(peer_id) {
+            let active: Vec<PeerId> = self.active_audio_senders.iter().copied().collect();
+            self.active_audio_senders.clear();
+            for sender in active {
+                if sender != peer_id {
+                    self.deliver_audio_signal(sender, peer_id, AudioSignalKind::Stop, out);
+                }
+            }
+            self.audio_routing = AudioRoutingState::default();
+            self.broadcast_except(
+                HOST_PEER_ID,
+                HOST_PEER_ID,
+                WireMessage::AudioRoutingUpdate(self.audio_routing),
+                out,
+            );
+            out.push(CoreOutput::AppEvent(AppEvent::AudioRoutingChanged(
+                self.audio_routing,
+            )));
+        } else if self.active_audio_senders.remove(&peer_id)
+            && let Some(mixer_id) = self.audio_routing.mixer_peer_id
+        {
+            self.deliver_audio_signal(mixer_id, peer_id, AudioSignalKind::Stop, out);
+        }
         if removed.authenticated {
             out.push(CoreOutput::AppEvent(AppEvent::PeerLeft { peer_id, reason }));
             self.broadcast_roster(out);
@@ -1046,6 +1377,7 @@ pub struct GuestCore {
     assigned_peer_id: Option<PeerId>,
     permissions: Permissions,
     roster: Vec<PeerInfo>,
+    audio_routing: AudioRoutingState,
     clock_sync: ClockSync,
     last_host_seen_us: u64,
     snapshot: ClockSnapshot,
@@ -1063,6 +1395,7 @@ impl GuestCore {
             assigned_peer_id: None,
             permissions: Permissions::NONE,
             roster: Vec::new(),
+            audio_routing: AudioRoutingState::default(),
             clock_sync: ClockSync::new(0),
             last_host_seen_us: 0,
             snapshot,
@@ -1090,6 +1423,11 @@ impl GuestCore {
     /// Current Guest permissions granted by the Host.
     pub const fn permissions(&self) -> Permissions {
         self.permissions
+    }
+
+    /// Current session `jam-audio` routing configuration.
+    pub const fn audio_routing(&self) -> AudioRoutingState {
+        self.audio_routing
     }
 
     /// Latest [`ClockSnapshot`] synchronized with the Host.
@@ -1127,6 +1465,7 @@ impl GuestCore {
             CoreInput::PeerDisconnected { peer_id, .. } => {
                 if peer_id == HOST_PEER_ID && self.phase != GuestPhase::Disconnected {
                     self.phase = GuestPhase::Disconnected;
+                    self.audio_routing = AudioRoutingState::default();
                     out.push(CoreOutput::AppEvent(AppEvent::HostDisconnected {
                         reason: DisconnectReason::Closed,
                     }));
@@ -1153,6 +1492,7 @@ impl GuestCore {
         self.phase = GuestPhase::Handshaking;
         self.assigned_peer_id = None;
         self.permissions = Permissions::NONE;
+        self.audio_routing = AudioRoutingState::default();
         self.last_host_seen_us = now_us;
         self.clock_sync = ClockSync::new(now_us);
 
@@ -1170,6 +1510,7 @@ impl GuestCore {
         // Enforce 5-second Host liveness timeout (Section 4.1 & Section 8)
         if now_us.saturating_sub(self.last_host_seen_us) >= LIVENESS_TIMEOUT_US {
             self.phase = GuestPhase::Disconnected;
+            self.audio_routing = AudioRoutingState::default();
             out.push(CoreOutput::ClosePeer {
                 peer_id: HOST_PEER_ID,
             });
@@ -1225,6 +1566,7 @@ impl GuestCore {
                 self.assigned_peer_id = Some(welcome.assigned_peer_id);
                 self.permissions = welcome.permissions;
                 self.roster = welcome.roster.clone();
+                self.audio_routing = welcome.audio_routing;
                 self.phase = GuestPhase::Connected;
                 self.snapshot.previous_transport = None;
                 self.snapshot.transport = welcome.transport;
@@ -1245,6 +1587,11 @@ impl GuestCore {
                 out.push(CoreOutput::AppEvent(AppEvent::RosterUpdated(
                     welcome.roster,
                 )));
+                if welcome.audio_routing != AudioRoutingState::default() {
+                    out.push(CoreOutput::AppEvent(AppEvent::AudioRoutingChanged(
+                        welcome.audio_routing,
+                    )));
+                }
 
                 // Begin rapid clock acquisition immediately once the Host has authenticated us.
                 if was_handshaking {
@@ -1310,8 +1657,19 @@ impl GuestCore {
                     pattern,
                 }));
             }
+            WireMessage::AudioRoutingUpdate(routing) => {
+                self.audio_routing = routing;
+                out.push(CoreOutput::AppEvent(AppEvent::AudioRoutingChanged(routing)));
+            }
+            WireMessage::AudioSignal(audio_signal) => {
+                out.push(CoreOutput::AppEvent(AppEvent::AudioSignalReceived {
+                    sender: envelope.sender,
+                    signal: audio_signal.signal,
+                }));
+            }
             WireMessage::KickPeer(kick) => {
                 self.phase = GuestPhase::Disconnected;
+                self.audio_routing = AudioRoutingState::default();
                 out.push(CoreOutput::ClosePeer {
                     peer_id: HOST_PEER_ID,
                 });
@@ -1321,6 +1679,7 @@ impl GuestCore {
             }
             WireMessage::Goodbye => {
                 self.phase = GuestPhase::Disconnected;
+                self.audio_routing = AudioRoutingState::default();
                 out.push(CoreOutput::ClosePeer {
                     peer_id: HOST_PEER_ID,
                 });
@@ -1352,6 +1711,7 @@ impl GuestCore {
             if self.phase != GuestPhase::Disconnected {
                 self.send_to_host(WireMessage::Goodbye, out);
                 self.phase = GuestPhase::Disconnected;
+                self.audio_routing = AudioRoutingState::default();
                 out.push(CoreOutput::ClosePeer {
                     peer_id: HOST_PEER_ID,
                 });
@@ -1409,6 +1769,19 @@ impl GuestCore {
                     out,
                 );
             }
+            LocalCommand::SetAudioRouting { .. } => {
+                let peer_id = self.assigned_peer_id.unwrap_or(0);
+                out.push(CoreOutput::AppEvent(AppEvent::ProtocolError {
+                    peer_id,
+                    error: ProtocolError {
+                        code: ErrorCode::PermissionDenied,
+                        detail: "host-only command cannot be executed by a guest".to_string(),
+                    },
+                }));
+            }
+            LocalCommand::SendAudioSignal(signal) => {
+                self.send_audio_signal(signal, out);
+            }
             LocalCommand::SetPeerPermissions { .. }
             | LocalCommand::SetDefaultGuestPermissions { .. }
             | LocalCommand::KickPeer { .. } => {
@@ -1422,6 +1795,117 @@ impl GuestCore {
                 }));
             }
             LocalCommand::SetAudioLatencyComp { .. } | LocalCommand::Disconnect => {}
+        }
+    }
+
+    fn send_audio_signal(&self, signal: AudioSignal, out: &mut Vec<CoreOutput>) {
+        let my_id = self.assigned_peer_id.unwrap_or(0);
+        let push_err = |out: &mut Vec<CoreOutput>, code: ErrorCode, detail: &str| {
+            out.push(CoreOutput::AppEvent(AppEvent::ProtocolError {
+                peer_id: my_id,
+                error: ProtocolError {
+                    code,
+                    detail: detail.to_string(),
+                },
+            }));
+        };
+
+        if audio_signal_exceeds_limit(&signal.signal) {
+            push_err(
+                out,
+                ErrorCode::MalformedPacket,
+                "audio signal exceeds MAX_AUDIO_SDP_BYTES",
+            );
+            return;
+        }
+        let Some(mixer) = self
+            .audio_routing
+            .mixer_peer_id
+            .filter(|_| self.audio_routing.enabled)
+        else {
+            push_err(
+                out,
+                ErrorCode::PermissionDenied,
+                "audio streaming is disabled",
+            );
+            return;
+        };
+        let dest = match signal.target {
+            TargetPeer::Broadcast => {
+                push_err(
+                    out,
+                    ErrorCode::PermissionDenied,
+                    "audio signals cannot be broadcast",
+                );
+                return;
+            }
+            TargetPeer::Host => HOST_PEER_ID,
+            TargetPeer::Peer(id) => id,
+        };
+        if dest == my_id {
+            push_err(
+                out,
+                ErrorCode::PermissionDenied,
+                "cannot send audio signal to self",
+            );
+            return;
+        }
+
+        match &signal.signal {
+            AudioSignalKind::Offer { .. } => {
+                if dest != mixer {
+                    push_err(
+                        out,
+                        ErrorCode::PermissionDenied,
+                        "audio offer target must be the designated mixer",
+                    );
+                    return;
+                }
+                self.send_if_permitted(
+                    Permissions::CAN_STREAM_AUDIO,
+                    WireMessage::AudioSignal(signal),
+                    out,
+                );
+            }
+            AudioSignalKind::Answer { .. } => {
+                if my_id != mixer {
+                    push_err(
+                        out,
+                        ErrorCode::PermissionDenied,
+                        "only the designated mixer may send an audio answer",
+                    );
+                    return;
+                }
+                self.send_to_host(WireMessage::AudioSignal(signal), out);
+            }
+            AudioSignalKind::IceCandidate { .. } => {
+                if my_id == mixer {
+                    self.send_to_host(WireMessage::AudioSignal(signal), out);
+                } else if dest == mixer {
+                    self.send_if_permitted(
+                        Permissions::CAN_STREAM_AUDIO,
+                        WireMessage::AudioSignal(signal),
+                        out,
+                    );
+                } else {
+                    push_err(
+                        out,
+                        ErrorCode::PermissionDenied,
+                        "audio ICE candidates must involve the designated mixer",
+                    );
+                }
+            }
+            AudioSignalKind::Stop => {
+                if my_id == mixer || dest == mixer {
+                    self.send_to_host(WireMessage::AudioSignal(signal), out);
+                } else {
+                    push_err(
+                        out,
+                        ErrorCode::PermissionDenied,
+                        "audio stop signal must involve the designated mixer",
+                    );
+                }
+            }
         }
     }
 
@@ -1509,6 +1993,33 @@ impl JamCore {
             Self::Host(host) => host.version(),
             Self::Guest(guest) => guest.version(),
         }
+    }
+
+    /// Return the current session `jam-audio` routing configuration.
+    pub const fn audio_routing(&self) -> AudioRoutingState {
+        match self {
+            Self::Host(host) => host.audio_routing(),
+            Self::Guest(guest) => guest.audio_routing(),
+        }
+    }
+}
+
+fn audio_signal_exceeds_limit(signal: &AudioSignalKind) -> bool {
+    match signal {
+        AudioSignalKind::Offer { sdp } | AudioSignalKind::Answer { sdp } => {
+            sdp.len() > MAX_AUDIO_SDP_BYTES
+        }
+        AudioSignalKind::IceCandidate {
+            candidate,
+            sdp_mid,
+            sdp_mline_index: _,
+        } => {
+            candidate.len() > MAX_AUDIO_SDP_BYTES
+                || sdp_mid
+                    .as_ref()
+                    .is_some_and(|mid| mid.len() > MAX_AUDIO_SDP_BYTES)
+        }
+        AudioSignalKind::Stop => false,
     }
 }
 

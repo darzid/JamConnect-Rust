@@ -22,7 +22,7 @@ wasm-bindgen-futures.workspace = true
 
 [dependencies.web-sys]
 workspace = true
-features = ["Window"]
+features = ["MediaStream", "Window"]
 
 [package.metadata.wasm-pack.profile.release]
 wasm-opt = false

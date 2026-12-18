@@ -140,6 +140,26 @@ export type DisconnectReason =
   | { type: 'timedOut' }
   | { type: 'kicked'; reason: string };
 
+export interface AudioRoutingState {
+  enabled: boolean;
+  mixerPeerId?: number | null;
+}
+
+export type AudioSignalKind =
+  | { kind: 'offer'; sdp: string }
+  | { kind: 'answer'; sdp: string }
+  | {
+      kind: 'iceCandidate';
+      candidate: string;
+      sdpMid?: string | null;
+      sdpMlineIndex?: number | null;
+    }
+  | { kind: 'stop' };
+
+export type RemoteAudioEvent =
+  | { type: 'added'; peerId: number; stream: MediaStream }
+  | { type: 'removed'; peerId: number };
+
 export type AppEvent =
   | {
       type: 'welcomeReceived';
@@ -153,6 +173,8 @@ export type AppEvent =
   | { type: 'rosterUpdated'; peers: PeerInfo[] }
   | { type: 'transportChanged'; transport: TransportState }
   | { type: 'permissionsChanged'; peerId: number; permissions: number }
+  | { type: 'audioRoutingChanged'; routing: AudioRoutingState }
+  | { type: 'audioSignalReceived'; sender: number; signal: AudioSignalKind }
   | { type: 'midiReceived'; event: MidiEvent }
   | {
       type: 'patternReceived';
@@ -204,6 +226,11 @@ export interface JamConnectorLike {
     payload: Uint8Array,
     applyAtBeat?: number,
   ): void;
+  setAudioRouting(enabled: boolean, mixerPeerId?: number | null): void;
+  getAudioRouting(): AudioRoutingState;
+  startAudioStream(stream: MediaStream, targetPeerId?: number): Promise<void>;
+  stopAudioStream(targetPeerId?: number): void;
+  setRemoteAudioCallback(cb: ((event: RemoteAudioEvent) => void) | null): void;
   setPeerPermissions(peerId: number, permissionsBits: number): void;
   setDefaultGuestPermissions(permissionsBits: number): void;
   kickPeer(peerId: number, reason: string): void;

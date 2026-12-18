@@ -3,15 +3,16 @@
 //! to JavaScript and TypeScript web applications.
 
 use jamconnector_core::{
-    AppEvent, CcParameterSpec, ClockReader, ClockReading, ClockSnapshot, CoreInput, CoreOutput,
-    DisconnectReason, GuestConfig, GuestCore, HostConfig, HostCore, JamCore, LocalCommand, MidiCC,
-    MidiNote, PatternChange, PeerConfig, PeerId, PeerInfo, Permissions, ProtocolError,
-    QuantizeGrid, ScheduledMidiEvent, ScheduledMidiPayload, ServerlessQrSignaling,
-    SignalingProvider, SyncQuality, TargetPeer, TransportState, WebRtcTransport, clock_channel,
+    AppEvent, AudioRoutingState, AudioSignal, AudioSignalKind, CcParameterSpec, ClockReader,
+    ClockReading, ClockSnapshot, CoreInput, CoreOutput, DisconnectReason, GuestConfig, GuestCore,
+    HOST_PEER_ID, HostConfig, HostCore, JamCore, LocalCommand, MidiCC, MidiNote, PatternChange,
+    PeerConfig, PeerId, PeerInfo, Permissions, ProtocolError, QuantizeGrid, ScheduledMidiEvent,
+    ScheduledMidiPayload, ServerlessQrSignaling, SignalingProvider, SyncQuality, TargetPeer,
+    TransportState, WebRtcTransport, clock_channel,
 };
 use jamconnector_transport_wasm::{
-    DEFAULT_ICE_GATHER_TIMEOUT_MS, WasmTransportConfig, WasmTransportEvent, WasmWebRtcTransport,
-    browser_now_us,
+    DEFAULT_ICE_GATHER_TIMEOUT_MS, WasmAudioEvent, WasmTransportConfig, WasmTransportEvent,
+    WasmWebRtcTransport, browser_now_us,
 };
 use qrcode::{EcLevel, QrCode, render::svg};
 use serde::{Deserialize, Serialize};
@@ -381,6 +382,62 @@ impl From<DisconnectReason> for JsDisconnectReason {
     }
 }
 
+/// JS-facing Host-governed `jam-audio` routing configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JsAudioRoutingState {
+    pub enabled: bool,
+    pub mixer_peer_id: Option<PeerId>,
+}
+
+impl From<AudioRoutingState> for JsAudioRoutingState {
+    fn from(state: AudioRoutingState) -> Self {
+        Self {
+            enabled: state.enabled,
+            mixer_peer_id: state.mixer_peer_id,
+        }
+    }
+}
+
+/// JS-facing `jam-audio` WebRTC signaling payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum JsAudioSignalKind {
+    Offer {
+        sdp: String,
+    },
+    Answer {
+        sdp: String,
+    },
+    IceCandidate {
+        candidate: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sdp_mid: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sdp_mline_index: Option<u16>,
+    },
+    Stop,
+}
+
+impl From<AudioSignalKind> for JsAudioSignalKind {
+    fn from(signal: AudioSignalKind) -> Self {
+        match signal {
+            AudioSignalKind::Offer { sdp } => Self::Offer { sdp },
+            AudioSignalKind::Answer { sdp } => Self::Answer { sdp },
+            AudioSignalKind::IceCandidate {
+                candidate,
+                sdp_mid,
+                sdp_mline_index,
+            } => Self::IceCandidate {
+                candidate,
+                sdp_mid,
+                sdp_mline_index,
+            },
+            AudioSignalKind::Stop => Self::Stop,
+        }
+    }
+}
+
 /// Tagged JS event stream delivered to `setEventCallback`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
@@ -409,6 +466,13 @@ pub enum JsAppEvent {
     PermissionsChanged {
         peer_id: PeerId,
         permissions: u32,
+    },
+    AudioRoutingChanged {
+        routing: JsAudioRoutingState,
+    },
+    AudioSignalReceived {
+        sender: PeerId,
+        signal: JsAudioSignalKind,
     },
     MidiReceived {
         event: JsMidiEvent,
@@ -463,6 +527,13 @@ impl From<AppEvent> for JsAppEvent {
                 peer_id,
                 permissions: permissions.bits(),
             },
+            AppEvent::AudioRoutingChanged(routing) => Self::AudioRoutingChanged {
+                routing: routing.into(),
+            },
+            AppEvent::AudioSignalReceived { sender, signal } => Self::AudioSignalReceived {
+                sender,
+                signal: signal.into(),
+            },
             AppEvent::MidiReceived(event) => Self::MidiReceived {
                 event: event.into(),
             },
@@ -494,6 +565,7 @@ struct ConnectorInner {
     signaling: ServerlessQrSignaling,
     clock_reader: ClockReader,
     on_event: Option<js_sys::Function>,
+    on_remote_audio: Option<js_sys::Function>,
     wakeup_timer: Option<i32>,
     _wakeup_closure: Option<Closure<dyn FnMut()>>,
 }
@@ -513,9 +585,13 @@ fn drive_input(inner_rc: &Rc<RefCell<ConnectorInner>>, input: CoreInput) {
     let outputs = inner_rc.borrow_mut().core.handle_input(input);
     let mut events_to_emit: Vec<JsAppEvent> = Vec::new();
     let mut next_wakeup: Option<u64> = None;
+    let mut audio_signals: Vec<(PeerId, AudioSignalKind)> = Vec::new();
+    let mut close_audio_peers: Vec<PeerId> = Vec::new();
+    let mut close_all_audio = false;
 
-    {
+    let transport = {
         let mut inner = inner_rc.borrow_mut();
+        let is_host = matches!(inner.core, JamCore::Host(_));
         for output in outputs {
             match output {
                 CoreOutput::SendPacket {
@@ -527,8 +603,28 @@ fn drive_input(inner_rc: &Rc<RefCell<ConnectorInner>>, input: CoreInput) {
                 }
                 CoreOutput::ClosePeer { peer_id } => {
                     inner.transport.close(peer_id);
+                    if is_host {
+                        close_audio_peers.push(peer_id);
+                    } else if peer_id == HOST_PEER_ID {
+                        close_all_audio = true;
+                    }
                 }
                 CoreOutput::AppEvent(ev) => {
+                    match &ev {
+                        AppEvent::AudioRoutingChanged(routing) => {
+                            if !routing.enabled {
+                                close_all_audio = true;
+                            }
+                        }
+                        AppEvent::AudioSignalReceived { sender, signal } => {
+                            if matches!(signal, AudioSignalKind::Stop) {
+                                close_audio_peers.push(*sender);
+                            } else {
+                                audio_signals.push((*sender, signal.clone()));
+                            }
+                        }
+                        _ => {}
+                    }
                     events_to_emit.push(ev.into());
                 }
                 CoreOutput::ScheduleWakeup { next_wakeup_us } => {
@@ -539,6 +635,53 @@ fn drive_input(inner_rc: &Rc<RefCell<ConnectorInner>>, input: CoreInput) {
                 }
             }
         }
+        inner.transport.clone()
+    };
+
+    if close_all_audio {
+        transport.close_all_audio();
+    } else {
+        for peer_id in close_audio_peers {
+            transport.close_audio_peer(peer_id);
+        }
+    }
+
+    for (sender, signal) in audio_signals {
+        let transport_task = transport.clone();
+        let weak = Rc::downgrade(inner_rc);
+        wasm_bindgen_futures::spawn_local(async move {
+            match signal {
+                AudioSignalKind::Offer { sdp } => {
+                    if let Ok(answer_sdp) = transport_task.accept_audio_offer(sender, &sdp).await
+                        && let Some(strong) = weak.upgrade()
+                    {
+                        drive_input(
+                            &strong,
+                            CoreInput::LocalCommand {
+                                now_us: browser_now_us(),
+                                command: LocalCommand::SendAudioSignal(AudioSignal {
+                                    target: TargetPeer::Peer(sender),
+                                    signal: AudioSignalKind::Answer { sdp: answer_sdp },
+                                }),
+                            },
+                        );
+                    }
+                }
+                AudioSignalKind::Answer { sdp } => {
+                    let _ = transport_task.apply_audio_answer(sender, &sdp).await;
+                }
+                AudioSignalKind::IceCandidate {
+                    candidate,
+                    sdp_mid,
+                    sdp_mline_index,
+                } => {
+                    let _ = transport_task
+                        .add_audio_ice_candidate(sender, candidate, sdp_mid, sdp_mline_index)
+                        .await;
+                }
+                AudioSignalKind::Stop => {}
+            }
+        });
     }
 
     if let Some(wakeup_us) = next_wakeup {
@@ -594,9 +737,13 @@ pub struct WasmJamConnector {
 
 impl Drop for WasmJamConnector {
     fn drop(&mut self) {
-        let mut inner = self.inner.borrow_mut();
-        inner.clear_wakeup_timer();
-        inner.transport.close_all();
+        let transport = {
+            let mut inner = self.inner.borrow_mut();
+            inner.clear_wakeup_timer();
+            inner.transport.close_all();
+            inner.transport.clone()
+        };
+        transport.close_all_audio();
     }
 }
 
@@ -699,12 +846,86 @@ impl WasmJamConnector {
             }
         });
 
+        let slot_for_audio = Rc::clone(&slot);
+        transport.set_audio_event_handler(move |ev| {
+            let weak_opt = slot_for_audio.borrow().clone();
+            let Some(weak) = weak_opt else {
+                return;
+            };
+            let Some(strong) = weak.upgrade() else {
+                return;
+            };
+
+            match ev {
+                WasmAudioEvent::IceCandidate {
+                    peer_id,
+                    candidate,
+                    sdp_mid,
+                    sdp_mline_index,
+                } => {
+                    let enabled = strong.borrow().core.audio_routing().enabled;
+                    if enabled {
+                        drive_input(
+                            &strong,
+                            CoreInput::LocalCommand {
+                                now_us: browser_now_us(),
+                                command: LocalCommand::SendAudioSignal(AudioSignal {
+                                    target: TargetPeer::Peer(peer_id),
+                                    signal: AudioSignalKind::IceCandidate {
+                                        candidate,
+                                        sdp_mid,
+                                        sdp_mline_index,
+                                    },
+                                }),
+                            },
+                        );
+                    }
+                }
+                WasmAudioEvent::RemoteStream { peer_id, stream } => {
+                    let cb = strong.borrow().on_remote_audio.clone();
+                    if let Some(cb) = cb {
+                        let obj = js_sys::Object::new();
+                        let _ = js_sys::Reflect::set(
+                            &obj,
+                            &JsValue::from_str("type"),
+                            &JsValue::from_str("added"),
+                        );
+                        let _ = js_sys::Reflect::set(
+                            &obj,
+                            &JsValue::from_str("peerId"),
+                            &JsValue::from(peer_id),
+                        );
+                        let _ = js_sys::Reflect::set(&obj, &JsValue::from_str("stream"), &stream);
+                        let _ = cb.call1(&JsValue::NULL, &obj);
+                    }
+                }
+                WasmAudioEvent::RemoteStreamRemoved { peer_id } => {
+                    let cb = strong.borrow().on_remote_audio.clone();
+                    if let Some(cb) = cb {
+                        let obj = js_sys::Object::new();
+                        let _ = js_sys::Reflect::set(
+                            &obj,
+                            &JsValue::from_str("type"),
+                            &JsValue::from_str("removed"),
+                        );
+                        let _ = js_sys::Reflect::set(
+                            &obj,
+                            &JsValue::from_str("peerId"),
+                            &JsValue::from(peer_id),
+                        );
+                        let _ = cb.call1(&JsValue::NULL, &obj);
+                    }
+                }
+            }
+        });
+
         let inner = Rc::new(RefCell::new(ConnectorInner {
             core,
             transport,
             signaling: ServerlessQrSignaling,
             clock_reader,
             on_event: None,
+            on_remote_audio: None,
             wakeup_timer: None,
             _wakeup_closure: None,
         }));
@@ -915,6 +1136,114 @@ impl WasmJamConnector {
         Ok(())
     }
 
+    /// Host-only: enable/disable `jam-audio` streaming and designate the Mixer peer (`0` = Host, `>0` = Guest).
+    #[wasm_bindgen(js_name = setAudioRouting)]
+    pub fn set_audio_routing(&self, enabled: bool, mixer_peer_id: Option<PeerId>) {
+        self.dispatch_command(LocalCommand::SetAudioRouting {
+            enabled,
+            mixer_peer_id,
+        });
+    }
+
+    /// Return the current Host-governed `jam-audio` routing configuration.
+    #[wasm_bindgen(js_name = getAudioRouting)]
+    pub fn get_audio_routing(&self) -> Result<JsValue, JsValue> {
+        let routing: JsAudioRoutingState = self.inner.borrow().core.audio_routing().into();
+        serde_wasm_bindgen::to_value(&routing).map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+
+    /// Register or clear the callback receiving `{ type: 'added', peerId, stream }` and `{ type: 'removed', peerId }`.
+    #[wasm_bindgen(js_name = setRemoteAudioCallback)]
+    pub fn set_remote_audio_callback(&self, callback: Option<js_sys::Function>) {
+        self.inner.borrow_mut().on_remote_audio = callback;
+    }
+
+    /// Open an on-demand WebRTC `jam-audio` stream carrying `stream` to the designated Mixer (or `targetPeerId`).
+    #[wasm_bindgen(js_name = startAudioStream)]
+    pub async fn start_audio_stream(
+        &self,
+        stream: web_sys::MediaStream,
+        target_peer_id: Option<PeerId>,
+    ) -> Result<(), JsValue> {
+        let (transport, routing, local_id, can_stream) = {
+            let inner = self.inner.borrow();
+            let routing = inner.core.audio_routing();
+            let (local_id, can_stream) = match &inner.core {
+                JamCore::Host(_) => (Some(HOST_PEER_ID), true),
+                JamCore::Guest(guest) => (
+                    guest.assigned_peer_id(),
+                    guest.permissions().contains(Permissions::CAN_STREAM_AUDIO),
+                ),
+            };
+            (inner.transport.clone(), routing, local_id, can_stream)
+        };
+
+        if !routing.enabled {
+            return Err(JsValue::from_str("audio streaming is disabled"));
+        }
+        let target = target_peer_id
+            .or(routing.mixer_peer_id)
+            .ok_or_else(|| JsValue::from_str("no designated mixer peer"))?;
+        if local_id == Some(target) {
+            return Err(JsValue::from_str(
+                "mixer peer cannot stream audio to itself",
+            ));
+        }
+        if !can_stream {
+            return Err(JsValue::from_str("missing CAN_STREAM_AUDIO permission"));
+        }
+
+        let offer_sdp = transport
+            .start_audio_offer(target, &stream)
+            .await
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+
+        drive_input(
+            &self.inner,
+            CoreInput::LocalCommand {
+                now_us: browser_now_us(),
+                command: LocalCommand::SendAudioSignal(AudioSignal {
+                    target: TargetPeer::Peer(target),
+                    signal: AudioSignalKind::Offer { sdp: offer_sdp },
+                }),
+            },
+        );
+        Ok(())
+    }
+
+    /// Close an active `jam-audio` stream (or all streams if `targetPeerId` is omitted).
+    #[wasm_bindgen(js_name = stopAudioStream)]
+    pub fn stop_audio_stream(&self, target_peer_id: Option<PeerId>) {
+        let (transport, routing) = {
+            let inner = self.inner.borrow();
+            (inner.transport.clone(), inner.core.audio_routing())
+        };
+        let targets: Vec<PeerId> = match target_peer_id {
+            Some(peer_id) => {
+                transport.close_audio_peer(peer_id);
+                vec![peer_id]
+            }
+            None => {
+                let active = transport.active_audio_peer_ids();
+                transport.close_all_audio();
+                if active.is_empty() {
+                    routing.mixer_peer_id.into_iter().collect()
+                } else {
+                    active
+                }
+            }
+        };
+
+        if routing.enabled {
+            for peer_id in targets {
+                self.dispatch_command(LocalCommand::SendAudioSignal(AudioSignal {
+                    target: TargetPeer::Peer(peer_id),
+                    signal: AudioSignalKind::Stop,
+                }));
+            }
+        }
+    }
+
     #[wasm_bindgen(js_name = setPeerPermissions)]
     pub fn set_peer_permissions(&self, peer_id: PeerId, permissions_bits: u32) {
         self.dispatch_command(LocalCommand::SetPeerPermissions {
@@ -938,9 +1267,13 @@ impl WasmJamConnector {
     #[wasm_bindgen]
     pub fn disconnect(&self) {
         self.dispatch_command(LocalCommand::Disconnect);
-        let mut inner = self.inner.borrow_mut();
-        inner.clear_wakeup_timer();
-        inner.transport.close_all();
+        let transport = {
+            let mut inner = self.inner.borrow_mut();
+            inner.clear_wakeup_timer();
+            inner.transport.close_all();
+            inner.transport.clone()
+        };
+        transport.close_all_audio();
     }
 
     #[wasm_bindgen]
@@ -1112,5 +1445,43 @@ a=candidate:1 1 udp 2122260223 192.168.1.99 61234 typ host\r\n";
         assert_eq!(decode_qr_rgba_bytes(&[], 0, 0), None);
         assert_eq!(decode_qr_rgba_bytes(&[255; 12], 4, 4), None);
         assert_eq!(decode_qr_rgba_bytes(&[240; 64 * 64 * 4], 64, 64), None);
+    }
+
+    #[test]
+    fn js_app_event_serializes_audio_routing_and_signal_in_camel_case() {
+        let routing_ev = JsAppEvent::from(AppEvent::AudioRoutingChanged(AudioRoutingState {
+            enabled: true,
+            mixer_peer_id: Some(2),
+        }));
+        match routing_ev {
+            JsAppEvent::AudioRoutingChanged { routing } => {
+                assert!(routing.enabled);
+                assert_eq!(routing.mixer_peer_id, Some(2));
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+
+        let ice_ev = JsAppEvent::from(AppEvent::AudioSignalReceived {
+            sender: 3,
+            signal: AudioSignalKind::IceCandidate {
+                candidate: "candidate:1 1 udp 1 127.0.0.1 9 typ host".to_string(),
+                sdp_mid: Some("0".to_string()),
+                sdp_mline_index: Some(0),
+            },
+        });
+        match ice_ev {
+            JsAppEvent::AudioSignalReceived { sender, signal } => {
+                assert_eq!(sender, 3);
+                assert_eq!(
+                    signal,
+                    JsAudioSignalKind::IceCandidate {
+                        candidate: "candidate:1 1 udp 1 127.0.0.1 9 typ host".to_string(),
+                        sdp_mid: Some("0".to_string()),
+                        sdp_mline_index: Some(0),
+                    }
+                );
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
     }
 }

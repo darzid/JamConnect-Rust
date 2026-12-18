@@ -7,18 +7,22 @@ import { pathToFileURL } from 'node:url';
 import {
   BrowserQrScanner,
   JamConnectController,
+  MUSICAL_AUDIO_TRACK_CONSTRAINTS,
   Permissions,
   clampAudioLatencyCompMs,
   createCanvasQrFrameDecoder,
   createJamConnectorLoader,
   defaultWasmModuleUrl,
   getBuiltinQrDecoder,
+  getMusicalAudioConstraints,
   registerBuiltinQrDecoder,
   registerBuiltinQrDecoderLoader,
   renderPeerRosterSafe,
   type AppEvent,
+  type AudioRoutingState,
   type JamConnectorLike,
   type PeerInfo,
+  type RemoteAudioEvent,
 } from '../src/index.ts';
 
 class MockConnector implements JamConnectorLike {
@@ -88,6 +92,9 @@ class MockConnector implements JamConnectorLike {
       },
     };
   }
+  audioRouting: AudioRoutingState = { enabled: false, mixerPeerId: null };
+  remoteAudioCallback: ((event: RemoteAudioEvent) => void) | null = null;
+
   getClockReading() {
     return {
       effectiveHostTimeUs: 0,
@@ -97,6 +104,27 @@ class MockConnector implements JamConnectorLike {
       bpm: 120,
       quantum: 4,
     };
+  }
+
+  setAudioRouting(enabled: boolean, mixerPeerId: number | null = null) {
+    this.audioRouting = { enabled, mixerPeerId };
+    this.calls.push({ method: 'setAudioRouting', args: [enabled, mixerPeerId] });
+  }
+
+  getAudioRouting(): AudioRoutingState {
+    return this.audioRouting;
+  }
+
+  async startAudioStream(stream: MediaStream, targetPeerId?: number) {
+    this.calls.push({ method: 'startAudioStream', args: [stream, targetPeerId] });
+  }
+
+  stopAudioStream(targetPeerId?: number) {
+    this.calls.push({ method: 'stopAudioStream', args: [targetPeerId] });
+  }
+
+  setRemoteAudioCallback(cb: ((event: RemoteAudioEvent) => void) | null) {
+    this.remoteAudioCallback = cb;
   }
   sendMidiNote(...args: unknown[]) {
     this.calls.push({ method: 'sendMidiNote', args });
@@ -607,4 +635,38 @@ test('BrowserQrScanner invokes built-in WASM fallback when BarcodeDetector is ab
     globalThis.requestAnimationFrame = prevRaf;
     globalThis.cancelAnimationFrame = prevCancelRaf;
   }
+});
+
+test('musical audio constraints disable speech DSP and enforce 48kHz stereo capture', () => {
+  assert.deepEqual(MUSICAL_AUDIO_TRACK_CONSTRAINTS, {
+    echoCancellation: false,
+    autoGainControl: false,
+    noiseSuppression: false,
+    channelCount: 2,
+    sampleRate: 48_000,
+  });
+
+  const defaults = getMusicalAudioConstraints();
+  assert.equal(defaults.video, false);
+  assert.deepEqual(defaults.audio, MUSICAL_AUDIO_TRACK_CONSTRAINTS);
+
+  const overridden = getMusicalAudioConstraints({ deviceId: { exact: 'studio-interface' } });
+  assert.equal(overridden.video, false);
+  assert.deepEqual(overridden.audio, {
+    ...MUSICAL_AUDIO_TRACK_CONSTRAINTS,
+    deviceId: { exact: 'studio-interface' },
+  });
+});
+
+test('MockConnector audio routing and stream methods satisfy JamConnectorLike', async () => {
+  const connector: JamConnectorLike = new MockConnector();
+  assert.deepEqual(connector.getAudioRouting(), { enabled: false, mixerPeerId: null });
+
+  connector.setAudioRouting(true, 2);
+  assert.deepEqual(connector.getAudioRouting(), { enabled: true, mixerPeerId: 2 });
+
+  const events: RemoteAudioEvent[] = [];
+  connector.setRemoteAudioCallback((ev) => events.push(ev));
+  connector.stopAudioStream(2);
+  assert.equal(events.length, 0);
 });

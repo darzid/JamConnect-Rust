@@ -7,7 +7,9 @@
 //! ICE gathering waits for completion up to [`DEFAULT_ICE_GATHER_TIMEOUT_MS`] (1,500 ms) so
 //! serverless QR Offers and Answers contain gathered candidates without stalling.
 
-use jamconnector_core::{ChannelKind, HOST_PEER_ID, PeerId, WebRtcTransport};
+use jamconnector_core::{
+    ChannelKind, HOST_PEER_ID, PeerId, WebRtcTransport, prefer_musical_opus_sdp,
+};
 use js_sys::{Array, ArrayBuffer, Object, Promise, Reflect, Uint8Array};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -18,9 +20,10 @@ use wasm_bindgen::JsValue;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{
-    MessageEvent, RtcConfiguration, RtcDataChannel, RtcDataChannelEvent, RtcDataChannelInit,
-    RtcDataChannelState, RtcDataChannelType, RtcIceGatheringState, RtcPeerConnection,
-    RtcPeerConnectionIceEvent, RtcSdpType, RtcSessionDescriptionInit,
+    MediaStream, MediaStreamTrack, MessageEvent, RtcConfiguration, RtcDataChannel,
+    RtcDataChannelEvent, RtcDataChannelInit, RtcDataChannelState, RtcDataChannelType,
+    RtcIceCandidateInit, RtcIceGatheringState, RtcPeerConnection, RtcPeerConnectionIceEvent,
+    RtcSdpType, RtcSessionDescriptionInit, RtcTrackEvent,
 };
 
 /// DataChannel label for unordered, zero-retransmit real-time packets.
@@ -62,6 +65,25 @@ pub enum WasmTransportEvent {
     },
     /// Peer connection or DataChannel closed.
     PeerDisconnected { peer_id: PeerId, now_us: u64 },
+}
+
+/// Asynchronous browser `jam-audio` events forwarded to `WasmJamConnector`.
+#[derive(Debug, Clone)]
+pub enum WasmAudioEvent {
+    /// Local ICE candidate gathered on a `jam-audio` connection.
+    IceCandidate {
+        peer_id: PeerId,
+        candidate: String,
+        sdp_mid: Option<String>,
+        sdp_mline_index: Option<u16>,
+    },
+    /// Remote Opus audio stream arrived from `peer_id` (Mixer side).
+    RemoteStream {
+        peer_id: PeerId,
+        stream: MediaStream,
+    },
+    /// Remote audio stream from `peer_id` closed cleanly.
+    RemoteStreamRemoved { peer_id: PeerId },
 }
 
 /// Errors produced by [`WasmWebRtcTransport`].
@@ -219,6 +241,36 @@ impl PeerHandle {
     }
 }
 
+type AudioEventHandler = Rc<dyn Fn(WasmAudioEvent)>;
+
+#[derive(Debug, Clone)]
+struct PendingAudioIce {
+    candidate: String,
+    sdp_mid: Option<String>,
+    sdp_mline_index: Option<u16>,
+}
+
+struct AudioPeerHandle {
+    generation: u64,
+    pc: RtcPeerConnection,
+    remote_desc_set: bool,
+    pending_ice: Vec<PendingAudioIce>,
+    has_remote_stream: bool,
+    _on_ice: Option<Closure<dyn FnMut(RtcPeerConnectionIceEvent)>>,
+    _on_track: Option<Closure<dyn FnMut(RtcTrackEvent)>>,
+}
+
+impl AudioPeerHandle {
+    fn close_and_detach(&mut self) -> bool {
+        self.pc.set_onicecandidate(None);
+        self.pc.set_ontrack(None);
+        self.pc.close();
+        self._on_ice = None;
+        self._on_track = None;
+        std::mem::take(&mut self.has_remote_stream)
+    }
+}
+
 /// Browser `RTCPeerConnection` transport implementing [`WebRtcTransport`].
 ///
 /// Cloning shares the underlying peer table so async handshake operations can run
@@ -229,6 +281,10 @@ pub struct WasmWebRtcTransport {
     peers: Rc<RefCell<BTreeMap<PeerId, PeerHandle>>>,
     next_peer_id: Rc<Cell<PeerId>>,
     on_event: EventHandler,
+    audio_peers: Rc<RefCell<BTreeMap<PeerId, AudioPeerHandle>>>,
+    early_audio_ice: Rc<RefCell<BTreeMap<PeerId, Vec<PendingAudioIce>>>>,
+    next_audio_gen: Rc<Cell<u64>>,
+    on_audio_event: Rc<RefCell<Option<AudioEventHandler>>>,
 }
 
 impl WasmWebRtcTransport {
@@ -242,6 +298,10 @@ impl WasmWebRtcTransport {
             peers: Rc::new(RefCell::new(BTreeMap::new())),
             next_peer_id: Rc::new(Cell::new(1)),
             on_event: Rc::new(on_event),
+            audio_peers: Rc::new(RefCell::new(BTreeMap::new())),
+            early_audio_ice: Rc::new(RefCell::new(BTreeMap::new())),
+            next_audio_gen: Rc::new(Cell::new(1)),
+            on_audio_event: Rc::new(RefCell::new(None)),
         }
     }
 
@@ -568,6 +628,422 @@ impl WebRtcTransport for WasmWebRtcTransport {
             handle.close_and_detach();
         }
     }
+}
+
+impl WasmWebRtcTransport {
+    /// Register the callback invoked for browser `jam-audio` ICE candidates and remote streams.
+    pub fn set_audio_event_handler<F>(&self, handler: F)
+    where
+        F: Fn(WasmAudioEvent) + 'static,
+    {
+        *self.on_audio_event.borrow_mut() = Some(Rc::new(handler));
+    }
+
+    /// Clear any registered `jam-audio` callback.
+    pub fn clear_audio_event_handler(&self) {
+        *self.on_audio_event.borrow_mut() = None;
+    }
+
+    /// Return the sorted list of remote peer IDs with an active `jam-audio` connection.
+    pub fn active_audio_peer_ids(&self) -> Vec<PeerId> {
+        self.audio_peers.borrow().keys().copied().collect()
+    }
+
+    fn emit_audio_event(&self, event: WasmAudioEvent) {
+        let handler = self.on_audio_event.borrow().clone();
+        if let Some(cb) = handler {
+            cb(event);
+        }
+    }
+
+    fn next_audio_generation(&self) -> u64 {
+        let generation = self.next_audio_gen.get();
+        self.next_audio_gen.set(generation.wrapping_add(1));
+        generation
+    }
+
+    fn is_audio_generation_active(&self, peer_id: PeerId, generation: u64) -> bool {
+        self.audio_peers
+            .borrow()
+            .get(&peer_id)
+            .is_some_and(|entry| entry.generation == generation)
+    }
+
+    fn remove_audio_if_generation(&self, peer_id: PeerId, generation: u64) {
+        let removed = {
+            let mut peers = self.audio_peers.borrow_mut();
+            if peers
+                .get(&peer_id)
+                .is_some_and(|entry| entry.generation == generation)
+            {
+                peers.remove(&peer_id)
+            } else {
+                None
+            }
+        };
+        if let Some(mut handle) = removed
+            && handle.close_and_detach()
+        {
+            self.emit_audio_event(WasmAudioEvent::RemoteStreamRemoved { peer_id });
+        }
+    }
+
+    fn install_audio_ice_callback(
+        &self,
+        pc: &RtcPeerConnection,
+        remote_peer_id: PeerId,
+        generation: u64,
+    ) -> Closure<dyn FnMut(RtcPeerConnectionIceEvent)> {
+        let transport = self.clone();
+        let on_ice = Closure::<dyn FnMut(RtcPeerConnectionIceEvent)>::new(
+            move |ev: RtcPeerConnectionIceEvent| {
+                let Some(candidate) = ev.candidate() else {
+                    return;
+                };
+                if !transport.is_audio_generation_active(remote_peer_id, generation) {
+                    return;
+                }
+                transport.emit_audio_event(WasmAudioEvent::IceCandidate {
+                    peer_id: remote_peer_id,
+                    candidate: candidate.candidate(),
+                    sdp_mid: candidate.sdp_mid(),
+                    sdp_mline_index: candidate.sdp_m_line_index(),
+                });
+            },
+        );
+        pc.set_onicecandidate(Some(on_ice.as_ref().unchecked_ref()));
+        on_ice
+    }
+
+    /// Sender side: open an audio-only `RTCPeerConnection` for `stream`, apply musical Opus SDP
+    /// tuning, and return the local Offer SDP.
+    pub async fn start_audio_offer(
+        &self,
+        remote_peer_id: PeerId,
+        stream: &MediaStream,
+    ) -> Result<String, WasmTransportError> {
+        self.close_audio_peer(remote_peer_id);
+
+        let tracks = stream.get_audio_tracks();
+        let mut added_tracks = 0u32;
+        let pc = self.build_peer_connection()?;
+        for idx in 0..tracks.length() {
+            if let Ok(track) = tracks.get(idx).dyn_into::<MediaStreamTrack>() {
+                let _ = pc.add_track_0(&track, stream);
+                added_tracks += 1;
+            }
+        }
+        if added_tracks == 0 {
+            pc.close();
+            return Err(WasmTransportError::JsError(
+                "MediaStream has no audio tracks".to_string(),
+            ));
+        }
+
+        let generation = self.next_audio_generation();
+        let on_ice = self.install_audio_ice_callback(&pc, remote_peer_id, generation);
+        let early = self
+            .early_audio_ice
+            .borrow_mut()
+            .remove(&remote_peer_id)
+            .unwrap_or_default();
+
+        self.audio_peers.borrow_mut().insert(
+            remote_peer_id,
+            AudioPeerHandle {
+                generation,
+                pc: pc.clone(),
+                remote_desc_set: false,
+                pending_ice: early,
+                has_remote_stream: false,
+                _on_ice: Some(on_ice),
+                _on_track: None,
+            },
+        );
+
+        let offer_result = async {
+            let offer_val = JsFuture::from(pc.create_offer()).await.map_err(js_err)?;
+            let raw_sdp = Reflect::get(&offer_val, &JsValue::from_str("sdp"))
+                .map_err(js_err)?
+                .as_string()
+                .ok_or(WasmTransportError::MissingLocalDescription)?;
+
+            let desc = RtcSessionDescriptionInit::new(RtcSdpType::Offer);
+            desc.set_sdp(&raw_sdp);
+            JsFuture::from(pc.set_local_description(&desc))
+                .await
+                .map_err(js_err)?;
+            Ok::<String, WasmTransportError>(prefer_musical_opus_sdp(&raw_sdp))
+        }
+        .await;
+
+        if offer_result.is_err() {
+            self.remove_audio_if_generation(remote_peer_id, generation);
+        }
+        offer_result
+    }
+
+    /// Mixer side: accept an audio Offer SDP, emit [`WasmAudioEvent::RemoteStream`] when the
+    /// remote track arrives, and return the tuned Answer SDP.
+    pub async fn accept_audio_offer(
+        &self,
+        remote_peer_id: PeerId,
+        remote_sdp: &str,
+    ) -> Result<String, WasmTransportError> {
+        let previous = self.audio_peers.borrow_mut().remove(&remote_peer_id);
+        if let Some(mut old) = previous
+            && old.close_and_detach()
+        {
+            self.emit_audio_event(WasmAudioEvent::RemoteStreamRemoved {
+                peer_id: remote_peer_id,
+            });
+        }
+
+        let pc = self.build_peer_connection()?;
+        let generation = self.next_audio_generation();
+        let on_ice = self.install_audio_ice_callback(&pc, remote_peer_id, generation);
+
+        let track_transport = self.clone();
+        let on_track = Closure::<dyn FnMut(RtcTrackEvent)>::new(move |ev: RtcTrackEvent| {
+            let stream = if let Some(first) = ev
+                .streams()
+                .get(0)
+                .dyn_into::<MediaStream>()
+                .ok()
+                .filter(|_| ev.streams().length() > 0)
+            {
+                first
+            } else {
+                let tracks = Array::of1(&ev.track());
+                let Ok(fallback) = MediaStream::new_with_tracks(&tracks) else {
+                    return;
+                };
+                fallback
+            };
+
+            let should_emit = {
+                let mut peers = track_transport.audio_peers.borrow_mut();
+                if let Some(entry) = peers
+                    .get_mut(&remote_peer_id)
+                    .filter(|e| e.generation == generation)
+                {
+                    entry.has_remote_stream = true;
+                    true
+                } else {
+                    false
+                }
+            };
+
+            if should_emit {
+                track_transport.emit_audio_event(WasmAudioEvent::RemoteStream {
+                    peer_id: remote_peer_id,
+                    stream,
+                });
+            }
+        });
+        pc.set_ontrack(Some(on_track.as_ref().unchecked_ref()));
+
+        let early = self
+            .early_audio_ice
+            .borrow_mut()
+            .remove(&remote_peer_id)
+            .unwrap_or_default();
+        self.audio_peers.borrow_mut().insert(
+            remote_peer_id,
+            AudioPeerHandle {
+                generation,
+                pc: pc.clone(),
+                remote_desc_set: false,
+                pending_ice: early,
+                has_remote_stream: false,
+                _on_ice: Some(on_ice),
+                _on_track: Some(on_track),
+            },
+        );
+
+        let answer_result = async {
+            let tuned_remote = prefer_musical_opus_sdp(remote_sdp);
+            let remote_desc = RtcSessionDescriptionInit::new(RtcSdpType::Offer);
+            remote_desc.set_sdp(&tuned_remote);
+            JsFuture::from(pc.set_remote_description(&remote_desc))
+                .await
+                .map_err(js_err)?;
+
+            let buffered_ice = {
+                let mut early_more = self
+                    .early_audio_ice
+                    .borrow_mut()
+                    .remove(&remote_peer_id)
+                    .unwrap_or_default();
+                let mut peers = self.audio_peers.borrow_mut();
+                if let Some(entry) = peers
+                    .get_mut(&remote_peer_id)
+                    .filter(|e| e.generation == generation)
+                {
+                    entry.remote_desc_set = true;
+                    let mut all = std::mem::take(&mut entry.pending_ice);
+                    all.append(&mut early_more);
+                    all
+                } else {
+                    Vec::new()
+                }
+            };
+
+            for ice in buffered_ice {
+                let _ = apply_audio_ice(&pc, ice).await;
+            }
+
+            let answer_val = JsFuture::from(pc.create_answer()).await.map_err(js_err)?;
+            let raw_sdp = Reflect::get(&answer_val, &JsValue::from_str("sdp"))
+                .map_err(js_err)?
+                .as_string()
+                .ok_or(WasmTransportError::MissingLocalDescription)?;
+
+            let local_desc = RtcSessionDescriptionInit::new(RtcSdpType::Answer);
+            local_desc.set_sdp(&raw_sdp);
+            JsFuture::from(pc.set_local_description(&local_desc))
+                .await
+                .map_err(js_err)?;
+            Ok::<String, WasmTransportError>(prefer_musical_opus_sdp(&raw_sdp))
+        }
+        .await;
+
+        if answer_result.is_err() {
+            self.remove_audio_if_generation(remote_peer_id, generation);
+        }
+        answer_result
+    }
+
+    /// Sender side: apply the Mixer's Answer SDP and flush buffered ICE candidates.
+    pub async fn apply_audio_answer(
+        &self,
+        remote_peer_id: PeerId,
+        remote_sdp: &str,
+    ) -> Result<(), WasmTransportError> {
+        let (pc, generation) = {
+            let peers = self.audio_peers.borrow();
+            let entry = peers
+                .get(&remote_peer_id)
+                .ok_or(WasmTransportError::UnknownPeer(remote_peer_id))?;
+            (entry.pc.clone(), entry.generation)
+        };
+
+        let tuned_remote = prefer_musical_opus_sdp(remote_sdp);
+        let desc = RtcSessionDescriptionInit::new(RtcSdpType::Answer);
+        desc.set_sdp(&tuned_remote);
+        JsFuture::from(pc.set_remote_description(&desc))
+            .await
+            .map_err(js_err)?;
+
+        let buffered_ice = {
+            let mut early_more = self
+                .early_audio_ice
+                .borrow_mut()
+                .remove(&remote_peer_id)
+                .unwrap_or_default();
+            let mut peers = self.audio_peers.borrow_mut();
+            if let Some(entry) = peers
+                .get_mut(&remote_peer_id)
+                .filter(|e| e.generation == generation)
+            {
+                entry.remote_desc_set = true;
+                let mut all = std::mem::take(&mut entry.pending_ice);
+                all.append(&mut early_more);
+                all
+            } else {
+                Vec::new()
+            }
+        };
+
+        for ice in buffered_ice {
+            let _ = apply_audio_ice(&pc, ice).await;
+        }
+        Ok(())
+    }
+
+    /// Apply or buffer a trickled ICE candidate on a `jam-audio` connection.
+    pub async fn add_audio_ice_candidate(
+        &self,
+        remote_peer_id: PeerId,
+        candidate: String,
+        sdp_mid: Option<String>,
+        sdp_mline_index: Option<u16>,
+    ) -> Result<(), WasmTransportError> {
+        let ice = PendingAudioIce {
+            candidate,
+            sdp_mid,
+            sdp_mline_index,
+        };
+        let ready_pc = {
+            let mut peers = self.audio_peers.borrow_mut();
+            if let Some(entry) = peers.get_mut(&remote_peer_id) {
+                if entry.remote_desc_set {
+                    Some(entry.pc.clone())
+                } else {
+                    entry.pending_ice.push(ice);
+                    return Ok(());
+                }
+            } else {
+                None
+            }
+        };
+
+        if let Some(pc) = ready_pc {
+            apply_audio_ice(&pc, ice).await?;
+        } else {
+            self.early_audio_ice
+                .borrow_mut()
+                .entry(remote_peer_id)
+                .or_default()
+                .push(ice);
+        }
+        Ok(())
+    }
+
+    /// Close a specific `jam-audio` peer connection and notify if it held a remote stream.
+    pub fn close_audio_peer(&self, peer_id: PeerId) {
+        self.early_audio_ice.borrow_mut().remove(&peer_id);
+        let removed = self.audio_peers.borrow_mut().remove(&peer_id);
+        if let Some(mut handle) = removed
+            && handle.close_and_detach()
+        {
+            self.emit_audio_event(WasmAudioEvent::RemoteStreamRemoved { peer_id });
+        }
+    }
+
+    /// Close all active `jam-audio` peer connections and emit `RemoteStreamRemoved` where needed.
+    pub fn close_all_audio(&self) {
+        self.early_audio_ice.borrow_mut().clear();
+        let removed: Vec<(PeerId, AudioPeerHandle)> = {
+            let mut peers = self.audio_peers.borrow_mut();
+            let keys: Vec<PeerId> = peers.keys().copied().collect();
+            let mut out = Vec::with_capacity(keys.len());
+            for id in keys {
+                if let Some(handle) = peers.remove(&id) {
+                    out.push((id, handle));
+                }
+            }
+            out
+        };
+        for (peer_id, mut handle) in removed {
+            if handle.close_and_detach() {
+                self.emit_audio_event(WasmAudioEvent::RemoteStreamRemoved { peer_id });
+            }
+        }
+    }
+}
+
+async fn apply_audio_ice(
+    pc: &RtcPeerConnection,
+    ice: PendingAudioIce,
+) -> Result<(), WasmTransportError> {
+    let init = RtcIceCandidateInit::new(&ice.candidate);
+    init.set_sdp_mid(ice.sdp_mid.as_deref());
+    init.set_sdp_m_line_index(ice.sdp_mline_index);
+    JsFuture::from(pc.add_ice_candidate_with_opt_rtc_ice_candidate_init(Some(&init)))
+        .await
+        .map_err(js_err)?;
+    Ok(())
 }
 
 /// Wait until ICE gathering reaches `Complete`, receives a `null` end-of-candidates event,
