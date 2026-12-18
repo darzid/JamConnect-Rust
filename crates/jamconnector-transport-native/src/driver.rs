@@ -13,9 +13,9 @@ use jamconnector_core::{
     AppEvent, AudioRoutingState, AudioSignal, AudioSignalKind, ClockError, ClockReader,
     ClockReading, ClockSnapshot, CoreInput, CoreOutput, GuestConfig, GuestCore, HOST_PEER_ID,
     HostConfig, HostCore, JamCore, LocalCommand, MidiCC, MidiConsumer, MidiNote, MidiProducer,
-    PatternChange, PeerId, Permissions, QuantizeGrid, SdpCodecError, ServerlessQrSignaling,
-    SignalingProvider, TargetPeer, WebRtcTransport, clock_channel, connector_version,
-    midi_ring_buffer,
+    PatternChange, PeerId, PeerProfileUpdate, Permissions, QuantizeGrid, SdpCodecError,
+    ServerlessQrSignaling, SignalingProvider, TargetPeer, WebRtcTransport, clock_channel,
+    connector_version, midi_ring_buffer,
 };
 use std::fmt;
 use std::future::Future;
@@ -503,6 +503,14 @@ impl NativeJamConnector {
     /// Send a schema-tagged pattern payload through the JamConnect session.
     pub fn send_pattern(&self, pattern: PatternChange) -> Result<(), NativeConnectorError> {
         self.dispatch_command(LocalCommand::SendPattern(pattern))
+    }
+
+    /// Update this peer's display name, app type, supported CC manifest, and pattern schema live.
+    pub fn update_peer_profile(
+        &self,
+        profile: PeerProfileUpdate,
+    ) -> Result<(), NativeConnectorError> {
+        self.dispatch_command(LocalCommand::UpdatePeerProfile(profile))
     }
 
     /// Return the latest Host-governed `jam-audio` routing configuration.

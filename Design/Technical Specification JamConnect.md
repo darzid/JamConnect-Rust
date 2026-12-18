@@ -298,7 +298,7 @@ Each peer connection opens two separate DataChannels with opposing delivery guar
 | Channel Name | Configuration | Purpose |
 |---|---|---|
 | **`jam-realtime`** | `ordered: false`, `maxRetransmits: 0` (UDP behavior) | Clock pings/pongs, MIDI Note On/Off, MIDI CC, visualizer triggers. Prevents *head-of-line blocking*. |
-| **`jam-reliable`** | `ordered: true`, reliable | Handshake, permission updates, transport commands (Start/Stop/BPM), Pattern Transfers, peer roster. |
+| **`jam-reliable`** | `ordered: true`, reliable | Handshake, live profile updates, permission updates, transport commands (Start/Stop/BPM), Pattern Transfers, peer roster. |
 | **`jam-audio` (optional)** | On-demand audio-only WebRTC `MediaStreamTrack` (Opus 48 kHz stereo, `minptime=10`, AEC/AGC/NS disabled) | Negotiated post-handshake over `jam-reliable` (`AudioRoutingUpdate` / `AudioSignal`) only when enabled by Host to route audio to the designated **Mixer** peer (independent of `app_type`; optional Visualizer spectrum feed when Mixer runs a Visualizer), keeping initial QR SDPs `< 600` chars (see [`ADR-003`](ADR-003-webrtc-audio-streaming.md)). |
 
 ---
@@ -385,14 +385,16 @@ The Host manages a permissions bitmask per Guest, as well as a default profile f
 
 All messages are serialized in a compact binary format (**CBOR**, RFC 8949, via Rust `serde` — with Postcard as an optional future alternative — prefixed with a `protocol_version: u8` header for backwards compatibility).
 
-### App Capability Manifest (`PeerHello`)
+### App Capability Manifest (`PeerHello`) & Live Profile Updates (`PeerProfileUpdate`)
 Immediately after both `jam-reliable` and `jam-realtime` open (and the transport has stored both channel handles and armed pre-ready packet buffering before emitting `PeerConnected`), each Guest sends its identity and capabilities on `jam-reliable`, and waits for `Welcome` before transmitting `SyncPing` or other session messages on `jam-realtime`:
 * `peer_id`: Unique session ID (assigned by Host as `u32` in `Welcome`; `0` for Host)
-* `display_name`: User's display name
-* `app_type`: Standardized string, e.g., `"jam303"`, `"jam909"`, `"jam-fm"`, `"controller"`, `"visualizer"`
-* `app_version`: SemVer string
-* `supported_cc`: Optional list of controllable parameters (CC number, name, min/max) — allowing a generic controller app to dynamically generate knobs/sliders for another user's app.
-* `pattern_schema`: Version identifier for the pattern format (enabling two 303 apps to safely exchange sequences).
+* `display_name`: User's display name (sanitized: trimmed, max 64 Unicode chars; blank fallback `"Jammer"` for Guests and live updates, `"Host"` on initial `HostCore::new`)
+* `app_type`: Standardized string, e.g., `"jam303"`, `"jam909"`, `"jam-fm"`, `"controller"`, `"visualizer"` (trimmed, max 64 chars, blank fallback `"unknown"`)
+* `app_version`: SemVer string (`PeerHello` only)
+* `supported_cc`: Optional list of controllable parameters (CC number, name, min/max, `is_14bit`) — allowing a generic controller app or music visualizer to dynamically discover parameters for each peer. Sanitized: capped at 128 entries, drops `cc > 127`, trims/caps `name` to 64 chars (fallback `"CC"`), clamps `min`/`max` to `0..=16_383` (14-bit) or `0..=127` (7-bit) with `min <= max`.
+* `pattern_schema`: Version identifier for the pattern format (trimmed, max 64 chars, empty -> `None`; enables compatible apps to safely exchange sequences).
+
+After joining, either Host or Guest may change `display_name`, `app_type`, `supported_cc`, or `pattern_schema` live without restarting the session via `LocalCommand::UpdatePeerProfile(PeerProfileUpdate)` (reusing `AppEvent::RosterUpdated`). This additive `jam-reliable` message keeps `PROTOCOL_VERSION = 1`.
 
 ### Core Messages Overview
 
@@ -404,6 +406,7 @@ Immediately after both `jam-reliable` and `jam-realtime` open (and the transport
 | `MidiCC` | `jam-realtime` | `target`, `channel`, `cc`, `value` (0–127 or 14-bit), `is_14bit` |
 | `PatternChange` | `jam-reliable` | `target`, `app_type`, `schema_version`, `payload`, `apply_at_beat` |
 | `PermissionsUpdate` | `jam-reliable` | `target_peer`, `permissions` (bitmask) |
+| `PeerProfileUpdate` | `jam-reliable` | `display_name`, `app_type`, `supported_cc`, `pattern_schema` |
 | `RosterUpdate` | `jam-reliable` | List of active peers with `app_type`, permissions, RTT, and capabilities |
 
 ### 6.1 Framing, Serialization & Channel Rules
@@ -415,7 +418,7 @@ Immediately after both `jam-reliable` and `jam-realtime` open (and the transport
 | Channel | WebRTC Config | Allowed Messages |
 |---|---|---|
 | **`jam-realtime`** | `ordered: false`, `maxRetransmits: 0` | `SyncPing`, `SyncPong`, `MidiNote`, `MidiCC` |
-| **`jam-reliable`** | `ordered: true`, reliable | `PeerHello`, `Welcome`, `RosterUpdate`, `TransportRequest`, `TransportState`, `PatternChange`, `PermissionsUpdate`, `AudioRoutingUpdate`, `AudioSignal`, `KickPeer`, `ProtocolError`, `Goodbye` |
+| **`jam-reliable`** | `ordered: true`, reliable | `PeerHello`, `Welcome`, `RosterUpdate`, `PeerProfileUpdate`, `TransportRequest`, `TransportState`, `PatternChange`, `PermissionsUpdate`, `AudioRoutingUpdate`, `AudioSignal`, `KickPeer`, `ProtocolError`, `Goodbye` |
 
 ### 6.2 Core Types & Permission Bitmasks
 
@@ -488,6 +491,8 @@ pub enum WireMessage {
     Welcome(Welcome),
     #[serde(rename = "roster")]
     RosterUpdate(RosterUpdate),
+    #[serde(rename = "profile")]
+    PeerProfileUpdate(PeerProfileUpdate),
     #[serde(rename = "kick")]
     KickPeer(KickPeer),
     #[serde(rename = "bye")]
@@ -540,6 +545,19 @@ pub struct PeerHello {
     /// SemVer string, e.g. "1.2.0"
     pub app_version: String,
     /// Optional CC parameters exposed for remote controller apps
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supported_cc: Vec<CcParameterSpec>,
+    /// Schema ID for pattern exchange, e.g. "jam303.pattern.v1"
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pattern_schema: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PeerProfileUpdate {
+    pub display_name: String,
+    /// Standardized app identifier, e.g. "jam303", "jam909", "jam-fm", "controller", "visualizer"
+    pub app_type: String,
+    /// Optional CC parameters exposed for remote controller apps and visualizers
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub supported_cc: Vec<CcParameterSpec>,
     /// Schema ID for pattern exchange, e.g. "jam303.pattern.v1"
@@ -820,7 +838,8 @@ The Host **always overwrites `envelope.sender`** with the authenticated `PeerId`
 
 | Message | Allowed Sender | Required Flag | Host Action |
 |---|---|---|---|
-| `PeerHello` | Guest (once) | None | Assign `PeerId`, reply `Welcome`, broadcast `RosterUpdate` |
+| `PeerHello` | Guest (once) | None | Assign `PeerId`, reply `Welcome`, sanitize profile & manifest, broadcast `RosterUpdate` |
+| `PeerProfileUpdate` | Host or authenticated Guest | None | Sanitize `display_name` (fallback `"Jammer"`), `app_type` (fallback `"unknown"`), `pattern_schema`, and `supported_cc`, update `PeerInfo`, broadcast `RosterUpdate` |
 | `SyncPing` | Guest | None | Record `last_rtt_us` & peer liveness timestamp, stamp `t_host_recv_us` / `t_host_send_us`, reply `SyncPong` immediately |
 | `TransportRequest::Play / Pause / Stop` | Guest | `CAN_TRANSPORT` | Compute future `anchor_host_time_us` (`Stop` resets `anchor_beat = 0.0`; `Pause` freezes `anchor_beat`), increment `revision`, broadcast `TransportState` |
 | `TransportRequest::SetBpm` | Guest | `CAN_TEMPO` | Re-anchor `anchor_beat` at transition time, increment `revision`, broadcast `TransportState` |
@@ -840,6 +859,7 @@ The Host **always overwrites `envelope.sender`** with the authenticated `PeerId`
 * **Metadata:** `get_version() -> &'static str` (`JAMCONNECTOR_VERSION` / `connector_version()` in Rust core; `getVersion()` on both the module and `JamConnector` instances in WASM/JS; audio-thread safe with zero allocations and zero locks)
 * **Lifecycle:** `create_host(config)`, `create_guest(config)`, `disconnect()`
 * **Signaling:** `create_invite() -> InvitePayload`, `accept_invite(payload) -> AnswerPayload`, `complete_handshake(answer)`
+* **Profile:** `update_peer_profile(profile)` (`LocalCommand::UpdatePeerProfile` in Rust core; `NativeJamConnector::update_peer_profile` in native transport; `updatePeerProfile(profile)` in WASM/JS with camelCase outer keys `{ displayName, appType, supportedCc, patternSchema }`, reusing `CcParameterSpec.is_14bit`; updates live without restarting and reuses `AppEvent::RosterUpdated`)
 * **Transport:** `play(quantize)`, `pause(quantize)`, `stop(quantize)`, `set_bpm(bpm, quantize)`, `get_clock_state() -> ClockSnapshot`
 * **Data:** `send_midi_note(...)`, `send_midi_cc(...)`, `send_pattern(...)`
 * **Optional Audio (`jam-audio`, `ADR-003`):** `set_audio_routing(enabled, mixer_peer_id)`, `get_audio_routing()`, `start_audio_stream(...)`, `stop_audio_stream(...)`
@@ -851,6 +871,7 @@ The Host **always overwrites `envelope.sender`** with the authenticated `PeerId`
 * **State Controller & Mixer Helpers (`JamConnectController`):** Tracks `audioRouting: AudioRoutingState` on `ModalViewState` (synced via `connector.getAudioRouting()` on attach/`welcomeReceived`, updated on `audioRoutingChanged`, reset on `disconnect()`/`hostDisconnected`), exposes `isLocalMixer` (`connected && assignedPeerId !== null && audioRouting.enabled && audioRouting.mixerPeerId === assignedPeerId`), and provides Host-only `setAudioRouting(enabled, mixerPeerId)` and `assignMixerRole(peerId | null)` helpers.
 * **Host UI Flow:** Invite button -> displays WASM-rendered SVG QR code + copyable `JC1:` text -> opens webcam scanner (`getUserMedia` + native `BarcodeDetector`, with automatic built-in canvas + WASM `decodeQrRgba` fallback for Firefox/Safari or caller-supplied `QrFrameDecoder`) or paste box for Guest `JA1:` Answer -> displays XSS-safe text-node peer list (`renderPeerRosterSafe()`, with optional `RenderPeerRosterOptions`) featuring per-peer permission toggles (including `CAN_STREAM_AUDIO` / `Audio`), active `MIXER` badge, one-click Host `Assign Mixer` / `Unassign Mixer` button on every row (including Host self, independent of `appType`), kick button, connector version badge, and sync indicator (`ms`).
 * **Guest UI Flow:** Join button -> opens QR scanner (or text input for pasting `JC1:` invite) -> displays `JA1:` Answer SVG QR code + copyable text back to the Host -> shows connection/sync status, connector version badge, active `MIXER` badge (regardless of `appType`), permission-gated transport controls, and audio latency compensation slider (`-200 ms` to `+200 ms`).
+* **Live Profile & App-Type Switching:** Editing the display name or switching the active app profile (`jam303`, `jam909`, `jam-fm`, `controller`, `visualizer`) while connected calls `updatePeerProfile(...)` to broadcast the new identity, `app_type`, `supported_cc`, and `pattern_schema` immediately; all views (roster, status text, Dynamic Remote Controller, Mixer labels) refresh from `RosterUpdated` strictly via `textContent`.
 
 ### 7.3 `JamConnect Android Client`
 * **Delivery:**

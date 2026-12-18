@@ -12,10 +12,10 @@ use crate::clock::{
 use crate::protocol::{
     AudioRoutingState, AudioSignal, AudioSignalKind, CcParameterSpec, CodecError, ErrorCode,
     HOST_PEER_ID, KickPeer, LIVENESS_TIMEOUT_US, MAX_AUDIO_SDP_BYTES, MAX_REALTIME_DATAGRAM_BYTES,
-    MidiCC, MidiNote, PROTOCOL_VERSION, PatternChange, PeerHello, PeerId, PeerInfo, Permissions,
-    PermissionsUpdate, ProtocolError, RosterUpdate, SyncPing, SyncPong, TargetPeer,
-    TransportRequest, TransportState, Welcome, WireEnvelope, WireMessage, decode_envelope,
-    encode_envelope,
+    MidiCC, MidiNote, PROTOCOL_VERSION, PatternChange, PeerHello, PeerId, PeerInfo,
+    PeerProfileUpdate, Permissions, PermissionsUpdate, ProtocolError, RosterUpdate, SyncPing,
+    SyncPong, TargetPeer, TransportRequest, TransportState, Welcome, WireEnvelope, WireMessage,
+    decode_envelope, encode_envelope,
 };
 use crate::transport::{
     AppEvent, ChannelKind, CoreInput, CoreOutput, DisconnectReason, LocalCommand,
@@ -25,6 +25,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Default maximum packets per second accepted from a single Guest before rate limiting.
 pub const DEFAULT_MAX_MESSAGES_PER_SEC: u32 = 500;
 const MAX_DISPLAY_STR_LEN: usize = 64;
+const MAX_SUPPORTED_CC_LEN: usize = 128;
 const ONE_SECOND_US: u64 = 1_000_000;
 
 /// Identity and capability manifest for a local JamConnect peer (Host or Guest).
@@ -58,8 +59,8 @@ impl PeerConfig {
             display_name: sanitize_str(&self.display_name, "Jammer"),
             app_type: sanitize_str(&self.app_type, "unknown"),
             app_version: sanitize_str(&self.app_version, "0.1.0"),
-            supported_cc: self.supported_cc.clone(),
-            pattern_schema: self.pattern_schema.clone(),
+            supported_cc: sanitize_supported_cc(self.supported_cc.clone()),
+            pattern_schema: sanitize_optional_str(self.pattern_schema.as_deref()),
         }
     }
 }
@@ -119,6 +120,7 @@ pub const fn expected_channel(msg: &WireMessage) -> ChannelKind {
         WireMessage::PeerHello(_)
         | WireMessage::Welcome(_)
         | WireMessage::RosterUpdate(_)
+        | WireMessage::PeerProfileUpdate(_)
         | WireMessage::KickPeer(_)
         | WireMessage::Goodbye
         | WireMessage::TransportRequest(_)
@@ -161,8 +163,8 @@ impl HostCore {
             app_type: sanitize_str(&config.peer.app_type, "unknown"),
             permissions: Permissions::ALL,
             rtt_us: 0,
-            pattern_schema: config.peer.pattern_schema.clone(),
-            supported_cc: config.peer.supported_cc.clone(),
+            pattern_schema: sanitize_optional_str(config.peer.pattern_schema.as_deref()),
+            supported_cc: sanitize_supported_cc(config.peer.supported_cc.clone()),
         };
         let snapshot = ClockSnapshot {
             current_offset_us: 0,
@@ -396,6 +398,9 @@ impl HostCore {
                     out,
                 );
             }
+            WireMessage::PeerProfileUpdate(profile) => {
+                self.handle_peer_profile_update(sender, profile, out);
+            }
             WireMessage::Goodbye => {
                 out.push(CoreOutput::ClosePeer { peer_id: sender });
                 self.remove_peer(sender, DisconnectReason::Goodbye, out);
@@ -456,8 +461,8 @@ impl HostCore {
             app_type: sanitize_str(&hello.app_type, "unknown"),
             permissions,
             rtt_us: 0,
-            pattern_schema: hello.pattern_schema,
-            supported_cc: hello.supported_cc,
+            pattern_schema: sanitize_optional_str(hello.pattern_schema.as_deref()),
+            supported_cc: sanitize_supported_cc(hello.supported_cc),
         };
 
         if let Some(session) = self.peers.get_mut(&peer_id) {
@@ -481,6 +486,37 @@ impl HostCore {
         );
 
         out.push(CoreOutput::AppEvent(AppEvent::PeerJoined(info)));
+        self.broadcast_roster(out);
+    }
+
+    fn handle_peer_profile_update(
+        &mut self,
+        sender: PeerId,
+        profile: PeerProfileUpdate,
+        out: &mut Vec<CoreOutput>,
+    ) {
+        let sanitized = sanitize_profile_update(profile);
+        if sender == HOST_PEER_ID {
+            self.config.peer.display_name = sanitized.display_name.clone();
+            self.config.peer.app_type = sanitized.app_type.clone();
+            self.config.peer.pattern_schema = sanitized.pattern_schema.clone();
+            self.config.peer.supported_cc = sanitized.supported_cc.clone();
+            self.host_info.display_name = sanitized.display_name;
+            self.host_info.app_type = sanitized.app_type;
+            self.host_info.pattern_schema = sanitized.pattern_schema;
+            self.host_info.supported_cc = sanitized.supported_cc;
+        } else if let Some(session) = self.peers.get_mut(&sender)
+            && session.authenticated
+            && let Some(info) = session.info.as_mut()
+        {
+            info.display_name = sanitized.display_name;
+            info.app_type = sanitized.app_type;
+            info.pattern_schema = sanitized.pattern_schema;
+            info.supported_cc = sanitized.supported_cc;
+        } else {
+            return;
+        }
+
         self.broadcast_roster(out);
     }
 
@@ -781,6 +817,9 @@ impl HostCore {
             }
             LocalCommand::SendPattern(pattern) => {
                 self.handle_pattern_change(HOST_PEER_ID, pattern, out);
+            }
+            LocalCommand::UpdatePeerProfile(profile) => {
+                self.handle_peer_profile_update(HOST_PEER_ID, profile, out);
             }
             LocalCommand::SetAudioLatencyComp { comp_us } => {
                 self.snapshot.audio_latency_comp_us = clamp_audio_latency_comp_us(comp_us);
@@ -1693,8 +1732,9 @@ impl GuestCore {
                     error,
                 }));
             }
-            // Guests never process PeerHello, SyncPing, or TransportRequest.
+            // Guests never process PeerHello, PeerProfileUpdate, SyncPing, or TransportRequest.
             WireMessage::PeerHello(_)
+            | WireMessage::PeerProfileUpdate(_)
             | WireMessage::SyncPing(_)
             | WireMessage::TransportRequest(_) => {}
         }
@@ -1704,6 +1744,18 @@ impl GuestCore {
         if let LocalCommand::SetAudioLatencyComp { comp_us } = command {
             self.snapshot.audio_latency_comp_us = clamp_audio_latency_comp_us(comp_us);
             self.publish_snapshot();
+            return;
+        }
+
+        if let LocalCommand::UpdatePeerProfile(profile) = command {
+            let sanitized = sanitize_profile_update(profile);
+            self.config.peer.display_name = sanitized.display_name.clone();
+            self.config.peer.app_type = sanitized.app_type.clone();
+            self.config.peer.supported_cc = sanitized.supported_cc.clone();
+            self.config.peer.pattern_schema = sanitized.pattern_schema.clone();
+            if self.phase == GuestPhase::Connected {
+                self.send_to_host(WireMessage::PeerProfileUpdate(sanitized), out);
+            }
             return;
         }
 
@@ -1794,7 +1846,9 @@ impl GuestCore {
                     },
                 }));
             }
-            LocalCommand::SetAudioLatencyComp { .. } | LocalCommand::Disconnect => {}
+            LocalCommand::SetAudioLatencyComp { .. }
+            | LocalCommand::UpdatePeerProfile(_)
+            | LocalCommand::Disconnect => {}
         }
     }
 
@@ -2029,4 +2083,41 @@ fn sanitize_str(input: &str, fallback: &str) -> String {
         return fallback.to_string();
     }
     trimmed.chars().take(MAX_DISPLAY_STR_LEN).collect()
+}
+
+fn sanitize_optional_str(input: Option<&str>) -> Option<String> {
+    let trimmed = input?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.chars().take(MAX_DISPLAY_STR_LEN).collect())
+}
+
+fn sanitize_supported_cc(specs: Vec<CcParameterSpec>) -> Vec<CcParameterSpec> {
+    specs
+        .into_iter()
+        .filter(|spec| spec.cc <= 127)
+        .take(MAX_SUPPORTED_CC_LEN)
+        .map(|spec| {
+            let hard_max = if spec.is_14bit { 16_383 } else { 127 };
+            let min = spec.min.min(hard_max);
+            let max = spec.max.clamp(min, hard_max);
+            CcParameterSpec {
+                cc: spec.cc,
+                name: sanitize_str(&spec.name, "CC"),
+                min,
+                max,
+                is_14bit: spec.is_14bit,
+            }
+        })
+        .collect()
+}
+
+fn sanitize_profile_update(update: PeerProfileUpdate) -> PeerProfileUpdate {
+    PeerProfileUpdate {
+        display_name: sanitize_str(&update.display_name, "Jammer"),
+        app_type: sanitize_str(&update.app_type, "unknown"),
+        supported_cc: sanitize_supported_cc(update.supported_cc),
+        pattern_schema: sanitize_optional_str(update.pattern_schema.as_deref()),
+    }
 }

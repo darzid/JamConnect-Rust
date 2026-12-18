@@ -114,6 +114,8 @@ pub enum WireMessage {
     Welcome(Welcome),
     #[serde(rename = "roster")]
     RosterUpdate(RosterUpdate),
+    #[serde(rename = "profile")]
+    PeerProfileUpdate(PeerProfileUpdate),
     #[serde(rename = "kick")]
     KickPeer(KickPeer),
     #[serde(rename = "bye")]
@@ -155,11 +157,25 @@ pub enum WireMessage {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerHello {
     pub display_name: String,
-    /// Standardized app identifier, e.g. `"jam303"`, `"jam909"`, `"jam-fm"`, `"visualizer"`.
+    /// Standardized app identifier, e.g. `"jam303"`, `"jam909"`, `"jam-fm"`, `"controller"`, `"visualizer"`.
     pub app_type: String,
     /// SemVer string, e.g. `"1.2.0"`.
     pub app_version: String,
     /// Optional CC parameters exposed for remote controller apps.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supported_cc: Vec<CcParameterSpec>,
+    /// Schema ID for pattern exchange, e.g. `"jam303.pattern.v1"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pattern_schema: Option<String>,
+}
+
+/// Live peer identity and capability update sent over `jam-reliable`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerProfileUpdate {
+    pub display_name: String,
+    /// Standardized app identifier, e.g. `"jam303"`, `"jam909"`, `"jam-fm"`, `"controller"`, `"visualizer"`.
+    pub app_type: String,
+    /// Optional CC parameters exposed for remote controller apps and visualizers.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub supported_cc: Vec<CcParameterSpec>,
     /// Schema ID for pattern exchange, e.g. `"jam303.pattern.v1"`.
@@ -657,5 +673,78 @@ mod tests {
             decode_envelope(&[0xFF, 0xFE, 0x00]),
             Err(CodecError::Decode(_))
         ));
+    }
+
+    #[test]
+    fn peer_profile_update_round_trip_and_wire_tag() {
+        let full_env = WireEnvelope {
+            version: PROTOCOL_VERSION,
+            sender: 2,
+            message: WireMessage::PeerProfileUpdate(PeerProfileUpdate {
+                display_name: "AcidGuest".to_string(),
+                app_type: "jam-fm".to_string(),
+                supported_cc: vec![
+                    CcParameterSpec {
+                        cc: 74,
+                        name: "FM Index".to_string(),
+                        min: 0,
+                        max: 127,
+                        is_14bit: false,
+                    },
+                    CcParameterSpec {
+                        cc: 76,
+                        name: "Mod Detune".to_string(),
+                        min: 0,
+                        max: 16_383,
+                        is_14bit: true,
+                    },
+                ],
+                pattern_schema: Some("jam-fm.pattern.v1".to_string()),
+            }),
+        };
+
+        let bytes = encode_envelope(&full_env).expect("encode PeerProfileUpdate");
+        assert!(
+            bytes.len() < 256,
+            "PeerProfileUpdate with 2 CCs should stay compact, got {}B",
+            bytes.len()
+        );
+        let decoded = decode_envelope(&bytes).expect("decode PeerProfileUpdate");
+        assert_eq!(decoded, full_env);
+
+        let raw: ciborium::Value =
+            ciborium::from_reader(bytes.as_slice()).expect("decode PeerProfileUpdate as Value");
+        let entries = raw.as_map().expect("envelope map");
+        let msg = entries
+            .iter()
+            .find(|(k, _)| k.as_text() == Some("m"))
+            .and_then(|(_, v)| v.as_map())
+            .expect("message map");
+        let tag = msg
+            .iter()
+            .find(|(k, _)| k.as_text() == Some("t"))
+            .and_then(|(_, v)| v.as_text());
+        assert_eq!(tag, Some("profile"));
+
+        let minimal_env = WireEnvelope {
+            version: PROTOCOL_VERSION,
+            sender: HOST_PEER_ID,
+            message: WireMessage::PeerProfileUpdate(PeerProfileUpdate {
+                display_name: "RemoteCtrl".to_string(),
+                app_type: "controller".to_string(),
+                supported_cc: Vec::new(),
+                pattern_schema: None,
+            }),
+        };
+        let min_bytes = encode_envelope(&minimal_env).expect("encode minimal PeerProfileUpdate");
+        assert!(
+            min_bytes.len() < 100,
+            "minimal PeerProfileUpdate should stay compact (<100B), got {}B",
+            min_bytes.len()
+        );
+        assert_eq!(
+            decode_envelope(&min_bytes).expect("decode minimal PeerProfileUpdate"),
+            minimal_env
+        );
     }
 }
