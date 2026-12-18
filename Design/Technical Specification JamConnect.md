@@ -299,7 +299,7 @@ Each peer connection opens two separate DataChannels with opposing delivery guar
 |---|---|---|
 | **`jam-realtime`** | `ordered: false`, `maxRetransmits: 0` (UDP behavior) | Clock pings/pongs, MIDI Note On/Off, MIDI CC, visualizer triggers. Prevents *head-of-line blocking*. |
 | **`jam-reliable`** | `ordered: true`, reliable | Handshake, permission updates, transport commands (Start/Stop/BPM), Pattern Transfers, peer roster. |
-| **`jam-audio` (optional)** | On-demand audio-only WebRTC `MediaStreamTrack` (Opus 48 kHz stereo, `minptime=10`, AEC/AGC/NS disabled) | Negotiated post-handshake over `jam-reliable` (`AudioRoutingUpdate` / `AudioSignal`) only when enabled by Host (e.g., for TV Visualizer or Mixer), keeping initial QR SDPs `< 600` chars (see [`ADR-003`](ADR-003-webrtc-audio-streaming.md)). |
+| **`jam-audio` (optional)** | On-demand audio-only WebRTC `MediaStreamTrack` (Opus 48 kHz stereo, `minptime=10`, AEC/AGC/NS disabled) | Negotiated post-handshake over `jam-reliable` (`AudioRoutingUpdate` / `AudioSignal`) only when enabled by Host to route audio to the designated **Mixer** peer (independent of `app_type`; optional Visualizer spectrum feed when Mixer runs a Visualizer), keeping initial QR SDPs `< 600` chars (see [`ADR-003`](ADR-003-webrtc-audio-streaming.md)). |
 
 ---
 
@@ -372,7 +372,7 @@ The Host manages a permissions bitmask per Guest, as well as a default profile f
 | `CAN_SEND_CC` | Allowed to send MIDI Control Change messages to other peers. |
 | `CAN_SEND_NOTES` | Allowed to send MIDI Note On / Note Off messages to other peers. |
 | `CAN_SEND_PATTERN` | Allowed to send full patterns to compatible apps. |
-| `CAN_STREAM_AUDIO` | Allowed to attach a WebRTC audio track (e.g., to a Visualizer). |
+| `CAN_STREAM_AUDIO` | Allowed to attach a WebRTC `jam-audio` track to the Host-designated Mixer peer (independent of `app_type`). |
 
 ### Enforcement & Security
 * **Dual Enforcement:** The Guest client receives its own permissions to disable restricted UI controls, while the **Host re-validates every incoming message** and drops unauthorized commands (returning a `PermissionDenied` error code).
@@ -535,7 +535,7 @@ pub enum WireMessage {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PeerHello {
     pub display_name: String,
-    /// Standardized app identifier, e.g. "jam303", "jam909", "jam-fm", "visualizer"
+    /// Standardized app identifier, e.g. "jam303", "jam909", "jam-fm", "controller", "visualizer"
     pub app_type: String,
     /// SemVer string, e.g. "1.2.0"
     pub app_version: String,
@@ -563,6 +563,8 @@ pub struct Welcome {
     pub transport: TransportState,
     pub host_time_us: u64,
     pub roster: Vec<PeerInfo>,
+    #[serde(default)]
+    pub audio_routing: AudioRoutingState,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -585,6 +587,45 @@ pub struct RosterUpdate {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KickPeer {
     pub reason: String,
+}
+```
+
+#### On-Demand Audio Routing & Signaling (`jam-audio`, `ADR-003`)
+
+The **Mixer** role is strictly keyed by `PeerId` (`0` = Host, `>0` = Guest) and has **zero relation to `app_type`**. Any peer—instrument, `controller`, `visualizer`, or custom—may hold the Mixer role and present Mixer controls whenever `enabled == true && assigned_peer_id == mixer_peer_id`.
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct AudioRoutingState {
+    pub enabled: bool,
+    /// Designated Mixer peer receiving `jam-audio` tracks (`0` = Host, `>0` = Guest).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mixer_peer_id: Option<PeerId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AudioSignalKind {
+    Offer {
+        sdp: String,
+    },
+    Answer {
+        sdp: String,
+    },
+    IceCandidate {
+        candidate: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sdp_mid: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sdp_mline_index: Option<u16>,
+    },
+    Stop,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioSignal {
+    pub target: TargetPeer,
+    pub signal: AudioSignalKind,
 }
 ```
 
@@ -786,7 +827,7 @@ The Host **always overwrites `envelope.sender`** with the authenticated `PeerId`
 | `MidiNote` | Any | `CAN_SEND_NOTES` | Forward to `target` (or drop + send `PermissionDenied`) |
 | `MidiCC` | Any | `CAN_SEND_CC` | Forward to `target` (or drop + send `PermissionDenied`) |
 | `PatternChange` | Any | `CAN_SEND_PATTERN` | Verify `schema_version` compatibility if unicast, forward to `target` |
-| `AudioRoutingUpdate` | Host only | — | Enable/disable `jam-audio` and designate Mixer peer (`ADR-003`) |
+| `AudioRoutingUpdate` | Host only | — | Enable/disable `jam-audio` and designate any peer (`0` or authenticated Guest) as **Mixer**, completely independent of `app_type` (`ADR-003`) |
 | `AudioSignal` (`Offer` / `Answer` / `IceCandidate` / `Stop`) | Authorized sender <-> Mixer | `CAN_STREAM_AUDIO` (for Guest senders) | Enforce `CAN_STREAM_AUDIO` & active Mixer target, forward signaling packet between sender and Mixer |
 | `PermissionsUpdate` / `KickPeer` | Host only | — | Apply state change (tearing down `jam-audio` if `CAN_STREAM_AUDIO` revoked), notify target Guest, broadcast `RosterUpdate` |
 
@@ -806,9 +847,10 @@ The Host **always overwrites `envelope.sender`** with the authenticated `PeerId`
 * **Events (Observer/Callback):** `on_peer_joined`, `on_peer_left`, `on_transport_changed`, `on_midi_received`, `on_pattern_received`, `on_permissions_changed`, `on_sync_quality_changed`, `on_audio_routing_changed`, `on_remote_audio`
 
 ### 7.2 `JamConnect Web Client`
-* **Delivery:** Installable NPM package (`@jamconnect/web-client` under `clients/web/`, publishing `dist/` + `README.md` with exports `"."` -> `dist/index.js`/`dist/index.d.ts`, `"./wasm"` -> `dist/pkg/jamconnector_bindings_wasm.js`/`dist/pkg/jamconnector_bindings_wasm.d.ts`, and `"./pkg/*"` -> `dist/pkg/*` for Vite/Webpack/Rollup/esbuild and Vanilla ESM) and directly importable ES Modules hosted on **GitHub Pages** (`https://darzid.github.io/JamConnect-Rust/web/latest/index.js`), pairing compiled TypeScript/JS + `initJamConnector()` WASM loader + `jamconnector-bindings-wasm` (`wasm-bindgen` + Error-Correction-Level-L SVG QR renderer `renderQrSvg` + pure-Rust `rqrr` RGBA QR decoder `decodeQrRgba` + `getVersion()` + optional on-demand `jam-audio` Opus streaming) with a framework-agnostic **Web Component** (`<jam-connect-modal>` in Shadow DOM, working directly in Vanilla JS, React, Vue, or Svelte).
-* **Host UI Flow:** Invite button -> displays WASM-rendered SVG QR code + copyable `JC1:` text -> opens webcam scanner (`getUserMedia` + native `BarcodeDetector`, with automatic built-in canvas + WASM `decodeQrRgba` fallback for Firefox/Safari or caller-supplied `QrFrameDecoder`) or paste box for Guest `JA1:` Answer -> displays XSS-safe text-node peer list with per-peer permission toggles (including `CAN_STREAM_AUDIO`), kick button, connector version badge, and sync indicator (`ms`).
-* **Guest UI Flow:** Join button -> opens QR scanner (or text input for pasting `JC1:` invite) -> displays `JA1:` Answer SVG QR code + copyable text back to the Host -> shows connection/sync status, connector version badge, permission-gated transport controls, and audio latency compensation slider (`-200 ms` to `+200 ms`).
+* **Delivery:** Installable NPM package (`@jamconnect/web-client` under `clients/web/`, publishing `dist/` + `README.md` with exports `"."` -> `dist/index.js`/`dist/index.d.ts`, `"./wasm"` -> `dist/pkg/jamconnector_bindings_wasm.js`/`dist/pkg/jamconnector_bindings_wasm.d.ts`, and `"./pkg/*"` -> `dist/pkg/*` for Vite/Webpack/Rollup/esbuild and Vanilla ESM) and directly importable ES Modules hosted on **GitHub Pages** (`https://darzid.github.io/JamConnect-Rust/web/latest/index.js`), pairing compiled TypeScript/JS + `initJamConnector()` WASM loader + `jamconnector-bindings-wasm` (`wasm-bindgen` + Error-Correction-Level-L SVG QR renderer `renderQrSvg` + pure-Rust `rqrr` RGBA QR decoder `decodeQrRgba` + `getVersion()` + optional on-demand `jam-audio` Opus streaming) with a framework-agnostic **Web Component** (`<jam-connect-modal>` in Shadow DOM, working directly in Vanilla JS, React, Vue, or Svelte) and reusable `AudioMixerEngine` + pure audio/VU math helpers (`faderToGain`, `gainToDb`, `formatDb`, `computeRmsAndPeak`, `levelToVuNorm`, `vuSegmentState`, and VU constants) so any embedding app can mount Mixer controls whenever its local user holds the Mixer role regardless of `appType`.
+* **State Controller & Mixer Helpers (`JamConnectController`):** Tracks `audioRouting: AudioRoutingState` on `ModalViewState` (synced via `connector.getAudioRouting()` on attach/`welcomeReceived`, updated on `audioRoutingChanged`, reset on `disconnect()`/`hostDisconnected`), exposes `isLocalMixer` (`connected && assignedPeerId !== null && audioRouting.enabled && audioRouting.mixerPeerId === assignedPeerId`), and provides Host-only `setAudioRouting(enabled, mixerPeerId)` and `assignMixerRole(peerId | null)` helpers.
+* **Host UI Flow:** Invite button -> displays WASM-rendered SVG QR code + copyable `JC1:` text -> opens webcam scanner (`getUserMedia` + native `BarcodeDetector`, with automatic built-in canvas + WASM `decodeQrRgba` fallback for Firefox/Safari or caller-supplied `QrFrameDecoder`) or paste box for Guest `JA1:` Answer -> displays XSS-safe text-node peer list (`renderPeerRosterSafe()`, with optional `RenderPeerRosterOptions`) featuring per-peer permission toggles (including `CAN_STREAM_AUDIO` / `Audio`), active `MIXER` badge, one-click Host `Assign Mixer` / `Unassign Mixer` button on every row (including Host self, independent of `appType`), kick button, connector version badge, and sync indicator (`ms`).
+* **Guest UI Flow:** Join button -> opens QR scanner (or text input for pasting `JC1:` invite) -> displays `JA1:` Answer SVG QR code + copyable text back to the Host -> shows connection/sync status, connector version badge, active `MIXER` badge (regardless of `appType`), permission-gated transport controls, and audio latency compensation slider (`-200 ms` to `+200 ms`).
 
 ### 7.3 `JamConnect Android Client`
 * **Delivery:**

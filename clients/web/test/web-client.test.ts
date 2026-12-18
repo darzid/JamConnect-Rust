@@ -670,3 +670,231 @@ test('MockConnector audio routing and stream methods satisfy JamConnectorLike', 
   connector.stopAudioStream(2);
   assert.equal(events.length, 0);
 });
+
+test('JamConnectController tracks audioRouting lifecycle, isLocalMixer, and Host-only Mixer helpers', () => {
+  const hostCtrl = new JamConnectController();
+  assert.deepEqual(hostCtrl.getState().audioRouting, { enabled: false, mixerPeerId: null });
+  assert.equal(hostCtrl.isLocalMixer, false);
+
+  const hostMock = new MockConnector();
+  hostMock.audioRouting = { enabled: true, mixerPeerId: 0 };
+  hostCtrl.attachConnector('host', hostMock);
+  assert.deepEqual(hostCtrl.getState().audioRouting, { enabled: true, mixerPeerId: 0 });
+  assert.equal(hostCtrl.isLocalMixer, true);
+
+  // getState() clones audioRouting so callers cannot mutate internal state.
+  const snap = hostCtrl.getState();
+  snap.audioRouting.enabled = false;
+  snap.audioRouting.mixerPeerId = 99;
+  assert.deepEqual(hostCtrl.getState().audioRouting, { enabled: true, mixerPeerId: 0 });
+
+  hostCtrl.assignMixerRole(2);
+  assert.deepEqual(hostMock.calls.at(-1), { method: 'setAudioRouting', args: [true, 2] });
+  hostMock.emit({ type: 'audioRoutingChanged', routing: { enabled: true, mixerPeerId: 2 } });
+  assert.deepEqual(hostCtrl.getState().audioRouting, { enabled: true, mixerPeerId: 2 });
+  assert.equal(hostCtrl.isLocalMixer, false);
+
+  hostCtrl.setAudioRouting(false, 2);
+  assert.deepEqual(hostMock.calls.at(-1), { method: 'setAudioRouting', args: [false, null] });
+  hostCtrl.assignMixerRole(null);
+  assert.deepEqual(hostMock.calls.at(-1), { method: 'setAudioRouting', args: [false, null] });
+  hostMock.emit({ type: 'audioRoutingChanged', routing: { enabled: false, mixerPeerId: null } });
+  assert.deepEqual(hostCtrl.getState().audioRouting, { enabled: false, mixerPeerId: null });
+
+  // audioSignalReceived is handled cleanly without changing routing state.
+  hostMock.emit({ type: 'audioSignalReceived', sender: 2, signal: { kind: 'stop' } });
+  assert.deepEqual(hostCtrl.getState().audioRouting, { enabled: false, mixerPeerId: null });
+
+  hostCtrl.assignMixerRole(0);
+  assert.deepEqual(hostMock.calls.at(-1), { method: 'setAudioRouting', args: [true, 0] });
+  hostMock.emit({ type: 'audioRoutingChanged', routing: { enabled: true, mixerPeerId: 0 } });
+  assert.equal(hostCtrl.isLocalMixer, true);
+
+  hostCtrl.disconnect();
+  assert.equal(hostCtrl.isLocalMixer, false);
+  assert.equal(hostCtrl.getState().assignedPeerId, null);
+  assert.equal(hostCtrl.getState().localPermissions, Permissions.NONE);
+  assert.deepEqual(hostCtrl.getState().audioRouting, { enabled: false, mixerPeerId: null });
+
+  // Guest flow: syncs initial routing on welcomeReceived, blocks Host-only methods, resets on hostDisconnected.
+  const guestCtrl = new JamConnectController();
+  const guestMock = new MockConnector();
+  guestMock.audioRouting = { enabled: true, mixerPeerId: 2 };
+  guestCtrl.attachConnector('guest', guestMock);
+  assert.equal(guestCtrl.isLocalMixer, false);
+
+  guestMock.emit({
+    type: 'welcomeReceived',
+    assignedPeerId: 2,
+    permissions: Permissions.DEFAULT_GUEST,
+    transport: {
+      revision: 1,
+      isPlaying: false,
+      bpm: 120,
+      anchorHostTimeUs: 0,
+      anchorBeat: 0,
+      quantum: 4,
+    },
+  });
+  assert.equal(guestCtrl.isLocalMixer, true);
+  assert.deepEqual(guestCtrl.getState().audioRouting, { enabled: true, mixerPeerId: 2 });
+
+  const callsBefore = guestMock.calls.length;
+  guestCtrl.assignMixerRole(0);
+  guestCtrl.setAudioRouting(false, null);
+  assert.equal(guestMock.calls.length, callsBefore, 'Guest must not invoke Host-only routing APIs');
+
+  guestMock.emit({ type: 'audioRoutingChanged', routing: { enabled: false, mixerPeerId: null } });
+  assert.equal(guestCtrl.isLocalMixer, false);
+
+  guestMock.emit({ type: 'audioRoutingChanged', routing: { enabled: true, mixerPeerId: 2 } });
+  assert.equal(guestCtrl.isLocalMixer, true);
+
+  guestMock.emit({ type: 'hostDisconnected', reason: { type: 'closed' } });
+  assert.equal(guestCtrl.isLocalMixer, false);
+  assert.deepEqual(guestCtrl.getState().audioRouting, { enabled: false, mixerPeerId: null });
+});
+
+test('renderPeerRosterSafe renders CAN_STREAM_AUDIO, MIXER badge, and Host Assign/Unassign Mixer controls safely', () => {
+  class FakeNode {
+    tagName: string;
+    className = '';
+    type = '';
+    checked = false;
+    children: FakeNode[] = [];
+    htmlWrites: string[] = [];
+    listeners: Record<string, Array<() => void>> = {};
+    private _text = '';
+
+    constructor(tag: string) {
+      this.tagName = tag.toUpperCase();
+    }
+
+    get textContent(): string {
+      return this._text + this.children.map((c) => c.textContent).join('');
+    }
+    set textContent(v: string) {
+      this._text = String(v);
+      this.children = [];
+    }
+    set innerHTML(v: string) {
+      this.htmlWrites.push(v);
+    }
+    appendChild(child: FakeNode): FakeNode {
+      this.children.push(child);
+      return child;
+    }
+    replaceChildren(...nodes: unknown[]): void {
+      this._text = '';
+      this.children = nodes as FakeNode[];
+    }
+    addEventListener(ev: string, fn: () => void): void {
+      (this.listeners[ev] ??= []).push(fn);
+    }
+  }
+
+  const makeHarness = () => {
+    const created: FakeNode[] = [];
+    const doc = {
+      createElement(tag: string) {
+        const node = new FakeNode(tag);
+        created.push(node);
+        return node as unknown as HTMLElement;
+      },
+    };
+    const container = new FakeNode('div');
+    return { created, doc, container };
+  };
+
+  const peers: PeerInfo[] = [
+    {
+      peerId: 0,
+      displayName: 'Host<script>',
+      appType: 'jam303',
+      permissions: Permissions.ALL,
+      rttUs: 0,
+      supportedCc: [],
+    },
+    {
+      peerId: 1,
+      displayName: '<img src=x onerror=alert(2)>',
+      appType: 'controller',
+      permissions: Permissions.DEFAULT_GUEST,
+      rttUs: 9_000,
+      supportedCc: [],
+    },
+  ];
+
+  // 1. Host self is Mixer
+  const h1 = makeHarness();
+  const toggled: Array<[number, number, boolean]> = [];
+  const assigned: Array<number | null> = [];
+  renderPeerRosterSafe(
+    h1.doc,
+    h1.container,
+    peers,
+    true,
+    (id, flag, checked) => toggled.push([id, flag, checked]),
+    () => {},
+    {
+      audioRouting: { enabled: true, mixerPeerId: 0 },
+      localPeerId: 0,
+      onAssignMixer: (peerId) => assigned.push(peerId),
+    },
+  );
+
+  assert.ok(h1.created.every((n) => n.htmlWrites.length === 0));
+  assert.equal(h1.container.htmlWrites.length, 0);
+  const rows = h1.container.children;
+  assert.equal(rows.length, 2);
+
+  // Host row has YOU, MIXER, Unassign Mixer button, zero checkboxes, zero Kick button.
+  assert.ok(rows[0].textContent.includes('Host<script> [jam303] (0 ms)'));
+  assert.ok(rows[0].textContent.includes('YOU'));
+  assert.ok(rows[0].textContent.includes('MIXER'));
+  const hostBtns = h1.created.filter((n) => n.tagName === 'BUTTON' && rows[0].children[0].children.some((c) => c.children.includes(n)));
+  assert.deepEqual(hostBtns.map((b) => b.textContent), ['Unassign Mixer']);
+  hostBtns[0].listeners.click?.[0]?.();
+  assert.deepEqual(assigned, [null]);
+
+  // Guest row has Audio (CAN_STREAM_AUDIO) checkbox and Assign Mixer + Kick buttons.
+  assert.ok(rows[1].textContent.includes('<img src=x onerror=alert(2)> [controller] (9 ms)'));
+  assert.equal(rows[1].textContent.includes('MIXER'), false);
+  const permLabels = rows[1].children[1].children;
+  assert.equal(permLabels.length, 6);
+  const audioLabel = permLabels[5];
+  assert.equal(audioLabel.textContent, 'Audio');
+  const audioCheckbox = audioLabel.children[0];
+  assert.equal(audioCheckbox.checked, false);
+  audioCheckbox.checked = true;
+  audioCheckbox.listeners.change?.[0]?.();
+  assert.deepEqual(toggled, [[1, Permissions.CAN_STREAM_AUDIO, true]]);
+
+  const guestBtns = rows[1].children[0].children[1].children;
+  assert.deepEqual(guestBtns.map((b) => b.textContent), ['Assign Mixer', 'Kick']);
+  guestBtns[0].listeners.click?.[0]?.();
+  assert.deepEqual(assigned, [null, 1]);
+
+  // 2. Guest view when Guest #1 (controller appType) holds Mixer role: badge visible, no Host buttons/checkboxes.
+  const h2 = makeHarness();
+  const guestAssigned: Array<number | null> = [];
+  renderPeerRosterSafe(
+    h2.doc,
+    h2.container,
+    peers,
+    false,
+    () => {},
+    () => {},
+    {
+      audioRouting: { enabled: true, mixerPeerId: 1 },
+      localPeerId: 1,
+      onAssignMixer: (peerId) => guestAssigned.push(peerId),
+    },
+  );
+  assert.equal(h2.created.filter((n) => n.tagName === 'BUTTON').length, 0);
+  assert.equal(h2.created.filter((n) => n.tagName === 'INPUT').length, 0);
+  assert.equal(guestAssigned.length, 0);
+  assert.equal(h2.container.children[0].textContent.includes('MIXER'), false);
+  assert.ok(h2.container.children[1].textContent.includes('MIXER'));
+  assert.ok(h2.container.children[1].textContent.includes('YOU'));
+});

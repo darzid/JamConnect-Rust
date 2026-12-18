@@ -657,6 +657,11 @@
       color: var(--amber);
     }
 
+    button.mixer-assign-btn {
+      padding: 4px 8px;
+      font-size: 11px;
+    }
+
     [hidden] { display: none !important; }
   </style>
 </head>
@@ -746,7 +751,7 @@
               </label>
             </div>
             <div class="field">
-              <label for="audio-mixer-select">Mixer Role Assignment (Audio Receiver)</label>
+              <label for="audio-mixer-select">Mixer Role Assignment (Independent of App Type · Also Per-User in Peer Roster)</label>
               <select id="audio-mixer-select">
                 <option value="0">Host (Self)</option>
               </select>

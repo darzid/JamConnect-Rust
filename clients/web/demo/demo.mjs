@@ -900,6 +900,33 @@ function renderRoster() {
 
     top.appendChild(leftGroup);
 
+    const actionGroup = document.createElement('div');
+    actionGroup.className = 'row';
+
+    if (role === 'host') {
+      const isMixer = Boolean(audioRouting.enabled && audioRouting.mixerPeerId === peer.peerId);
+      const mixerBtn = document.createElement('button');
+      mixerBtn.type = 'button';
+      mixerBtn.className = isMixer ? 'amber mixer-assign-btn' : 'secondary mixer-assign-btn';
+      mixerBtn.dataset.peerId = String(peer.peerId);
+      mixerBtn.dataset.mixerAction = isMixer ? 'unassign' : 'assign';
+      mixerBtn.textContent = isMixer ? 'Unassign Mixer' : 'Assign Mixer';
+      mixerBtn.addEventListener('click', () => {
+        synth.ensureContext();
+        try {
+          if (isMixer) {
+            connector?.setAudioRouting(false, null);
+          } else {
+            hostSelectedMixerPeerId = peer.peerId;
+            connector?.setAudioRouting(true, peer.peerId);
+          }
+        } catch (err) {
+          showError(String(err));
+        }
+      });
+      actionGroup.appendChild(mixerBtn);
+    }
+
     if (role === 'host' && peer.peerId !== 0) {
       const kickBtn = document.createElement('button');
       kickBtn.type = 'button';
@@ -910,7 +937,11 @@ function renderRoster() {
       kickBtn.addEventListener('click', () => {
         connector?.kickPeer(peer.peerId, 'Removed by Host');
       });
-      top.appendChild(kickBtn);
+      actionGroup.appendChild(kickBtn);
+    }
+
+    if (actionGroup.children.length > 0) {
+      top.appendChild(actionGroup);
     }
     card.appendChild(top);
 
@@ -1210,11 +1241,24 @@ function startHost() {
     role = 'host';
     assignedPeerId = 0;
     localPermissions = DEMO_PERMISSIONS.ALL;
+    peers = [
+      {
+        peerId: 0,
+        displayName,
+        appType: profile.appType,
+        permissions: DEMO_PERMISSIONS.ALL,
+        rttUs: 0,
+        patternSchema: profile.patternSchema,
+        supportedCc: profile.supportedCc,
+      },
+    ];
+    remoteController.updateRoster(peers, assignedPeerId);
     statusDot.className = 'status-dot online';
     statusText.textContent = `Hosting as "${displayName}" (${profile.appType})`;
     syncBadge.textContent = 'Clock Authority';
     appendLog(`Started Host session (${profile.appType}, ${initialBpm} BPM)`, 'highlight');
     renderHostAudioControls();
+    renderRoster();
     renderMixerConsole();
     syncAudioUiBadges();
     updateControlsUI();
@@ -1318,6 +1362,7 @@ function clockLoop(nowMs) {
   }
 
   if (currentProfile().mode === 'visualizer' && visualizerCanvas) {
+    // Optional bonus: when the active Mixer peer happens to run Visualizer, feed master spectrum bins.
     if (isLocalMixer()) {
       const bins = mixerEngine.sampleMasterSpectrum();
       if (bins) {
@@ -1343,9 +1388,22 @@ $('app-profile-select').addEventListener('change', (ev) => {
   steps = structuredClone(profile.defaultSteps);
   lastTriggeredTotalStep = -1;
   activeStepIndex = -1;
+  if (role === 'host' && peers.length === 1 && peers[0].peerId === 0) {
+    peers = [
+      {
+        ...peers[0],
+        appType: profile.appType,
+        patternSchema: profile.patternSchema,
+        supportedCc: profile.supportedCc,
+      },
+    ];
+    remoteController.updateRoster(peers, assignedPeerId);
+  }
   renderStepsGrid();
   renderLivePads();
   renderLocalCcSliders();
+  renderHostAudioControls();
+  renderRoster();
   renderRemoteControllerPanel();
   syncMixerRoleAndSources();
   void syncOutboundAudioStream();

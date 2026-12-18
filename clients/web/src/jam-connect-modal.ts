@@ -4,6 +4,7 @@ import {
   clampAudioLatencyCompMs,
   type AnswerPayload,
   type AppEvent,
+  type AudioRoutingState,
   type InvitePayload,
   type JamConnectorLike,
   type PeerInfo,
@@ -20,6 +21,7 @@ export interface ModalViewState {
   connectorVersion: string | null;
   assignedPeerId: number | null;
   localPermissions: number;
+  audioRouting: AudioRoutingState;
   transport: TransportState;
   peers: PeerInfo[];
   syncQuality: SyncQuality | null;
@@ -56,6 +58,7 @@ export class JamConnectController {
       connectorVersion: null,
       assignedPeerId: null,
       localPermissions: Permissions.NONE,
+      audioRouting: { enabled: false, mixerPeerId: null },
       transport: { ...DEFAULT_TRANSPORT },
       peers: [],
       syncQuality: null,
@@ -70,6 +73,7 @@ export class JamConnectController {
   getState(): ModalViewState {
     return {
       ...this.state,
+      audioRouting: { ...this.state.audioRouting },
       transport: { ...this.state.transport },
       peers: this.state.peers.map((p) => ({ ...p })),
       syncQuality: this.state.syncQuality ? { ...this.state.syncQuality } : null,
@@ -91,6 +95,7 @@ export class JamConnectController {
     this.state.connectorVersion = connector.getVersion();
     this.state.assignedPeerId = role === 'host' ? 0 : null;
     this.state.localPermissions = role === 'host' ? Permissions.ALL : Permissions.NONE;
+    this.state.audioRouting = this.readConnectorAudioRouting();
     this.state.pendingInvite = null;
     this.state.pendingAnswer = null;
     this.state.errorText = null;
@@ -102,6 +107,15 @@ export class JamConnectController {
 
   get connectorVersion(): string | null {
     return this.state.connectorVersion;
+  }
+
+  get isLocalMixer(): boolean {
+    return Boolean(
+      this.state.connected &&
+        this.state.assignedPeerId !== null &&
+        this.state.audioRouting.enabled &&
+        this.state.audioRouting.mixerPeerId === this.state.assignedPeerId,
+    );
   }
 
   get canControlTransport(): boolean {
@@ -116,6 +130,32 @@ export class JamConnectController {
       this.state.role === 'host' ||
       (this.state.connected && (this.state.localPermissions & Permissions.CAN_TEMPO) !== 0)
     );
+  }
+
+  setAudioRouting(enabled: boolean, mixerPeerId: number | null = null): void {
+    if (!this.connector || this.state.role !== 'host') {
+      return;
+    }
+    this.connector.setAudioRouting(enabled, enabled ? mixerPeerId : null);
+  }
+
+  assignMixerRole(peerId: number | null): void {
+    if (peerId === null) {
+      this.setAudioRouting(false, null);
+      return;
+    }
+    this.setAudioRouting(true, peerId);
+  }
+
+  private readConnectorAudioRouting(): AudioRoutingState {
+    const routing = this.connector?.getAudioRouting?.();
+    if (!routing) {
+      return { enabled: false, mixerPeerId: null };
+    }
+    return {
+      enabled: Boolean(routing.enabled),
+      mixerPeerId: routing.mixerPeerId ?? null,
+    };
   }
 
   async createInvite(): Promise<InvitePayload> {
@@ -209,6 +249,9 @@ export class JamConnectController {
     this.connector?.disconnect();
     this.state.connected = false;
     this.state.role = 'idle';
+    this.state.assignedPeerId = null;
+    this.state.localPermissions = Permissions.NONE;
+    this.state.audioRouting = { enabled: false, mixerPeerId: null };
     this.state.peers = [];
     this.state.pendingInvite = null;
     this.state.pendingAnswer = null;
@@ -223,6 +266,7 @@ export class JamConnectController {
         this.state.connected = true;
         this.state.assignedPeerId = event.assignedPeerId;
         this.state.localPermissions = event.permissions;
+        this.state.audioRouting = this.readConnectorAudioRouting();
         this.state.transport = { ...event.transport };
         this.state.pendingAnswer = null;
         this.state.statusText = `Connected as Guest #${event.assignedPeerId}`;
@@ -241,11 +285,18 @@ export class JamConnectController {
           p.peerId === event.peerId ? { ...p, permissions: event.permissions } : p,
         );
         break;
+      case 'audioRoutingChanged':
+        this.state.audioRouting = {
+          enabled: Boolean(event.routing?.enabled),
+          mixerPeerId: event.routing?.mixerPeerId ?? null,
+        };
+        break;
       case 'syncQualityChanged':
         this.state.syncQuality = { ...event.quality };
         break;
       case 'hostDisconnected':
         this.state.connected = false;
+        this.state.audioRouting = { enabled: false, mixerPeerId: null };
         this.state.statusText =
           event.reason.type === 'kicked'
             ? `Disconnected: ${event.reason.reason}`
@@ -256,6 +307,7 @@ export class JamConnectController {
         break;
       case 'peerJoined':
       case 'peerLeft':
+      case 'audioSignalReceived':
       case 'midiReceived':
       case 'patternReceived':
         break;
@@ -271,6 +323,12 @@ export class JamConnectController {
   }
 }
 
+export interface RenderPeerRosterOptions {
+  audioRouting?: AudioRoutingState;
+  onAssignMixer?: (peerId: number | null) => void;
+  localPeerId?: number | null;
+}
+
 /**
  * Safely renders a peer roster list using DOM text nodes only (never `innerHTML`),
  * preventing XSS from untrusted remote `displayName` or `appType` values.
@@ -282,6 +340,7 @@ export function renderPeerRosterSafe(
   isHost: boolean,
   onTogglePerm: (peerId: number, flag: number, checked: boolean) => void,
   onKick: (peerId: number) => void,
+  options?: RenderPeerRosterOptions,
 ): void {
   const rows: HTMLElement[] = [];
 
@@ -292,18 +351,60 @@ export function renderPeerRosterSafe(
     const header = doc.createElement('div');
     header.className = 'jc-peer-header';
 
+    const infoGroup = doc.createElement('div');
+    infoGroup.className = 'jc-peer-info';
+
     const nameEl = doc.createElement('span');
     nameEl.className = 'jc-peer-name';
     const rttMs = Math.round(peer.rttUs / 1_000);
     nameEl.textContent = `${peer.displayName} [${peer.appType}] (${rttMs} ms)`;
-    header.appendChild(nameEl);
+    infoGroup.appendChild(nameEl);
+
+    if (
+      options?.localPeerId !== undefined &&
+      options.localPeerId !== null &&
+      peer.peerId === options.localPeerId
+    ) {
+      const youBadge = doc.createElement('span');
+      youBadge.className = 'jc-badge';
+      youBadge.textContent = 'YOU';
+      infoGroup.appendChild(youBadge);
+    }
+
+    const isMixer = Boolean(
+      options?.audioRouting?.enabled && options.audioRouting.mixerPeerId === peer.peerId,
+    );
+    if (isMixer) {
+      const mixerBadge = doc.createElement('span');
+      mixerBadge.className = 'jc-badge jc-badge-mixer';
+      mixerBadge.textContent = 'MIXER';
+      infoGroup.appendChild(mixerBadge);
+    }
+
+    header.appendChild(infoGroup);
+
+    const actions = doc.createElement('div');
+    actions.className = 'jc-peer-actions';
+
+    if (isHost && options?.onAssignMixer) {
+      const mixerBtn = doc.createElement('button');
+      mixerBtn.type = 'button';
+      mixerBtn.className = isMixer ? 'jc-btn jc-btn-amber' : 'jc-btn jc-btn-secondary';
+      mixerBtn.textContent = isMixer ? 'Unassign Mixer' : 'Assign Mixer';
+      mixerBtn.addEventListener('click', () => options.onAssignMixer?.(isMixer ? null : peer.peerId));
+      actions.appendChild(mixerBtn);
+    }
 
     if (isHost && peer.peerId !== 0) {
       const kickBtn = doc.createElement('button');
       kickBtn.className = 'jc-btn jc-btn-danger';
       kickBtn.textContent = 'Kick';
       kickBtn.addEventListener('click', () => onKick(peer.peerId));
-      header.appendChild(kickBtn);
+      actions.appendChild(kickBtn);
+    }
+
+    if (actions.children.length > 0) {
+      header.appendChild(actions);
     }
 
     row.appendChild(header);
@@ -318,6 +419,7 @@ export function renderPeerRosterSafe(
         ['MIDI CC', Permissions.CAN_SEND_CC],
         ['Notes', Permissions.CAN_SEND_NOTES],
         ['Pattern', Permissions.CAN_SEND_PATTERN],
+        ['Audio', Permissions.CAN_STREAM_AUDIO],
       ];
 
       for (const [labelText, bit] of flags) {
@@ -348,14 +450,18 @@ const MODAL_STYLES = `
 .jc-card { background: #0f172a; border: 1px solid #334155; border-radius: 12px; padding: 16px; display: flex; flex-direction: column; gap: 12px; }
 .jc-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
 .jc-badge { background: #1e293b; border: 1px solid #334155; border-radius: 6px; padding: 4px 8px; font-size: 12px; }
+.jc-badge-mixer { background: rgba(245, 158, 11, 0.16); border-color: rgba(245, 158, 11, 0.55); color: #fbbf24; font-weight: 700; }
 .jc-btn { background: #10b981; color: #020617; border: none; border-radius: 6px; padding: 6px 12px; font-weight: 700; cursor: pointer; font-family: inherit; font-size: 12px; }
 .jc-btn:disabled { opacity: 0.4; cursor: not-allowed; }
 .jc-btn-secondary { background: #334155; color: #f8fafc; }
+.jc-btn-amber { background: #f59e0b; color: #020617; }
 .jc-btn-danger { background: #e11d48; color: #fff; }
 .jc-input { width: 100%; box-sizing: border-box; background: #020617; color: #e2e8f0; border: 1px solid #334155; border-radius: 6px; padding: 8px; font-family: inherit; font-size: 12px; }
 .jc-qr-box { background: #ffffff; padding: 12px; border-radius: 8px; display: inline-flex; justify-content: center; align-items: center; }
 .jc-peer-row { background: #020617; border: 1px solid #1e293b; border-radius: 8px; padding: 8px; display: flex; flex-direction: column; gap: 6px; }
-.jc-peer-header { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.jc-peer-header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; }
+.jc-peer-info { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.jc-peer-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .jc-perm-row { display: flex; flex-wrap: wrap; gap: 10px; font-size: 11px; }
 .jc-perm-label { display: inline-flex; align-items: center; gap: 4px; cursor: pointer; }
 .jc-error { color: #fda4af; background: #4c0519; border: 1px solid #9f1239; border-radius: 6px; padding: 6px 8px; font-size: 12px; }
@@ -602,6 +708,11 @@ export class JamConnectModalElement extends BaseElement {
         state.role === 'host',
         (peerId, flag, checked) => this.controller.togglePeerPermission(peerId, flag, checked),
         (peerId) => this.controller.kickPeer(peerId),
+        {
+          audioRouting: state.audioRouting,
+          localPeerId: state.assignedPeerId,
+          onAssignMixer: (peerId) => this.controller.assignMixerRole(peerId),
+        },
       );
     }
   }
