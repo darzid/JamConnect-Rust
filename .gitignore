@@ -434,6 +434,7 @@ FodyWeavers.xsd
 /clients/web/dist/
 /_site/
 /release-artifacts/
+*.tgz
 
 # Secrets, local env files, and signing keys (store as environment secrets, never in repo)
 .env

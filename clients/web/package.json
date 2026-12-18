@@ -8,23 +8,43 @@
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
-      "import": "./dist/index.js"
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
     },
     "./wasm": {
       "types": "./dist/pkg/jamconnector_bindings_wasm.d.ts",
-      "import": "./dist/pkg/jamconnector_bindings_wasm.js"
-    }
+      "import": "./dist/pkg/jamconnector_bindings_wasm.js",
+      "default": "./dist/pkg/jamconnector_bindings_wasm.js"
+    },
+    "./pkg/*": "./dist/pkg/*",
+    "./package.json": "./package.json"
   },
+  "sideEffects": [
+    "./dist/index.js",
+    "./dist/wasm.js"
+  ],
   "files": [
-    "dist"
+    "dist",
+    "README.md"
   ],
   "scripts": {
+    "typecheck": "tsc --noEmit",
     "test": "node --test test/web-client.test.ts test/demo-pattern.test.ts",
+    "test:packaging": "node --test test/packaging.test.ts",
     "build:wasm": "wasm-pack build ../../crates/jamconnector-bindings-wasm --release --target web --out-dir ../../clients/web/pkg",
     "build:ts": "tsc -p tsconfig.build.json",
-    "build": "npm run build:wasm && npm run build:ts && node --input-type=module -e \"import fs from 'node:fs'; fs.rmSync('dist/pkg',{recursive:true,force:true}); fs.cpSync('pkg','dist/pkg',{recursive:true}); fs.rmSync('dist/pkg/.gitignore',{force:true});\"",
+    "build": "npm run build:wasm && node --input-type=module -e \"import fs from 'node:fs'; fs.rmSync('dist',{recursive:true,force:true});\" && npm run build:ts && node --input-type=module -e \"import fs from 'node:fs'; fs.cpSync('pkg','dist/pkg',{recursive:true}); fs.rmSync('dist/pkg/.gitignore',{force:true});\"",
     "serve:demo": "node scripts/serve-demo.mjs"
   },
+  "keywords": [
+    "jamconnect",
+    "webrtc",
+    "wasm",
+    "midi",
+    "audio",
+    "music",
+    "web-components"
+  ],
   "repository": {
     "type": "git",
     "url": "https://github.com/darzid/JamConnect-Rust.git",

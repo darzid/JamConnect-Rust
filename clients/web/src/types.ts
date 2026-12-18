@@ -208,6 +208,8 @@ export interface JamConnectorLike {
   setDefaultGuestPermissions(permissionsBits: number): void;
   kickPeer(peerId: number, reason: string): void;
   disconnect(): void;
+  tick?(): void;
+  free?(): void;
 }
 
 /**
@@ -241,9 +243,9 @@ export interface JamConnectorWasmModule {
  * Optional overrides for `initJamConnector()`.
  */
 export interface InitJamConnectorOptions {
-  /** Override URL for the compiled `.wasm` binary (defaults to sibling `pkg/jamconnector_bindings_wasm_bg.wasm`). */
+  /** Override URL or binary input for the compiled `.wasm` binary (defaults to bundled `pkg/jamconnector_bindings_wasm_bg.wasm`). */
   wasmUrl?: string | URL | Response | BufferSource | WebAssembly.Module;
-  /** Override URL for the `wasm-bindgen` JS glue module (defaults to sibling `./pkg/jamconnector_bindings_wasm.js`). */
+  /** Override URL for the `wasm-bindgen` JS glue module (defaults to `defaultWasmModuleUrl()`). */
   moduleUrl?: string | URL;
 }
 

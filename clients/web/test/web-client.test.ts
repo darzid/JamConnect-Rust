@@ -1,5 +1,9 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { test } from 'node:test';
+import { pathToFileURL } from 'node:url';
 import {
   BrowserQrScanner,
   JamConnectController,
@@ -344,10 +348,13 @@ test('createJamConnectorLoader initializes once, caches default module, and retu
   }));
 
   assert.ok(defaultWasmModuleUrl().endsWith('/pkg/jamconnector_bindings_wasm.js'));
+  assert.equal(defaultWasmModuleUrl().includes('/src/pkg/'), false);
 
   const first = await loader();
   const second = await loader();
+  const third = await loader({});
   assert.equal(first, second);
+  assert.equal(first, third);
   assert.equal(calls.length, 1);
   assert.equal(first.getVersion(), '1.4.2');
   assert.equal(first.renderQrSvg('JC1:TEST'), '<svg>JC1:TEST</svg>');
@@ -360,6 +367,41 @@ test('createJamConnectorLoader initializes once, caches default module, and retu
   assert.equal(calls[1].moduleUrl, 'https://example.com/custom.js');
   assert.deepEqual(calls[1].initArg, { module_or_path: 'https://example.com/custom.wasm' });
   assert.equal(custom.getVersion(), '1.4.2');
+});
+
+test('createJamConnectorLoader falls back to local file bytes when fetch() rejects file:// URLs in Node', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'jamconnect-wasm-fallback-'));
+  try {
+    const expectedBytes = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+    fs.writeFileSync(path.join(tmpDir, 'jamconnector_bindings_wasm_bg.wasm'), expectedBytes);
+    const moduleUrl = pathToFileURL(path.join(tmpDir, 'jamconnector_bindings_wasm.js')).href;
+
+    const initArgs: unknown[] = [];
+    const loader = createJamConnectorLoader(async () => ({
+      default: async (arg?: unknown) => {
+        initArgs.push(arg);
+        if (arg === undefined) {
+          throw new TypeError('fetch failed');
+        }
+      },
+      JamConnector: {
+        createHost: () => new MockConnector(),
+        createGuest: () => new MockConnector(),
+      },
+      getVersion: () => '0.1.0',
+      renderQrSvg: () => '<svg></svg>',
+    }));
+
+    const mod = await loader({ moduleUrl });
+    assert.equal(mod.getVersion(), '0.1.0');
+    assert.equal(initArgs.length, 2);
+    assert.equal(initArgs[0], undefined);
+    const fallbackArg = initArgs[1] as { module_or_path?: Uint8Array };
+    assert.ok(fallbackArg.module_or_path instanceof Uint8Array);
+    assert.deepEqual(Array.from(fallbackArg.module_or_path), Array.from(expectedBytes));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
 
 test('createCanvasQrFrameDecoder downscales video frames, reuses canvas, and invokes RGBA decoder', () => {
