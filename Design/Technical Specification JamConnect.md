@@ -394,7 +394,7 @@ Immediately after both `jam-reliable` and `jam-realtime` open (and the transport
 * `supported_cc`: Optional list of controllable parameters (CC number, name, min/max, `is_14bit`) — allowing a generic controller app or music visualizer to dynamically discover parameters for each peer. Sanitized: capped at 128 entries, drops `cc > 127`, trims/caps `name` to 64 chars (fallback `"CC"`), clamps `min`/`max` to `0..=16_383` (14-bit) or `0..=127` (7-bit) with `min <= max`.
 * `pattern_schema`: Version identifier for the pattern format (trimmed, max 64 chars, empty -> `None`; enables compatible apps to safely exchange sequences).
 
-After joining, either Host or Guest may change `display_name`, `app_type`, `supported_cc`, or `pattern_schema` live without restarting the session via `LocalCommand::UpdatePeerProfile(PeerProfileUpdate)` (reusing `AppEvent::RosterUpdated`). This additive `jam-reliable` message keeps `PROTOCOL_VERSION = 1`.
+After joining, either Host or Guest may change `display_name`, `app_type`, `supported_cc`, or `pattern_schema` live without restarting the session via `LocalCommand::UpdatePeerProfile(PeerProfileUpdate)` (reusing `AppEvent::RosterUpdated`). This additive `jam-reliable` message keeps `PROTOCOL_VERSION = 1`. Updates issued by a Guest during `GuestPhase::Handshaking` (after `PeerHello` and before `Welcome`) are buffered and flushed immediately once `Welcome` transitions the Guest to `Connected`; disconnect/reset paths clear the pending flag. Text fields strip control, zero-width, and BiDi format codepoints before trimming and truncating to 64 chars (with fallbacks `"Jammer"`, `"unknown"`, `None`, and `"CC"`), and `supported_cc` deduplicates by `cc` (first-wins) before enforcing the 128-entry cap.
 
 ### Core Messages Overview
 
@@ -411,7 +411,7 @@ After joining, either Host or Guest may change `display_name`, `app_type`, `supp
 
 ### 6.1 Framing, Serialization & Channel Rules
 * **Serialization:** **CBOR (RFC 8949)** using `serde` + `ciborium` (or `minicbor` for zero-copy decoding). CBOR natively supports binary byte strings (`serde_bytes`), variable-length integers, and `no_std` / WASM targets.
-* **MTU & Fragmentation:** Every `jam-realtime` datagram must stay **under 1,200 bytes** to avoid UDP/SCTP fragmentation and minimize jitter.
+* **MTU & Pre-Decode Size Caps:** Every `jam-realtime` datagram must stay **under 1,200 bytes** (`MAX_REALTIME_DATAGRAM_BYTES`) to avoid UDP/SCTP fragmentation and minimize jitter. Every `jam-reliable` envelope is capped at **64 KiB** (`MAX_RELIABLE_MESSAGE_BYTES = 65_536`) before CBOR decoding on both Host (rejecting with `MalformedPacket`) and Guest (dropping), safely exceeding `MAX_AUDIO_SDP_BYTES` (32 KiB) and aligning with common cross-browser SCTP reliable message limits.
 * **Timestamps:** All wire timestamps use **`u64` monotonic microseconds** rather than `f64` milliseconds to prevent floating-point drift during multi-hour sessions.
 * **Envelope:** Every WebRTC DataChannel message is a single CBOR-encoded `WireEnvelope`.
 
@@ -552,7 +552,7 @@ pub struct PeerHello {
     pub pattern_schema: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerProfileUpdate {
     pub display_name: String,
     /// Standardized app identifier, e.g. "jam303", "jam909", "jam-fm", "controller", "visualizer"
@@ -838,8 +838,8 @@ The Host **always overwrites `envelope.sender`** with the authenticated `PeerId`
 
 | Message | Allowed Sender | Required Flag | Host Action |
 |---|---|---|---|
-| `PeerHello` | Guest (once) | None | Assign `PeerId`, reply `Welcome`, sanitize profile & manifest, broadcast `RosterUpdate` |
-| `PeerProfileUpdate` | Host or authenticated Guest | None | Sanitize `display_name` (fallback `"Jammer"`), `app_type` (fallback `"unknown"`), `pattern_schema`, and `supported_cc`, update `PeerInfo`, broadcast `RosterUpdate` |
+| `PeerHello` | Guest (once) | None | Sanitize profile & manifest, assign `PeerId`, reply `Welcome`, broadcast `RosterUpdate` |
+| `PeerProfileUpdate` | Host or authenticated Guest | None | Sanitize `display_name` (fallback `"Jammer"`), `app_type` (fallback `"unknown"`), `pattern_schema`, and `supported_cc` (control/zero-width/BiDi stripped, `cc` deduplicated first-wins); skip broadcast if unchanged, otherwise update `PeerInfo` and broadcast `RosterUpdate` |
 | `SyncPing` | Guest | None | Record `last_rtt_us` & peer liveness timestamp, stamp `t_host_recv_us` / `t_host_send_us`, reply `SyncPong` immediately |
 | `TransportRequest::Play / Pause / Stop` | Guest | `CAN_TRANSPORT` | Compute future `anchor_host_time_us` (`Stop` resets `anchor_beat = 0.0`; `Pause` freezes `anchor_beat`), increment `revision`, broadcast `TransportState` |
 | `TransportRequest::SetBpm` | Guest | `CAN_TEMPO` | Re-anchor `anchor_beat` at transition time, increment `revision`, broadcast `TransportState` |

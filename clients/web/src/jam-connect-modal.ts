@@ -215,7 +215,10 @@ export class JamConnectController {
   }
 
   updatePeerProfile(profile: PeerProfileUpdate): void {
-    this.connector?.updatePeerProfile?.(profile);
+    if (!this.connector || this.state.role === 'idle') {
+      return;
+    }
+    this.connector.updatePeerProfile?.(profile);
   }
 
   setAudioLatencyCompMs(compMs: number): number {

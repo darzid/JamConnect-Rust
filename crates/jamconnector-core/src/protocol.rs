@@ -19,6 +19,11 @@ pub const MAX_REALTIME_DATAGRAM_BYTES: usize = 1_200;
 /// Maximum permitted size (bytes) for an on-demand `jam-audio` SDP or ICE candidate string.
 pub const MAX_AUDIO_SDP_BYTES: usize = 32_768;
 
+/// Maximum permitted `jam-reliable` wire envelope size (bytes) enforced before CBOR decoding.
+/// Exceeds `MAX_AUDIO_SDP_BYTES` (32 KiB) plus framing overhead and aligns with common 64 KiB
+/// cross-browser SCTP reliable message limits.
+pub const MAX_RELIABLE_MESSAGE_BYTES: usize = 64 * 1024;
+
 /// Packet inactivity threshold (microseconds) before emitting `PeerDisconnected` / `HostDisconnected`.
 pub const LIVENESS_TIMEOUT_US: u64 = 5_000_000;
 

@@ -160,12 +160,12 @@ pub struct JsGuestConfig {
 
 /// JS-facing live peer profile update DTO.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct JsPeerProfileUpdate {
     pub display_name: String,
     pub app_type: String,
     #[serde(default)]
-    pub supported_cc: Vec<CcParameterSpec>,
+    pub supported_cc: Option<Vec<CcParameterSpec>>,
     #[serde(default)]
     pub pattern_schema: Option<String>,
 }
@@ -175,7 +175,7 @@ impl From<JsPeerProfileUpdate> for PeerProfileUpdate {
         Self {
             display_name: p.display_name,
             app_type: p.app_type,
-            supported_cc: p.supported_cc,
+            supported_cc: p.supported_cc.unwrap_or_default(),
             pattern_schema: p.pattern_schema,
         }
     }
@@ -1178,6 +1178,12 @@ impl WasmJamConnector {
     /// Update this peer's display name, app type, supported CC manifest, and pattern schema live.
     #[wasm_bindgen(js_name = updatePeerProfile)]
     pub fn update_peer_profile(&self, profile: JsValue) -> Result<(), JsValue> {
+        // `serde-wasm-bindgen` reads only known struct fields via `Reflect::get`, so
+        // `#[serde(deny_unknown_fields)]` alone does not catch extra JS keys like `supported_cc`.
+        reject_unknown_js_fields(
+            &profile,
+            &["displayName", "appType", "supportedCc", "patternSchema"],
+        )?;
         let update: JsPeerProfileUpdate = serde_wasm_bindgen::from_value(profile)
             .map_err(|e| JsValue::from_str(&e.to_string()))?;
         self.dispatch_command(LocalCommand::UpdatePeerProfile(update.into()));
@@ -1367,6 +1373,28 @@ fn default_ice_servers() -> Vec<String> {
 
 const fn default_ice_timeout_ms() -> u32 {
     DEFAULT_ICE_GATHER_TIMEOUT_MS
+}
+
+fn reject_unknown_js_fields(value: &JsValue, allowed: &[&str]) -> Result<(), JsValue> {
+    if !value.is_object() || value.is_null() || js_sys::Array::is_array(value) {
+        return Ok(());
+    }
+    let obj = js_sys::Object::from(value.clone());
+    for key in js_sys::Object::keys(&obj).iter() {
+        if let Some(name) = key.as_string()
+            && !allowed.contains(&name.as_str())
+        {
+            let expected = allowed
+                .iter()
+                .map(|field| format!("`{field}`"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(JsValue::from_str(&format!(
+                "unknown field `{name}`, expected one of {expected}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2473,13 +2501,13 @@ a=candidate:1 1 udp 2122260223 192.168.1.99 61234 typ host\r\n";
         let update = JsPeerProfileUpdate {
             display_name: "SynthLead".to_string(),
             app_type: "jam-fm".to_string(),
-            supported_cc: vec![CcParameterSpec {
+            supported_cc: Some(vec![CcParameterSpec {
                 cc: 76,
                 name: "Mod Detune".to_string(),
                 min: 0,
                 max: 16_383,
                 is_14bit: true,
-            }],
+            }]),
             pattern_schema: Some("jam-fm.pattern.v1".to_string()),
         };
 
@@ -2499,7 +2527,9 @@ a=candidate:1 1 udp 2122260223 192.168.1.99 61234 typ host\r\n";
 
         // Nested CcParameterSpec intentionally keeps `is_14bit` snake_case for compatibility
         // with existing TS/demo contracts (`clients/web/src/types.ts` and `pattern.mjs`).
-        let nested_keys = collect_serialized_keys(&update.supported_cc[0]);
+        let nested_keys = collect_serialized_keys(
+            &update.supported_cc.as_ref().expect("supported_cc present")[0],
+        );
         assert_eq!(nested_keys, vec!["cc", "name", "min", "max", "is_14bit"]);
 
         let core_update: PeerProfileUpdate = update.into();
@@ -2511,6 +2541,159 @@ a=candidate:1 1 udp 2122260223 192.168.1.99 61234 typ host\r\n";
         assert_eq!(
             core_update.pattern_schema.as_deref(),
             Some("jam-fm.pattern.v1")
+        );
+    }
+
+    #[test]
+    fn js_peer_profile_update_defaults_none_supported_cc_and_rejects_unknown_fields() {
+        use serde::de::{
+            self, DeserializeSeed, Deserializer, IntoDeserializer, MapAccess, Visitor,
+        };
+        use std::fmt;
+
+        #[derive(Clone)]
+        enum TestVal {
+            Str(&'static str),
+            None,
+            EmptySeq,
+        }
+
+        #[derive(Debug)]
+        struct DeErr(String);
+        impl fmt::Display for DeErr {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(&self.0)
+            }
+        }
+        impl std::error::Error for DeErr {}
+        impl de::Error for DeErr {
+            fn custom<M: fmt::Display>(msg: M) -> Self {
+                Self(msg.to_string())
+            }
+        }
+
+        struct TestValDe(TestVal);
+        impl<'de> Deserializer<'de> for TestValDe {
+            type Error = DeErr;
+            fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeErr> {
+                match self.0 {
+                    TestVal::Str(s) => visitor.visit_str(s),
+                    TestVal::None => visitor.visit_none(),
+                    TestVal::EmptySeq => visitor.visit_seq(EmptySeqAccess),
+                }
+            }
+            fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeErr> {
+                match self.0 {
+                    TestVal::None => visitor.visit_none(),
+                    other => visitor.visit_some(TestValDe(other)),
+                }
+            }
+            serde::forward_to_deserialize_any! {
+                bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+                bytes byte_buf unit unit_struct newtype_struct seq tuple tuple_struct
+                map struct enum identifier ignored_any
+            }
+        }
+
+        struct EmptySeqAccess;
+        impl<'de> de::SeqAccess<'de> for EmptySeqAccess {
+            type Error = DeErr;
+            fn next_element_seed<T: DeserializeSeed<'de>>(
+                &mut self,
+                _: T,
+            ) -> Result<Option<T::Value>, DeErr> {
+                Ok(None)
+            }
+        }
+
+        struct TestMapDe<'a>(&'a [(&'static str, TestVal)], usize);
+        impl<'de> MapAccess<'de> for TestMapDe<'_> {
+            type Error = DeErr;
+            fn next_key_seed<K: DeserializeSeed<'de>>(
+                &mut self,
+                seed: K,
+            ) -> Result<Option<K::Value>, DeErr> {
+                let Some((k, _)) = self.0.get(self.1) else {
+                    return Ok(None);
+                };
+                seed.deserialize((*k).into_deserializer()).map(Some)
+            }
+            fn next_value_seed<V: DeserializeSeed<'de>>(
+                &mut self,
+                seed: V,
+            ) -> Result<V::Value, DeErr> {
+                let val = self.0[self.1].1.clone();
+                self.1 += 1;
+                seed.deserialize(TestValDe(val))
+            }
+        }
+        impl<'de> Deserializer<'de> for TestMapDe<'_> {
+            type Error = DeErr;
+            fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeErr> {
+                visitor.visit_map(self)
+            }
+            serde::forward_to_deserialize_any! {
+                bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+                bytes byte_buf option unit unit_struct newtype_struct seq tuple
+                tuple_struct map struct enum identifier ignored_any
+            }
+        }
+
+        // Omitted optional fields default cleanly.
+        let omitted = JsPeerProfileUpdate::deserialize(TestMapDe(
+            &[
+                ("displayName", TestVal::Str("A")),
+                ("appType", TestVal::Str("jam303")),
+            ],
+            0,
+        ))
+        .expect("omitted optionals succeed");
+        assert_eq!(omitted.supported_cc, None);
+        assert!(PeerProfileUpdate::from(omitted).supported_cc.is_empty());
+
+        // Explicit `None` (matching JS `undefined` or `null` under serde-wasm-bindgen) normalizes to [].
+        let explicit_none = JsPeerProfileUpdate::deserialize(TestMapDe(
+            &[
+                ("displayName", TestVal::Str("A")),
+                ("appType", TestVal::Str("jam303")),
+                ("supportedCc", TestVal::None),
+                ("patternSchema", TestVal::None),
+            ],
+            0,
+        ))
+        .expect("explicit None supportedCc succeeds");
+        assert_eq!(explicit_none.supported_cc, None);
+        let core_none: PeerProfileUpdate = explicit_none.into();
+        assert!(core_none.supported_cc.is_empty());
+        assert_eq!(core_none.pattern_schema, None);
+
+        // Mistyped snake_case optional keys are rejected by `deny_unknown_fields`.
+        let err_cc = JsPeerProfileUpdate::deserialize(TestMapDe(
+            &[
+                ("displayName", TestVal::Str("A")),
+                ("appType", TestVal::Str("jam303")),
+                ("supported_cc", TestVal::EmptySeq),
+            ],
+            0,
+        ))
+        .expect_err("snake_case supported_cc must fail");
+        assert!(
+            err_cc.to_string().contains("unknown field"),
+            "unexpected error: {err_cc}"
+        );
+
+        let err_schema = JsPeerProfileUpdate::deserialize(TestMapDe(
+            &[
+                ("displayName", TestVal::Str("A")),
+                ("appType", TestVal::Str("jam303")),
+                ("pattern_schema", TestVal::Str("jam303.v1")),
+            ],
+            0,
+        ))
+        .expect_err("snake_case pattern_schema must fail");
+        assert!(
+            err_schema.to_string().contains("unknown field"),
+            "unexpected error: {err_schema}"
         );
     }
 }

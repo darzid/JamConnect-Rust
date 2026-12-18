@@ -22,9 +22,9 @@ import {
   type AudioRoutingState,
   type JamConnectorLike,
   type PeerInfo,
+  type PeerProfileUpdate,
   type RemoteAudioEvent,
 } from '../src/index.ts';
-import type { PeerProfileUpdate } from '../src/types.ts';
 
 class MockConnector implements JamConnectorLike {
   eventCallback: ((event: AppEvent) => void) | null = null;
@@ -1010,6 +1010,26 @@ test('JamConnectController.updatePeerProfile is a safe no-op when connector omit
     patternSchema: null,
   });
   assert.equal(base.calls.length, 0);
+});
+
+test('JamConnectController.updatePeerProfile is ignored while role is idle (before attach and after disconnect)', () => {
+  const ctrl = new JamConnectController();
+  const profile: PeerProfileUpdate = {
+    displayName: 'IdleEdit',
+    appType: 'jam909',
+    supportedCc: [],
+    patternSchema: null,
+  };
+  ctrl.updatePeerProfile(profile);
+
+  const mock = new MockConnector();
+  ctrl.attachConnector('guest', mock);
+  ctrl.disconnect();
+  assert.equal(ctrl.getState().role, 'idle');
+
+  const callsBefore = mock.calls.length;
+  ctrl.updatePeerProfile(profile);
+  assert.equal(mock.calls.length, callsBefore);
 });
 
 test('renderPeerRosterSafe handles live-updated hostile displayName, appType, and CC names as plain text', () => {

@@ -12,10 +12,10 @@ use crate::clock::{
 use crate::protocol::{
     AudioRoutingState, AudioSignal, AudioSignalKind, CcParameterSpec, CodecError, ErrorCode,
     HOST_PEER_ID, KickPeer, LIVENESS_TIMEOUT_US, MAX_AUDIO_SDP_BYTES, MAX_REALTIME_DATAGRAM_BYTES,
-    MidiCC, MidiNote, PROTOCOL_VERSION, PatternChange, PeerHello, PeerId, PeerInfo,
-    PeerProfileUpdate, Permissions, PermissionsUpdate, ProtocolError, RosterUpdate, SyncPing,
-    SyncPong, TargetPeer, TransportRequest, TransportState, Welcome, WireEnvelope, WireMessage,
-    decode_envelope, encode_envelope,
+    MAX_RELIABLE_MESSAGE_BYTES, MidiCC, MidiNote, PROTOCOL_VERSION, PatternChange, PeerHello,
+    PeerId, PeerInfo, PeerProfileUpdate, Permissions, PermissionsUpdate, ProtocolError,
+    RosterUpdate, SyncPing, SyncPong, TargetPeer, TransportRequest, TransportState, Welcome,
+    WireEnvelope, WireMessage, decode_envelope, encode_envelope,
 };
 use crate::transport::{
     AppEvent, ChannelKind, CoreInput, CoreOutput, DisconnectReason, LocalCommand,
@@ -330,6 +330,15 @@ impl HostCore {
             );
             return;
         }
+        if channel == ChannelKind::Reliable && bytes.len() > MAX_RELIABLE_MESSAGE_BYTES {
+            self.send_error(
+                peer_id,
+                ErrorCode::MalformedPacket,
+                "reliable message exceeds MAX_RELIABLE_MESSAGE_BYTES",
+                out,
+            );
+            return;
+        }
 
         let envelope = match decode_envelope(bytes) {
             Ok(env) => env,
@@ -497,6 +506,13 @@ impl HostCore {
     ) {
         let sanitized = sanitize_profile_update(profile);
         if sender == HOST_PEER_ID {
+            let changed = self.host_info.display_name != sanitized.display_name
+                || self.host_info.app_type != sanitized.app_type
+                || self.host_info.pattern_schema != sanitized.pattern_schema
+                || self.host_info.supported_cc != sanitized.supported_cc;
+            if !changed {
+                return;
+            }
             self.config.peer.display_name = sanitized.display_name.clone();
             self.config.peer.app_type = sanitized.app_type.clone();
             self.config.peer.pattern_schema = sanitized.pattern_schema.clone();
@@ -509,6 +525,13 @@ impl HostCore {
             && session.authenticated
             && let Some(info) = session.info.as_mut()
         {
+            let changed = info.display_name != sanitized.display_name
+                || info.app_type != sanitized.app_type
+                || info.pattern_schema != sanitized.pattern_schema
+                || info.supported_cc != sanitized.supported_cc;
+            if !changed {
+                return;
+            }
             info.display_name = sanitized.display_name;
             info.app_type = sanitized.app_type;
             info.pattern_schema = sanitized.pattern_schema;
@@ -1421,6 +1444,7 @@ pub struct GuestCore {
     last_host_seen_us: u64,
     snapshot: ClockSnapshot,
     clock_writer: Option<ClockWriter>,
+    pending_profile_update: bool,
 }
 
 impl GuestCore {
@@ -1439,6 +1463,7 @@ impl GuestCore {
             last_host_seen_us: 0,
             snapshot,
             clock_writer: None,
+            pending_profile_update: false,
         }
     }
 
@@ -1505,6 +1530,7 @@ impl GuestCore {
                 if peer_id == HOST_PEER_ID && self.phase != GuestPhase::Disconnected {
                     self.phase = GuestPhase::Disconnected;
                     self.audio_routing = AudioRoutingState::default();
+                    self.pending_profile_update = false;
                     out.push(CoreOutput::AppEvent(AppEvent::HostDisconnected {
                         reason: DisconnectReason::Closed,
                     }));
@@ -1532,6 +1558,7 @@ impl GuestCore {
         self.assigned_peer_id = None;
         self.permissions = Permissions::NONE;
         self.audio_routing = AudioRoutingState::default();
+        self.pending_profile_update = false;
         self.last_host_seen_us = now_us;
         self.clock_sync = ClockSync::new(now_us);
 
@@ -1550,6 +1577,7 @@ impl GuestCore {
         if now_us.saturating_sub(self.last_host_seen_us) >= LIVENESS_TIMEOUT_US {
             self.phase = GuestPhase::Disconnected;
             self.audio_routing = AudioRoutingState::default();
+            self.pending_profile_update = false;
             out.push(CoreOutput::ClosePeer {
                 peer_id: HOST_PEER_ID,
             });
@@ -1587,6 +1615,9 @@ impl GuestCore {
             return;
         }
         if channel == ChannelKind::Realtime && bytes.len() > MAX_REALTIME_DATAGRAM_BYTES {
+            return;
+        }
+        if channel == ChannelKind::Reliable && bytes.len() > MAX_RELIABLE_MESSAGE_BYTES {
             return;
         }
 
@@ -1630,6 +1661,16 @@ impl GuestCore {
                     out.push(CoreOutput::AppEvent(AppEvent::AudioRoutingChanged(
                         welcome.audio_routing,
                     )));
+                }
+
+                if core::mem::take(&mut self.pending_profile_update) {
+                    let pending = sanitize_profile_update(PeerProfileUpdate {
+                        display_name: self.config.peer.display_name.clone(),
+                        app_type: self.config.peer.app_type.clone(),
+                        supported_cc: self.config.peer.supported_cc.clone(),
+                        pattern_schema: self.config.peer.pattern_schema.clone(),
+                    });
+                    self.send_to_host(WireMessage::PeerProfileUpdate(pending), out);
                 }
 
                 // Begin rapid clock acquisition immediately once the Host has authenticated us.
@@ -1709,6 +1750,7 @@ impl GuestCore {
             WireMessage::KickPeer(kick) => {
                 self.phase = GuestPhase::Disconnected;
                 self.audio_routing = AudioRoutingState::default();
+                self.pending_profile_update = false;
                 out.push(CoreOutput::ClosePeer {
                     peer_id: HOST_PEER_ID,
                 });
@@ -1719,6 +1761,7 @@ impl GuestCore {
             WireMessage::Goodbye => {
                 self.phase = GuestPhase::Disconnected;
                 self.audio_routing = AudioRoutingState::default();
+                self.pending_profile_update = false;
                 out.push(CoreOutput::ClosePeer {
                     peer_id: HOST_PEER_ID,
                 });
@@ -1754,7 +1797,10 @@ impl GuestCore {
             self.config.peer.supported_cc = sanitized.supported_cc.clone();
             self.config.peer.pattern_schema = sanitized.pattern_schema.clone();
             if self.phase == GuestPhase::Connected {
+                self.pending_profile_update = false;
                 self.send_to_host(WireMessage::PeerProfileUpdate(sanitized), out);
+            } else if self.phase == GuestPhase::Handshaking {
+                self.pending_profile_update = true;
             }
             return;
         }
@@ -1764,6 +1810,7 @@ impl GuestCore {
                 self.send_to_host(WireMessage::Goodbye, out);
                 self.phase = GuestPhase::Disconnected;
                 self.audio_routing = AudioRoutingState::default();
+                self.pending_profile_update = false;
                 out.push(CoreOutput::ClosePeer {
                     peer_id: HOST_PEER_ID,
                 });
@@ -2077,8 +2124,20 @@ fn audio_signal_exceeds_limit(signal: &AudioSignalKind) -> bool {
     }
 }
 
+fn is_stripped_profile_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}'
+        )
+}
+
 fn sanitize_str(input: &str, fallback: &str) -> String {
-    let trimmed = input.trim();
+    let cleaned: String = input
+        .chars()
+        .filter(|&c| !is_stripped_profile_char(c))
+        .collect();
+    let trimmed = cleaned.trim();
     if trimmed.is_empty() {
         return fallback.to_string();
     }
@@ -2086,7 +2145,11 @@ fn sanitize_str(input: &str, fallback: &str) -> String {
 }
 
 fn sanitize_optional_str(input: Option<&str>) -> Option<String> {
-    let trimmed = input?.trim();
+    let cleaned: String = input?
+        .chars()
+        .filter(|&c| !is_stripped_profile_char(c))
+        .collect();
+    let trimmed = cleaned.trim();
     if trimmed.is_empty() {
         return None;
     }
@@ -2094,23 +2157,31 @@ fn sanitize_optional_str(input: Option<&str>) -> Option<String> {
 }
 
 fn sanitize_supported_cc(specs: Vec<CcParameterSpec>) -> Vec<CcParameterSpec> {
-    specs
-        .into_iter()
-        .filter(|spec| spec.cc <= 127)
-        .take(MAX_SUPPORTED_CC_LEN)
-        .map(|spec| {
-            let hard_max = if spec.is_14bit { 16_383 } else { 127 };
-            let min = spec.min.min(hard_max);
-            let max = spec.max.clamp(min, hard_max);
-            CcParameterSpec {
-                cc: spec.cc,
-                name: sanitize_str(&spec.name, "CC"),
-                min,
-                max,
-                is_14bit: spec.is_14bit,
-            }
-        })
-        .collect()
+    let mut seen = [false; 128];
+    let mut out = Vec::new();
+    for spec in specs {
+        let Some(slot) = seen.get_mut(usize::from(spec.cc)) else {
+            continue;
+        };
+        if *slot {
+            continue;
+        }
+        *slot = true;
+        let hard_max = if spec.is_14bit { 16_383 } else { 127 };
+        let min = spec.min.min(hard_max);
+        let max = spec.max.clamp(min, hard_max);
+        out.push(CcParameterSpec {
+            cc: spec.cc,
+            name: sanitize_str(&spec.name, "CC"),
+            min,
+            max,
+            is_14bit: spec.is_14bit,
+        });
+        if out.len() >= MAX_SUPPORTED_CC_LEN {
+            break;
+        }
+    }
+    out
 }
 
 fn sanitize_profile_update(update: PeerProfileUpdate) -> PeerProfileUpdate {
