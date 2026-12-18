@@ -309,7 +309,11 @@ impl From<SyncQuality> for JsSyncQuality {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase")]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum JsMidiEvent {
     Note {
         sender: PeerId,
@@ -363,7 +367,11 @@ impl From<ScheduledMidiEvent> for JsMidiEvent {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "camelCase")]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum JsDisconnectReason {
     Closed,
     Goodbye,
@@ -401,7 +409,11 @@ impl From<AudioRoutingState> for JsAudioRoutingState {
 
 /// JS-facing `jam-audio` WebRTC signaling payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase")]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum JsAudioSignalKind {
     Offer {
         sdp: String,
@@ -440,7 +452,11 @@ impl From<AudioSignalKind> for JsAudioSignalKind {
 
 /// Tagged JS event stream delivered to `setEventCallback`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "camelCase")]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum JsAppEvent {
     WelcomeReceived {
         assigned_peer_id: PeerId,
@@ -1447,18 +1463,494 @@ a=candidate:1 1 udp 2122260223 192.168.1.99 61234 typ host\r\n";
         assert_eq!(decode_qr_rgba_bytes(&[240; 64 * 64 * 4], 64, 64), None);
     }
 
+    fn collect_serialized_keys<T: Serialize>(value: &T) -> Vec<String> {
+        use serde::ser::{
+            Error as _, SerializeMap, SerializeSeq, SerializeStruct, SerializeStructVariant,
+            SerializeTuple, SerializeTupleStruct, SerializeTupleVariant, Serializer,
+        };
+        use std::fmt;
+
+        #[derive(Debug)]
+        struct CollectError(String);
+
+        impl fmt::Display for CollectError {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(&self.0)
+            }
+        }
+
+        impl std::error::Error for CollectError {}
+
+        impl serde::ser::Error for CollectError {
+            fn custom<M: fmt::Display>(msg: M) -> Self {
+                Self(msg.to_string())
+            }
+        }
+
+        struct StringKeyCapture(Option<String>);
+
+        impl Serializer for &mut StringKeyCapture {
+            type Ok = ();
+            type Error = CollectError;
+            type SerializeSeq = serde::ser::Impossible<(), CollectError>;
+            type SerializeTuple = serde::ser::Impossible<(), CollectError>;
+            type SerializeTupleStruct = serde::ser::Impossible<(), CollectError>;
+            type SerializeTupleVariant = serde::ser::Impossible<(), CollectError>;
+            type SerializeMap = serde::ser::Impossible<(), CollectError>;
+            type SerializeStruct = serde::ser::Impossible<(), CollectError>;
+            type SerializeStructVariant = serde::ser::Impossible<(), CollectError>;
+
+            fn serialize_bool(self, _v: bool) -> Result<(), CollectError> {
+                Ok(())
+            }
+            fn serialize_i8(self, _v: i8) -> Result<(), CollectError> {
+                Ok(())
+            }
+            fn serialize_i16(self, _v: i16) -> Result<(), CollectError> {
+                Ok(())
+            }
+            fn serialize_i32(self, _v: i32) -> Result<(), CollectError> {
+                Ok(())
+            }
+            fn serialize_i64(self, _v: i64) -> Result<(), CollectError> {
+                Ok(())
+            }
+            fn serialize_u8(self, _v: u8) -> Result<(), CollectError> {
+                Ok(())
+            }
+            fn serialize_u16(self, _v: u16) -> Result<(), CollectError> {
+                Ok(())
+            }
+            fn serialize_u32(self, _v: u32) -> Result<(), CollectError> {
+                Ok(())
+            }
+            fn serialize_u64(self, _v: u64) -> Result<(), CollectError> {
+                Ok(())
+            }
+            fn serialize_f32(self, _v: f32) -> Result<(), CollectError> {
+                Ok(())
+            }
+            fn serialize_f64(self, _v: f64) -> Result<(), CollectError> {
+                Ok(())
+            }
+            fn serialize_char(self, _v: char) -> Result<(), CollectError> {
+                Ok(())
+            }
+            fn serialize_str(self, v: &str) -> Result<(), CollectError> {
+                self.0 = Some(v.to_string());
+                Ok(())
+            }
+            fn serialize_bytes(self, _v: &[u8]) -> Result<(), CollectError> {
+                Ok(())
+            }
+            fn serialize_none(self) -> Result<(), CollectError> {
+                Ok(())
+            }
+            fn serialize_some<V: ?Sized + Serialize>(self, value: &V) -> Result<(), CollectError> {
+                value.serialize(self)
+            }
+            fn serialize_unit(self) -> Result<(), CollectError> {
+                Ok(())
+            }
+            fn serialize_unit_struct(self, _name: &'static str) -> Result<(), CollectError> {
+                Ok(())
+            }
+            fn serialize_unit_variant(
+                self,
+                _name: &'static str,
+                _idx: u32,
+                variant: &'static str,
+            ) -> Result<(), CollectError> {
+                self.0 = Some(variant.to_string());
+                Ok(())
+            }
+            fn serialize_newtype_struct<V: ?Sized + Serialize>(
+                self,
+                _name: &'static str,
+                value: &V,
+            ) -> Result<(), CollectError> {
+                value.serialize(self)
+            }
+            fn serialize_newtype_variant<V: ?Sized + Serialize>(
+                self,
+                _name: &'static str,
+                _idx: u32,
+                _variant: &'static str,
+                _value: &V,
+            ) -> Result<(), CollectError> {
+                Err(CollectError::custom("unsupported map key"))
+            }
+            fn serialize_seq(
+                self,
+                _len: Option<usize>,
+            ) -> Result<Self::SerializeSeq, CollectError> {
+                Err(CollectError::custom("unsupported map key"))
+            }
+            fn serialize_tuple(self, _len: usize) -> Result<Self::SerializeTuple, CollectError> {
+                Err(CollectError::custom("unsupported map key"))
+            }
+            fn serialize_tuple_struct(
+                self,
+                _name: &'static str,
+                _len: usize,
+            ) -> Result<Self::SerializeTupleStruct, CollectError> {
+                Err(CollectError::custom("unsupported map key"))
+            }
+            fn serialize_tuple_variant(
+                self,
+                _name: &'static str,
+                _idx: u32,
+                _variant: &'static str,
+                _len: usize,
+            ) -> Result<Self::SerializeTupleVariant, CollectError> {
+                Err(CollectError::custom("unsupported map key"))
+            }
+            fn serialize_map(
+                self,
+                _len: Option<usize>,
+            ) -> Result<Self::SerializeMap, CollectError> {
+                Err(CollectError::custom("unsupported map key"))
+            }
+            fn serialize_struct(
+                self,
+                _name: &'static str,
+                _len: usize,
+            ) -> Result<Self::SerializeStruct, CollectError> {
+                Err(CollectError::custom("unsupported map key"))
+            }
+            fn serialize_struct_variant(
+                self,
+                _name: &'static str,
+                _idx: u32,
+                _variant: &'static str,
+                _len: usize,
+            ) -> Result<Self::SerializeStructVariant, CollectError> {
+                Err(CollectError::custom("unsupported map key"))
+            }
+        }
+
+        struct KeyCollector {
+            keys: Vec<String>,
+        }
+
+        struct ChildCollector<'a>(&'a mut KeyCollector);
+
+        impl SerializeSeq for ChildCollector<'_> {
+            type Ok = ();
+            type Error = CollectError;
+            fn serialize_element<V: ?Sized + Serialize>(
+                &mut self,
+                value: &V,
+            ) -> Result<(), CollectError> {
+                value.serialize(&mut *self.0)
+            }
+            fn end(self) -> Result<(), CollectError> {
+                Ok(())
+            }
+        }
+
+        impl SerializeTuple for ChildCollector<'_> {
+            type Ok = ();
+            type Error = CollectError;
+            fn serialize_element<V: ?Sized + Serialize>(
+                &mut self,
+                value: &V,
+            ) -> Result<(), CollectError> {
+                value.serialize(&mut *self.0)
+            }
+            fn end(self) -> Result<(), CollectError> {
+                Ok(())
+            }
+        }
+
+        impl SerializeTupleStruct for ChildCollector<'_> {
+            type Ok = ();
+            type Error = CollectError;
+            fn serialize_field<V: ?Sized + Serialize>(
+                &mut self,
+                value: &V,
+            ) -> Result<(), CollectError> {
+                value.serialize(&mut *self.0)
+            }
+            fn end(self) -> Result<(), CollectError> {
+                Ok(())
+            }
+        }
+
+        impl SerializeTupleVariant for ChildCollector<'_> {
+            type Ok = ();
+            type Error = CollectError;
+            fn serialize_field<V: ?Sized + Serialize>(
+                &mut self,
+                value: &V,
+            ) -> Result<(), CollectError> {
+                value.serialize(&mut *self.0)
+            }
+            fn end(self) -> Result<(), CollectError> {
+                Ok(())
+            }
+        }
+
+        impl SerializeMap for ChildCollector<'_> {
+            type Ok = ();
+            type Error = CollectError;
+            fn serialize_key<K: ?Sized + Serialize>(
+                &mut self,
+                key: &K,
+            ) -> Result<(), CollectError> {
+                let mut capture = StringKeyCapture(None);
+                key.serialize(&mut capture)?;
+                if let Some(k) = capture.0 {
+                    self.0.keys.push(k);
+                }
+                Ok(())
+            }
+            fn serialize_value<V: ?Sized + Serialize>(
+                &mut self,
+                value: &V,
+            ) -> Result<(), CollectError> {
+                value.serialize(&mut *self.0)
+            }
+            fn end(self) -> Result<(), CollectError> {
+                Ok(())
+            }
+        }
+
+        impl SerializeStruct for ChildCollector<'_> {
+            type Ok = ();
+            type Error = CollectError;
+            fn serialize_field<V: ?Sized + Serialize>(
+                &mut self,
+                key: &'static str,
+                value: &V,
+            ) -> Result<(), CollectError> {
+                self.0.keys.push(key.to_string());
+                value.serialize(&mut *self.0)
+            }
+            fn end(self) -> Result<(), CollectError> {
+                Ok(())
+            }
+        }
+
+        impl SerializeStructVariant for ChildCollector<'_> {
+            type Ok = ();
+            type Error = CollectError;
+            fn serialize_field<V: ?Sized + Serialize>(
+                &mut self,
+                key: &'static str,
+                value: &V,
+            ) -> Result<(), CollectError> {
+                self.0.keys.push(key.to_string());
+                value.serialize(&mut *self.0)
+            }
+            fn end(self) -> Result<(), CollectError> {
+                Ok(())
+            }
+        }
+
+        impl<'a> Serializer for &'a mut KeyCollector {
+            type Ok = ();
+            type Error = CollectError;
+            type SerializeSeq = ChildCollector<'a>;
+            type SerializeTuple = ChildCollector<'a>;
+            type SerializeTupleStruct = ChildCollector<'a>;
+            type SerializeTupleVariant = ChildCollector<'a>;
+            type SerializeMap = ChildCollector<'a>;
+            type SerializeStruct = ChildCollector<'a>;
+            type SerializeStructVariant = ChildCollector<'a>;
+
+            fn serialize_bool(self, _v: bool) -> Result<(), CollectError> {
+                Ok(())
+            }
+            fn serialize_i8(self, _v: i8) -> Result<(), CollectError> {
+                Ok(())
+            }
+            fn serialize_i16(self, _v: i16) -> Result<(), CollectError> {
+                Ok(())
+            }
+            fn serialize_i32(self, _v: i32) -> Result<(), CollectError> {
+                Ok(())
+            }
+            fn serialize_i64(self, _v: i64) -> Result<(), CollectError> {
+                Ok(())
+            }
+            fn serialize_u8(self, _v: u8) -> Result<(), CollectError> {
+                Ok(())
+            }
+            fn serialize_u16(self, _v: u16) -> Result<(), CollectError> {
+                Ok(())
+            }
+            fn serialize_u32(self, _v: u32) -> Result<(), CollectError> {
+                Ok(())
+            }
+            fn serialize_u64(self, _v: u64) -> Result<(), CollectError> {
+                Ok(())
+            }
+            fn serialize_f32(self, _v: f32) -> Result<(), CollectError> {
+                Ok(())
+            }
+            fn serialize_f64(self, _v: f64) -> Result<(), CollectError> {
+                Ok(())
+            }
+            fn serialize_char(self, _v: char) -> Result<(), CollectError> {
+                Ok(())
+            }
+            fn serialize_str(self, _v: &str) -> Result<(), CollectError> {
+                Ok(())
+            }
+            fn serialize_bytes(self, _v: &[u8]) -> Result<(), CollectError> {
+                Ok(())
+            }
+            fn serialize_none(self) -> Result<(), CollectError> {
+                Ok(())
+            }
+            fn serialize_some<V: ?Sized + Serialize>(self, value: &V) -> Result<(), CollectError> {
+                value.serialize(self)
+            }
+            fn serialize_unit(self) -> Result<(), CollectError> {
+                Ok(())
+            }
+            fn serialize_unit_struct(self, _name: &'static str) -> Result<(), CollectError> {
+                Ok(())
+            }
+            fn serialize_unit_variant(
+                self,
+                _name: &'static str,
+                _idx: u32,
+                _variant: &'static str,
+            ) -> Result<(), CollectError> {
+                Ok(())
+            }
+            fn serialize_newtype_struct<V: ?Sized + Serialize>(
+                self,
+                _name: &'static str,
+                value: &V,
+            ) -> Result<(), CollectError> {
+                value.serialize(self)
+            }
+            fn serialize_newtype_variant<V: ?Sized + Serialize>(
+                self,
+                _name: &'static str,
+                _idx: u32,
+                _variant: &'static str,
+                value: &V,
+            ) -> Result<(), CollectError> {
+                value.serialize(self)
+            }
+            fn serialize_seq(
+                self,
+                _len: Option<usize>,
+            ) -> Result<Self::SerializeSeq, CollectError> {
+                Ok(ChildCollector(self))
+            }
+            fn serialize_tuple(self, _len: usize) -> Result<Self::SerializeTuple, CollectError> {
+                Ok(ChildCollector(self))
+            }
+            fn serialize_tuple_struct(
+                self,
+                _name: &'static str,
+                _len: usize,
+            ) -> Result<Self::SerializeTupleStruct, CollectError> {
+                Ok(ChildCollector(self))
+            }
+            fn serialize_tuple_variant(
+                self,
+                _name: &'static str,
+                _idx: u32,
+                _variant: &'static str,
+                _len: usize,
+            ) -> Result<Self::SerializeTupleVariant, CollectError> {
+                Ok(ChildCollector(self))
+            }
+            fn serialize_map(
+                self,
+                _len: Option<usize>,
+            ) -> Result<Self::SerializeMap, CollectError> {
+                Ok(ChildCollector(self))
+            }
+            fn serialize_struct(
+                self,
+                _name: &'static str,
+                _len: usize,
+            ) -> Result<Self::SerializeStruct, CollectError> {
+                Ok(ChildCollector(self))
+            }
+            fn serialize_struct_variant(
+                self,
+                _name: &'static str,
+                _idx: u32,
+                _variant: &'static str,
+                _len: usize,
+            ) -> Result<Self::SerializeStructVariant, CollectError> {
+                Ok(ChildCollector(self))
+            }
+        }
+
+        let mut collector = KeyCollector { keys: Vec::new() };
+        value
+            .serialize(&mut collector)
+            .expect("serialize test JsAppEvent");
+        collector.keys
+    }
+
     #[test]
     fn js_app_event_serializes_audio_routing_and_signal_in_camel_case() {
+        let welcome_ev = JsAppEvent::WelcomeReceived {
+            assigned_peer_id: 1,
+            permissions: 0x2c,
+            transport: JsTransportState {
+                revision: 2,
+                is_playing: true,
+                bpm: 120.0,
+                anchor_host_time_us: 1_000.0,
+                anchor_beat: 4.0,
+                quantum: 4,
+            },
+        };
+        let welcome_keys = collect_serialized_keys(&welcome_ev);
+        for required in ["type", "assignedPeerId", "permissions", "transport"] {
+            assert!(
+                welcome_keys.iter().any(|k| k == required),
+                "missing `{required}` in {welcome_keys:?}"
+            );
+        }
+
+        let peer_left_ev = JsAppEvent::PeerLeft {
+            peer_id: 1,
+            reason: JsDisconnectReason::Kicked {
+                reason: "timeout".to_string(),
+            },
+        };
+        let peer_left_keys = collect_serialized_keys(&peer_left_ev);
+        for required in ["peerId", "reason"] {
+            assert!(
+                peer_left_keys.iter().any(|k| k == required),
+                "missing `{required}` in {peer_left_keys:?}"
+            );
+        }
+
+        let perms_ev = JsAppEvent::PermissionsChanged {
+            peer_id: 1,
+            permissions: 0x2c,
+        };
+        let perms_keys = collect_serialized_keys(&perms_ev);
+        for required in ["peerId", "permissions"] {
+            assert!(
+                perms_keys.iter().any(|k| k == required),
+                "missing `{required}` in {perms_keys:?}"
+            );
+        }
+
         let routing_ev = JsAppEvent::from(AppEvent::AudioRoutingChanged(AudioRoutingState {
             enabled: true,
             mixer_peer_id: Some(2),
         }));
-        match routing_ev {
-            JsAppEvent::AudioRoutingChanged { routing } => {
-                assert!(routing.enabled);
-                assert_eq!(routing.mixer_peer_id, Some(2));
-            }
-            other => panic!("unexpected variant: {other:?}"),
+        let routing_keys = collect_serialized_keys(&routing_ev);
+        for required in ["routing", "enabled", "mixerPeerId"] {
+            assert!(
+                routing_keys.iter().any(|k| k == required),
+                "missing `{required}` in {routing_keys:?}"
+            );
         }
 
         let ice_ev = JsAppEvent::from(AppEvent::AudioSignalReceived {
@@ -1469,19 +1961,106 @@ a=candidate:1 1 udp 2122260223 192.168.1.99 61234 typ host\r\n";
                 sdp_mline_index: Some(0),
             },
         });
-        match ice_ev {
-            JsAppEvent::AudioSignalReceived { sender, signal } => {
-                assert_eq!(sender, 3);
-                assert_eq!(
-                    signal,
-                    JsAudioSignalKind::IceCandidate {
-                        candidate: "candidate:1 1 udp 1 127.0.0.1 9 typ host".to_string(),
-                        sdp_mid: Some("0".to_string()),
-                        sdp_mline_index: Some(0),
-                    }
-                );
-            }
-            other => panic!("unexpected variant: {other:?}"),
+        let ice_keys = collect_serialized_keys(&ice_ev);
+        for required in [
+            "sender",
+            "signal",
+            "kind",
+            "candidate",
+            "sdpMid",
+            "sdpMlineIndex",
+        ] {
+            assert!(
+                ice_keys.iter().any(|k| k == required),
+                "missing `{required}` in {ice_keys:?}"
+            );
         }
+
+        let midi_note_ev = JsAppEvent::MidiReceived {
+            event: JsMidiEvent::Note {
+                sender: 0,
+                scheduled_local_time_us: 500.0,
+                channel: 0,
+                note: 60,
+                velocity: 100,
+                is_on: true,
+            },
+        };
+        let midi_note_keys = collect_serialized_keys(&midi_note_ev);
+        for required in ["scheduledLocalTimeUs", "isOn"] {
+            assert!(
+                midi_note_keys.iter().any(|k| k == required),
+                "missing `{required}` in {midi_note_keys:?}"
+            );
+        }
+
+        let midi_cc_ev = JsAppEvent::MidiReceived {
+            event: JsMidiEvent::ControlChange {
+                sender: 0,
+                scheduled_local_time_us: 500.0,
+                channel: 0,
+                cc: 74,
+                value: 64,
+                is_14bit: false,
+            },
+        };
+        let midi_cc_keys = collect_serialized_keys(&midi_cc_ev);
+        for required in ["scheduledLocalTimeUs", "is14bit"] {
+            assert!(
+                midi_cc_keys.iter().any(|k| k == required),
+                "missing `{required}` in {midi_cc_keys:?}"
+            );
+        }
+
+        let pattern_ev = JsAppEvent::PatternReceived {
+            sender: 1,
+            app_type: "jam909".to_string(),
+            schema_version: "1.0".to_string(),
+            apply_at_beat: Some(8.0),
+            payload: vec![1, 2, 3],
+        };
+        let pattern_keys = collect_serialized_keys(&pattern_ev);
+        for required in [
+            "sender",
+            "appType",
+            "schemaVersion",
+            "applyAtBeat",
+            "payload",
+        ] {
+            assert!(
+                pattern_keys.iter().any(|k| k == required),
+                "missing `{required}` in {pattern_keys:?}"
+            );
+        }
+
+        let err_ev = JsAppEvent::ProtocolError {
+            peer_id: 1,
+            code: "permissionDenied".to_string(),
+            detail: "denied".to_string(),
+        };
+        let err_keys = collect_serialized_keys(&err_ev);
+        for required in ["peerId", "code", "detail"] {
+            assert!(
+                err_keys.iter().any(|k| k == required),
+                "missing `{required}` in {err_keys:?}"
+            );
+        }
+
+        let all_keys = [
+            welcome_keys,
+            peer_left_keys,
+            perms_keys,
+            routing_keys,
+            ice_keys,
+            midi_note_keys,
+            midi_cc_keys,
+            pattern_keys,
+            err_keys,
+        ]
+        .concat();
+        assert!(
+            all_keys.iter().all(|k| !k.contains('_')),
+            "found non-camelCase serialized key containing `_`: {all_keys:?}"
+        );
     }
 }

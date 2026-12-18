@@ -27,8 +27,13 @@ export function fmRatioFromNorm(norm) {
 export class DemoSynthEngine {
   constructor() {
     this.ctx = null;
+    this.synthBus = null;
     this.master = null;
+    this.localGain = null;
+    this.streamDestination = null;
     this.muted = false;
+    this.streamingActive = false;
+    this.routedThroughMixer = false;
     this.cutoffNorm = 0.45;
     this.resonanceNorm = 0.55;
     this.decayNorm = 0.35;
@@ -43,9 +48,14 @@ export class DemoSynthEngine {
         return null;
       }
       this.ctx = new AudioCtx();
-      this.master = this.ctx.createGain();
-      this.master.gain.value = this.muted ? 0 : 0.35;
-      this.master.connect(this.ctx.destination);
+      this.synthBus = this.ctx.createGain();
+      this.synthBus.gain.value = 0.35;
+      this.master = this.synthBus;
+
+      this.localGain = this.ctx.createGain();
+      this.localGain.gain.value = this.localGainTarget();
+      this.synthBus.connect(this.localGain);
+      this.localGain.connect(this.ctx.destination);
     }
     if (this.ctx.state === 'suspended') {
       void this.ctx.resume();
@@ -53,11 +63,52 @@ export class DemoSynthEngine {
     return this.ctx;
   }
 
+  localGainTarget() {
+    return !this.muted && !this.routedThroughMixer ? 1 : 0;
+  }
+
+  applyLocalGain() {
+    if (!this.localGain || !this.ctx) {
+      return;
+    }
+    const target = this.localGainTarget();
+    if (typeof this.localGain.gain.setTargetAtTime === 'function') {
+      this.localGain.gain.setTargetAtTime(target, this.ctx.currentTime, 0.01);
+    } else {
+      this.localGain.gain.value = target;
+    }
+  }
+
   setMuted(muted) {
     this.muted = Boolean(muted);
-    if (this.master && this.ctx) {
-      this.master.gain.setTargetAtTime(this.muted ? 0 : 0.35, this.ctx.currentTime, 0.01);
+    this.applyLocalGain();
+  }
+
+  setStreamingActive(active) {
+    this.streamingActive = Boolean(active);
+  }
+
+  setRoutedThroughMixer(routed) {
+    this.routedThroughMixer = Boolean(routed);
+    this.applyLocalGain();
+  }
+
+  getLocalMonitorBus() {
+    const ctx = this.ensureContext();
+    return ctx ? (this.synthBus || this.master) : null;
+  }
+
+  getOutputMediaStream() {
+    const ctx = this.ensureContext();
+    const bus = this.synthBus || this.master;
+    if (!ctx || !bus) {
+      return null;
     }
+    if (!this.streamDestination && typeof ctx.createMediaStreamDestination === 'function') {
+      this.streamDestination = ctx.createMediaStreamDestination();
+      bus.connect(this.streamDestination);
+    }
+    return this.streamDestination?.stream ?? null;
   }
 
   applyMidiCC(cc, value, is14bit = false) {
@@ -128,7 +179,8 @@ export class DemoSynthEngine {
       return;
     }
     const ctx = this.ensureContext();
-    if (!ctx || !this.master || this.muted) {
+    const bus = this.synthBus || this.master;
+    if (!ctx || !bus || (this.muted && !this.streamingActive && !this.routedThroughMixer)) {
       return;
     }
     const startTime = ctx.currentTime + Math.max(0, whenOffsetSec);

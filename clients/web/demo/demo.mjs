@@ -1,3 +1,4 @@
+import { AudioMixerEngine, VU_SEGMENT_COUNT, vuSegmentState } from './mixer.mjs';
 import { RemoteCcController } from './controller.mjs';
 import {
   APP_PROFILES,
@@ -12,6 +13,7 @@ import { DemoSynthEngine } from './synth.mjs';
 import { MusicVisualizerEngine } from './visualizer.mjs';
 
 const synth = new DemoSynthEngine();
+const mixerEngine = new AudioMixerEngine();
 const remoteController = new RemoteCcController();
 const visualizer = new MusicVisualizerEngine();
 
@@ -24,6 +26,12 @@ let pendingInvitePeerId = null;
 let localPermissions = DEMO_PERMISSIONS.NONE;
 let assignedPeerId = null;
 let peers = [];
+let audioRouting = { enabled: false, mixerPeerId: null };
+let hostSelectedMixerPeerId = 0;
+let activeAudioStreamTarget = null;
+let pendingAudioStreamTarget = null;
+const mixerStripDom = new Map();
+let masterVuSegments = [];
 let transport = {
   revision: 0,
   isPlaying: false,
@@ -44,6 +52,7 @@ const statusDot = $('status-dot');
 const statusText = $('status-text');
 const versionBadge = $('version-badge');
 const syncBadge = $('sync-badge');
+const audioStreamBadge = $('audio-stream-badge');
 const roleBadge = $('role-badge');
 const transportStateBadge = $('transport-state-badge');
 const wasmMissingBanner = $('wasm-missing-banner');
@@ -55,6 +64,15 @@ const workspacePanelTitle = $('workspace-panel-title');
 const instrumentPanel = $('instrument-panel');
 const controllerPanel = $('controller-panel');
 const visualizerPanel = $('visualizer-panel');
+const audioRoutingEnabledToggle = $('audio-routing-enabled-toggle');
+const audioMixerSelect = $('audio-mixer-select');
+const audioMixerPanel = $('audio-mixer-panel');
+const mixerRoleBadge = $('mixer-role-badge');
+const mixerStripsContainer = $('mixer-strips-container');
+const mixerMasterMuteBtn = $('mixer-master-mute-btn');
+const mixerMasterFader = $('mixer-master-fader');
+const mixerMasterVu = $('mixer-master-vu');
+const mixerMasterDb = $('mixer-master-db');
 const stepsGrid = $('steps-grid');
 const padsGrid = $('pads-grid');
 const localCcContainer = $('local-cc-container');
@@ -182,6 +200,389 @@ function canSendCc() {
   return (
     role === 'host' || (role === 'guest' && (localPermissions & DEMO_PERMISSIONS.CAN_SEND_CC) !== 0)
   );
+}
+
+function createVuSegments(meterEl, count = VU_SEGMENT_COUNT) {
+  const segEls = [];
+  if (!meterEl) {
+    return segEls;
+  }
+  const dummyState = vuSegmentState(0, 0, count);
+  for (const seg of dummyState) {
+    const el = document.createElement('div');
+    el.className = `vu-seg zone-${seg.zone}`;
+    segEls.push(el);
+  }
+  meterEl.replaceChildren(...segEls);
+  return segEls;
+}
+
+function paintVuMeter(meterEl, segEls, rmsNorm, peakHoldNorm) {
+  if (!meterEl || segEls.length === 0) {
+    return;
+  }
+  const states = vuSegmentState(rmsNorm, peakHoldNorm, segEls.length);
+  for (let i = 0; i < states.length; i += 1) {
+    const st = states[i];
+    segEls[i].classList.toggle('lit', st.lit);
+    segEls[i].classList.toggle('peak', st.peakHold);
+  }
+  meterEl.dataset.rmsNorm = rmsNorm.toFixed(3);
+  meterEl.dataset.peakNorm = peakHoldNorm.toFixed(3);
+}
+
+function isLocalMixer() {
+  return Boolean(
+    connector &&
+      role !== 'idle' &&
+      assignedPeerId !== null &&
+      audioRouting.enabled &&
+      audioRouting.mixerPeerId === assignedPeerId,
+  );
+}
+
+function peerLabelById(peerId) {
+  const match = peers.find((p) => p.peerId === peerId);
+  if (match) {
+    return match.displayName;
+  }
+  if (peerId === 0) {
+    return $('display-name-input').value.trim() || 'Host';
+  }
+  return `Peer #${peerId}`;
+}
+
+function renderHostAudioControls() {
+  if (!audioMixerSelect || !audioRoutingEnabledToggle) {
+    return;
+  }
+  const hostName = peerLabelById(0);
+  const guestPeers = peers.filter((p) => p.peerId !== 0);
+
+  if (
+    hostSelectedMixerPeerId !== 0 &&
+    !guestPeers.some((p) => p.peerId === hostSelectedMixerPeerId)
+  ) {
+    hostSelectedMixerPeerId = 0;
+  }
+
+  const options = [];
+  const hostOpt = document.createElement('option');
+  hostOpt.value = '0';
+  hostOpt.textContent = `Host (Self · ${hostName})`;
+  options.push(hostOpt);
+
+  for (const peer of guestPeers) {
+    const opt = document.createElement('option');
+    opt.value = String(peer.peerId);
+    opt.textContent = `Guest #${peer.peerId} · ${peer.displayName} [${peer.appType}]`;
+    options.push(opt);
+  }
+
+  audioMixerSelect.replaceChildren(...options);
+  const selectedId =
+    audioRouting.enabled && audioRouting.mixerPeerId != null
+      ? audioRouting.mixerPeerId
+      : hostSelectedMixerPeerId;
+  audioMixerSelect.value = String(selectedId);
+  audioRoutingEnabledToggle.checked = Boolean(audioRouting.enabled);
+}
+
+function syncAudioUiBadges() {
+  const muteBtn = $('mute-btn');
+  if (muteBtn) {
+    if (synth.muted) {
+      muteBtn.textContent =
+        activeAudioStreamTarget !== null ? 'Local: MUTED (Streaming)' : 'Audio: MUTED';
+    } else {
+      muteBtn.textContent = 'Audio: ON';
+    }
+  }
+  if (!audioStreamBadge) {
+    return;
+  }
+  if (!connector || role === 'idle') {
+    audioStreamBadge.hidden = true;
+    return;
+  }
+  if (isLocalMixer()) {
+    audioStreamBadge.hidden = false;
+    audioStreamBadge.className = 'badge mixer-badge';
+    audioStreamBadge.textContent = 'Mixer Role Active';
+    return;
+  }
+  if (audioRouting.enabled && audioRouting.mixerPeerId != null) {
+    const mixerName = peerLabelById(audioRouting.mixerPeerId);
+    audioStreamBadge.hidden = false;
+    audioStreamBadge.className = 'badge';
+    if (activeAudioStreamTarget === audioRouting.mixerPeerId) {
+      audioStreamBadge.textContent = `Streaming Audio -> ${mixerName}`;
+    } else if (currentProfile().mode !== 'instrument') {
+      audioStreamBadge.textContent = `Mixer: ${mixerName} (No Synth)`;
+    } else if (role === 'guest' && (localPermissions & DEMO_PERMISSIONS.CAN_STREAM_AUDIO) === 0) {
+      audioStreamBadge.textContent = `Mixer: ${mixerName} (Await Audio Perm)`;
+    } else {
+      audioStreamBadge.textContent = `Connecting Audio -> ${mixerName}`;
+    }
+    return;
+  }
+  audioStreamBadge.hidden = true;
+}
+
+function renderMixerConsole() {
+  if (!audioMixerPanel || !mixerStripsContainer) {
+    return;
+  }
+  if (!isLocalMixer()) {
+    audioMixerPanel.hidden = true;
+    mixerStripDom.clear();
+    mixerStripsContainer.replaceChildren();
+    return;
+  }
+
+  audioMixerPanel.hidden = false;
+  const channels = mixerEngine.getChannelStates();
+  const master = mixerEngine.getMasterState();
+
+  mixerRoleBadge.textContent = `MIXER · ${channels.length} stream${channels.length === 1 ? '' : 's'}`;
+  mixerMasterMuteBtn.classList.toggle('mute-active', master.muted);
+  mixerMasterMuteBtn.setAttribute('aria-pressed', String(master.muted));
+  mixerMasterFader.value = String(master.faderNorm);
+  mixerMasterDb.textContent = master.dbText;
+
+  mixerStripDom.clear();
+  if (channels.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'mixer-empty';
+    empty.textContent =
+      'Mixer active — waiting for audio streams (grant CAN_STREAM_AUDIO to guests or enable an instrument).';
+    mixerStripsContainer.replaceChildren(empty);
+    return;
+  }
+
+  // Build channel strips using DOM text nodes only (never innerHTML).
+  const nodes = channels.map((ch) => {
+    const strip = document.createElement('div');
+    strip.className = 'mixer-strip';
+    strip.dataset.channelId = ch.id;
+
+    const tag = document.createElement('span');
+    tag.className = 'mixer-strip-tag';
+    tag.textContent = ch.isLocal ? `LOCAL · ${ch.appType}` : `CH #${ch.peerId} · ${ch.appType}`;
+
+    const name = document.createElement('div');
+    name.className = 'mixer-strip-name';
+    name.textContent = ch.label;
+
+    const btnRow = document.createElement('div');
+    btnRow.className = 'mixer-btn-row';
+
+    const muteBtn = document.createElement('button');
+    muteBtn.type = 'button';
+    muteBtn.className = `mixer-mini-btn${ch.muted ? ' mute-active' : ''}`;
+    muteBtn.textContent = 'M';
+    muteBtn.title = 'Mute Channel';
+    muteBtn.setAttribute('aria-pressed', String(ch.muted));
+
+    const soloBtn = document.createElement('button');
+    soloBtn.type = 'button';
+    soloBtn.className = `mixer-mini-btn${ch.solo ? ' solo-active' : ''}`;
+    soloBtn.textContent = 'S';
+    soloBtn.title = 'Solo Channel';
+    soloBtn.setAttribute('aria-pressed', String(ch.solo));
+
+    btnRow.appendChild(muteBtn);
+    btnRow.appendChild(soloBtn);
+
+    const bay = document.createElement('div');
+    bay.className = 'mixer-fader-bay';
+
+    const scale = document.createElement('div');
+    scale.className = 'mixer-scale';
+    scale.setAttribute('aria-hidden', 'true');
+    for (const mark of ['+6', '0', '-12', '-24', '-∞']) {
+      const span = document.createElement('span');
+      span.textContent = mark;
+      scale.appendChild(span);
+    }
+
+    const faderWrap = document.createElement('div');
+    faderWrap.className = 'mixer-fader-wrap';
+    const faderEl = document.createElement('input');
+    faderEl.type = 'range';
+    faderEl.className = 'mixer-vslider';
+    faderEl.min = '0';
+    faderEl.max = '1';
+    faderEl.step = '0.01';
+    faderEl.value = String(ch.faderNorm);
+    faderEl.setAttribute('aria-label', `${ch.label} Level`);
+    faderWrap.appendChild(faderEl);
+
+    const meterEl = document.createElement('div');
+    meterEl.className = 'mixer-vu-meter';
+    meterEl.dataset.rmsNorm = ch.rmsNorm.toFixed(3);
+    meterEl.dataset.peakNorm = ch.peakHoldNorm.toFixed(3);
+    const segEls = createVuSegments(meterEl);
+
+    bay.appendChild(scale);
+    bay.appendChild(faderWrap);
+    bay.appendChild(meterEl);
+
+    const dbEl = document.createElement('div');
+    dbEl.className = 'mixer-db-readout';
+    dbEl.textContent = ch.dbText;
+
+    faderEl.addEventListener('input', (ev) => {
+      mixerEngine.setChannelFader(ch.id, Number(ev.target.value));
+      const updated = mixerEngine.getChannelStates().find((s) => s.id === ch.id);
+      if (updated) {
+        dbEl.textContent = updated.dbText;
+      }
+    });
+
+    muteBtn.addEventListener('click', () => {
+      mixerEngine.setChannelMute(ch.id, !muteBtn.classList.contains('mute-active'));
+      renderMixerConsole();
+    });
+
+    soloBtn.addEventListener('click', () => {
+      mixerEngine.setChannelSolo(ch.id, !soloBtn.classList.contains('solo-active'));
+      renderMixerConsole();
+    });
+
+    strip.appendChild(tag);
+    strip.appendChild(name);
+    strip.appendChild(btnRow);
+    strip.appendChild(bay);
+    strip.appendChild(dbEl);
+
+    mixerStripDom.set(ch.id, {
+      meterEl,
+      segEls,
+      dbEl,
+      faderEl,
+      muteBtn,
+      soloBtn,
+    });
+    return strip;
+  });
+
+  mixerStripsContainer.replaceChildren(...nodes);
+}
+
+function syncMixerRoleAndSources() {
+  if (isLocalMixer()) {
+    mixerEngine.adoptAudioContext(synth.ensureContext());
+    if (currentProfile().mode === 'instrument') {
+      const bus = synth.getLocalMonitorBus();
+      const localName = `${$('display-name-input').value.trim() || 'Self'} (You)`;
+      mixerEngine.setLocalSource(bus, {
+        peerId: assignedPeerId,
+        label: localName,
+        appType: currentProfile().appType,
+      });
+      synth.setRoutedThroughMixer(true);
+    } else {
+      mixerEngine.removeLocalSource();
+      synth.setRoutedThroughMixer(false);
+    }
+    for (const peer of peers) {
+      mixerEngine.updateChannelMeta(`peer:${peer.peerId}`, {
+        label: peer.displayName,
+        appType: peer.appType,
+        peerId: peer.peerId,
+      });
+    }
+    renderMixerConsole();
+  } else {
+    synth.setRoutedThroughMixer(false);
+    if (mixerEngine.channels.size > 0 || (audioMixerPanel && !audioMixerPanel.hidden)) {
+      mixerEngine.destroy();
+      renderMixerConsole();
+    }
+  }
+}
+
+async function syncOutboundAudioStream() {
+  const canStreamOutbound =
+    Boolean(connector) &&
+    role !== 'idle' &&
+    assignedPeerId !== null &&
+    audioRouting.enabled &&
+    audioRouting.mixerPeerId != null &&
+    audioRouting.mixerPeerId !== assignedPeerId &&
+    currentProfile().mode === 'instrument' &&
+    (role === 'host' || (localPermissions & DEMO_PERMISSIONS.CAN_STREAM_AUDIO) !== 0);
+
+  const target = audioRouting.mixerPeerId;
+
+  if (!canStreamOutbound) {
+    if (
+      activeAudioStreamTarget !== null &&
+      audioRouting.enabled &&
+      audioRouting.mixerPeerId === activeAudioStreamTarget
+    ) {
+      try {
+        connector?.stopAudioStream?.(activeAudioStreamTarget);
+      } catch {
+        // Ignore teardown errors.
+      }
+    }
+    activeAudioStreamTarget = null;
+    pendingAudioStreamTarget = null;
+    synth.setStreamingActive(false);
+    syncAudioUiBadges();
+    return;
+  }
+
+  if (activeAudioStreamTarget !== null && activeAudioStreamTarget !== target) {
+    activeAudioStreamTarget = null;
+  }
+
+  if (activeAudioStreamTarget === target || pendingAudioStreamTarget === target) {
+    syncAudioUiBadges();
+    return;
+  }
+
+  pendingAudioStreamTarget = target;
+  synth.setStreamingActive(true);
+  syncAudioUiBadges();
+
+  const stream = synth.getOutputMediaStream();
+  if (!stream || typeof connector.startAudioStream !== 'function') {
+    pendingAudioStreamTarget = null;
+    syncAudioUiBadges();
+    return;
+  }
+
+  try {
+    await connector.startAudioStream(stream, target);
+    const stillValid =
+      Boolean(connector) &&
+      role !== 'idle' &&
+      audioRouting.enabled &&
+      audioRouting.mixerPeerId === target &&
+      assignedPeerId !== target &&
+      currentProfile().mode === 'instrument' &&
+      (role === 'host' || (localPermissions & DEMO_PERMISSIONS.CAN_STREAM_AUDIO) !== 0);
+
+    if (pendingAudioStreamTarget === target && stillValid) {
+      activeAudioStreamTarget = target;
+    } else {
+      try {
+        connector?.stopAudioStream?.(target);
+      } catch {
+        // Ignore teardown errors.
+      }
+    }
+  } catch (err) {
+    appendLog(`Outbound audio stream notice: ${String(err)}`, 'error');
+  } finally {
+    if (pendingAudioStreamTarget === target) {
+      pendingAudioStreamTarget = null;
+    }
+    syncAudioUiBadges();
+  }
 }
 
 function updateControlsUI() {
@@ -479,13 +880,25 @@ function renderRoster() {
     top.className = 'row';
     top.style.justifyContent = 'space-between';
 
+    const leftGroup = document.createElement('div');
+    leftGroup.className = 'row';
+
     const info = document.createElement('span');
     const rttMs = Math.round((peer.rttUs ?? 0) / 1000);
     const tag = peer.peerId === 0 ? 'HOST' : `GUEST #${peer.peerId}`;
     const ccCount = Array.isArray(peer.supportedCc) ? peer.supportedCc.length : 0;
     const ccNote = ccCount > 0 ? ` · ${ccCount} CC` : '';
     info.textContent = `${peer.displayName} [${peer.appType}] · ${tag} · ${rttMs} ms${ccNote}`;
-    top.appendChild(info);
+    leftGroup.appendChild(info);
+
+    if (audioRouting.enabled && audioRouting.mixerPeerId === peer.peerId) {
+      const mixerBadge = document.createElement('span');
+      mixerBadge.className = 'badge mixer-badge';
+      mixerBadge.textContent = 'MIXER';
+      leftGroup.appendChild(mixerBadge);
+    }
+
+    top.appendChild(leftGroup);
 
     if (role === 'host' && peer.peerId !== 0) {
       const kickBtn = document.createElement('button');
@@ -511,6 +924,7 @@ function renderRoster() {
         ['MIDI CC', DEMO_PERMISSIONS.CAN_SEND_CC],
         ['Notes', DEMO_PERMISSIONS.CAN_SEND_NOTES],
         ['Pattern', DEMO_PERMISSIONS.CAN_SEND_PATTERN],
+        ['Audio', DEMO_PERMISSIONS.CAN_STREAM_AUDIO],
       ];
 
       for (const [labelText, bit] of flags) {
@@ -545,10 +959,14 @@ function handleAppEvent(event) {
       assignedPeerId = event.assignedPeerId;
       localPermissions = event.permissions;
       transport = event.transport;
+      audioRouting = connector?.getAudioRouting?.() ?? { enabled: false, mixerPeerId: null };
       statusDot.className = 'status-dot online';
       statusText.textContent = `Connected as Guest #${assignedPeerId}`;
       $('guest-qr-wrap').hidden = true;
       appendLog(`Welcome received (Guest #${assignedPeerId}, BPM ${transport.bpm})`, 'highlight');
+      syncMixerRoleAndSources();
+      void syncOutboundAudioStream();
+      syncAudioUiBadges();
       updateControlsUI();
       break;
     case 'peerJoined':
@@ -565,8 +983,11 @@ function handleAppEvent(event) {
     case 'rosterUpdated':
       peers = event.peers;
       remoteController.updateRoster(peers, assignedPeerId);
+      renderHostAudioControls();
       renderRoster();
       renderRemoteControllerPanel();
+      syncMixerRoleAndSources();
+      syncAudioUiBadges();
       break;
     case 'transportChanged':
       transport = event.transport;
@@ -591,10 +1012,47 @@ function handleAppEvent(event) {
       );
       renderRoster();
       renderRemoteControllerPanel();
+      if (assignedPeerId === event.peerId) {
+        void syncOutboundAudioStream();
+        syncAudioUiBadges();
+      }
       updateControlsUI();
       appendLog(
         `Permissions updated for peer #${event.peerId} (mask 0x${event.permissions.toString(16)})`,
       );
+      break;
+    case 'audioRoutingChanged':
+      audioRouting = event.routing ?? { enabled: false, mixerPeerId: null };
+      if (role === 'host' && audioRouting.mixerPeerId != null) {
+        hostSelectedMixerPeerId = audioRouting.mixerPeerId;
+      }
+      if (
+        activeAudioStreamTarget !== null &&
+        (!audioRouting.enabled || audioRouting.mixerPeerId !== activeAudioStreamTarget)
+      ) {
+        activeAudioStreamTarget = null;
+        pendingAudioStreamTarget = null;
+      }
+      renderHostAudioControls();
+      renderRoster();
+      syncMixerRoleAndSources();
+      void syncOutboundAudioStream();
+      syncAudioUiBadges();
+      appendLog(
+        audioRouting.enabled
+          ? `Audio streaming enabled -> Mixer #${audioRouting.mixerPeerId}`
+          : 'Audio streaming disabled',
+        'highlight',
+      );
+      break;
+    case 'audioSignalReceived':
+      if (event.signal?.kind === 'stop' && event.sender === activeAudioStreamTarget) {
+        activeAudioStreamTarget = null;
+        syncAudioUiBadges();
+      }
+      if (event.signal?.kind && event.signal.kind !== 'iceCandidate') {
+        appendLog(`Audio signal (${event.signal.kind}) from #${event.sender}`);
+      }
       break;
     case 'syncQualityChanged': {
       const rttMs = (event.quality.rttUs / 1000).toFixed(1);
@@ -658,9 +1116,37 @@ function handleAppEvent(event) {
   }
 }
 
+function handleRemoteAudioEvent(event) {
+  if (event.type === 'added') {
+    if (!isLocalMixer()) {
+      return;
+    }
+    const peerInfo = peers.find((p) => p.peerId === event.peerId);
+    mixerEngine.adoptAudioContext(synth.ensureContext());
+    mixerEngine.addRemoteStream(event.peerId, event.stream, {
+      label: peerInfo?.displayName || `Peer #${event.peerId}`,
+      appType: peerInfo?.appType || 'audio',
+    });
+    renderMixerConsole();
+    appendLog(`Mixer connected audio stream from Peer #${event.peerId}`, 'highlight');
+  } else if (event.type === 'removed') {
+    mixerEngine.removeRemoteStream(event.peerId);
+    renderMixerConsole();
+    appendLog(`Mixer removed audio stream from Peer #${event.peerId}`);
+  }
+}
+
 function disconnectSession() {
   stopQrScanner();
+  synth.setStreamingActive(false);
+  synth.setRoutedThroughMixer(false);
+  mixerEngine.destroy();
   if (connector) {
+    try {
+      connector.stopAudioStream?.();
+    } catch {
+      // Ignore cleanup errors.
+    }
     try {
       connector.disconnect();
       connector.free?.();
@@ -673,6 +1159,10 @@ function disconnectSession() {
   assignedPeerId = null;
   pendingInvitePeerId = null;
   localPermissions = DEMO_PERMISSIONS.NONE;
+  audioRouting = { enabled: false, mixerPeerId: null };
+  hostSelectedMixerPeerId = 0;
+  activeAudioStreamTarget = null;
+  pendingAudioStreamTarget = null;
   peers = [];
   remoteController.updateRoster([], null);
   lastTriggeredTotalStep = -1;
@@ -682,9 +1172,12 @@ function disconnectSession() {
   syncBadge.textContent = 'Sync: --';
   $('host-qr-wrap').hidden = true;
   $('guest-qr-wrap').hidden = true;
+  renderHostAudioControls();
+  renderMixerConsole();
   renderRoster();
   renderRemoteControllerPanel();
   renderStepsGrid();
+  syncAudioUiBadges();
   updateControlsUI();
 }
 
@@ -713,6 +1206,7 @@ function startHost() {
       defaultGuestPermissions: DEMO_PERMISSIONS.DEFAULT_GUEST,
     });
     connector.setEventCallback(handleAppEvent);
+    connector.setRemoteAudioCallback?.(handleRemoteAudioEvent);
     role = 'host';
     assignedPeerId = 0;
     localPermissions = DEMO_PERMISSIONS.ALL;
@@ -720,6 +1214,9 @@ function startHost() {
     statusText.textContent = `Hosting as "${displayName}" (${profile.appType})`;
     syncBadge.textContent = 'Clock Authority';
     appendLog(`Started Host session (${profile.appType}, ${initialBpm} BPM)`, 'highlight');
+    renderHostAudioControls();
+    renderMixerConsole();
+    syncAudioUiBadges();
     updateControlsUI();
     renderRemoteControllerPanel();
   } catch (err) {
@@ -748,11 +1245,15 @@ function startGuest() {
       supportedCc: profile.supportedCc,
     });
     connector.setEventCallback(handleAppEvent);
+    connector.setRemoteAudioCallback?.(handleRemoteAudioEvent);
     role = 'guest';
     statusDot.className = 'status-dot pending';
     statusText.textContent = `Guest "${displayName}" ready — paste or scan Host JC1: invite`;
     syncBadge.textContent = 'Sync: waiting';
     appendLog(`Initialized Guest (${profile.appType})`, 'highlight');
+    renderHostAudioControls();
+    renderMixerConsole();
+    syncAudioUiBadges();
     updateControlsUI();
     renderRemoteControllerPanel();
   } catch (err) {
@@ -798,7 +1299,31 @@ function clockLoop(nowMs) {
     }
   }
 
+  if (isLocalMixer()) {
+    const meterSnap = mixerEngine.sampleMeters(nowMs);
+    for (const ch of meterSnap.channels) {
+      const dom = mixerStripDom.get(ch.id);
+      if (dom) {
+        paintVuMeter(dom.meterEl, dom.segEls, ch.rmsNorm, ch.peakHoldNorm);
+        dom.dbEl.textContent = ch.dbText;
+      }
+    }
+    paintVuMeter(
+      mixerMasterVu,
+      masterVuSegments,
+      meterSnap.master.rmsNorm,
+      meterSnap.master.peakHoldNorm,
+    );
+    mixerMasterDb.textContent = meterSnap.master.dbText;
+  }
+
   if (currentProfile().mode === 'visualizer' && visualizerCanvas) {
+    if (isLocalMixer()) {
+      const bins = mixerEngine.sampleMasterSpectrum();
+      if (bins) {
+        visualizer.onAudioSpectrum(bins);
+      }
+    }
     const state = visualizer.updateClock(reading, nowMs);
     const ctx = visualizerCanvas.getContext('2d');
     if (ctx) {
@@ -822,6 +1347,8 @@ $('app-profile-select').addEventListener('change', (ev) => {
   renderLivePads();
   renderLocalCcSliders();
   renderRemoteControllerPanel();
+  syncMixerRoleAndSources();
+  void syncOutboundAudioStream();
   updateControlsUI();
   if (connector) {
     appendLog(
@@ -833,7 +1360,50 @@ $('app-profile-select').addEventListener('change', (ev) => {
 $('mute-btn').addEventListener('click', () => {
   synth.ensureContext();
   synth.setMuted(!synth.muted);
-  $('mute-btn').textContent = synth.muted ? 'Audio: MUTED' : 'Audio: ON';
+  syncAudioUiBadges();
+});
+
+audioRoutingEnabledToggle.addEventListener('change', () => {
+  if (!connector || role !== 'host') return;
+  synth.ensureContext();
+  const enabled = audioRoutingEnabledToggle.checked;
+  const target = Number(audioMixerSelect.value);
+  hostSelectedMixerPeerId = Number.isFinite(target) ? target : 0;
+  try {
+    connector.setAudioRouting(enabled, enabled ? hostSelectedMixerPeerId : null);
+  } catch (err) {
+    showError(String(err));
+  }
+});
+
+audioMixerSelect.addEventListener('change', () => {
+  const target = Number(audioMixerSelect.value);
+  hostSelectedMixerPeerId = Number.isFinite(target) ? target : 0;
+  if (!connector || role !== 'host') return;
+  synth.ensureContext();
+  if (audioRoutingEnabledToggle.checked) {
+    try {
+      connector.setAudioRouting(true, hostSelectedMixerPeerId);
+    } catch (err) {
+      showError(String(err));
+    }
+  }
+});
+
+mixerMasterFader.addEventListener('input', (ev) => {
+  const val = Number(ev.target.value);
+  mixerEngine.setMasterFader(val);
+  const master = mixerEngine.getMasterState();
+  mixerMasterDb.textContent = master.dbText;
+});
+
+mixerMasterMuteBtn.addEventListener('click', () => {
+  const nextMuted = !mixerEngine.masterMuted;
+  mixerEngine.setMasterMute(nextMuted);
+  const master = mixerEngine.getMasterState();
+  mixerMasterMuteBtn.classList.toggle('mute-active', master.muted);
+  mixerMasterMuteBtn.setAttribute('aria-pressed', String(master.muted));
+  mixerMasterDb.textContent = master.dbText;
 });
 
 $('start-host-btn').addEventListener('click', startHost);
@@ -969,10 +1539,13 @@ $('broadcast-pattern-btn').addEventListener('click', () => {
 });
 
 async function boot() {
+  masterVuSegments = createVuSegments(mixerMasterVu);
   renderStepsGrid();
   renderLivePads();
   renderLocalCcSliders();
   renderRemoteControllerPanel();
+  renderHostAudioControls();
+  renderMixerConsole();
   renderRoster();
   updateControlsUI();
 

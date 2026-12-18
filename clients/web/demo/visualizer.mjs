@@ -150,6 +150,31 @@ export class MusicVisualizerEngine {
     return { param: 'hueShift', norm };
   }
 
+  /**
+   * Boost visualizer frequency bands from an active `AnalyserNode.getByteFrequencyData()` buffer.
+   */
+  onAudioSpectrum(frequencyBins) {
+    if (!frequencyBins || frequencyBins.length === 0) {
+      return;
+    }
+    const usableBins = Math.max(1, Math.min(frequencyBins.length, VISUALIZER_BANDS * 4));
+    const step = Math.max(1, Math.floor(usableBins / VISUALIZER_BANDS));
+    for (let i = 0; i < VISUALIZER_BANDS; i += 1) {
+      let peak = 0;
+      const start = i * step;
+      const end = Math.min(frequencyBins.length, start + step);
+      for (let j = start; j < end; j += 1) {
+        if (frequencyBins[j] > peak) {
+          peak = frequencyBins[j];
+        }
+      }
+      const norm = Math.max(0, Math.min(1, peak / 255));
+      if (norm > this.bands[i]) {
+        this.bands[i] = norm;
+      }
+    }
+  }
+
   getFrameState() {
     return {
       isPlaying: this.isPlaying,

@@ -29,7 +29,7 @@
   ],
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "node --test test/web-client.test.ts test/demo-pattern.test.ts",
+    "test": "node --test test/web-client.test.ts test/demo-pattern.test.ts test/demo-mixer.test.ts",
     "test:packaging": "node --test test/packaging.test.ts",
     "build:wasm": "wasm-pack build ../../crates/jamconnector-bindings-wasm --release --target web --out-dir ../../clients/web/pkg",
     "build:ts": "tsc -p tsconfig.build.json",
