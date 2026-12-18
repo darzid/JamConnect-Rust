@@ -299,7 +299,7 @@ Each peer connection opens two separate DataChannels with opposing delivery guar
 |---|---|---|
 | **`jam-realtime`** | `ordered: false`, `maxRetransmits: 0` (UDP behavior) | Clock pings/pongs, MIDI Note On/Off, MIDI CC, visualizer triggers. Prevents *head-of-line blocking*. |
 | **`jam-reliable`** | `ordered: true`, reliable | Handshake, permission updates, transport commands (Start/Stop/BPM), Pattern Transfers, peer roster. |
-| **`jam-audio` (optional)** | WebRTC `MediaStreamTrack` (Opus, low latency, echo cancellation/AGC disabled) | On demand only (e.g., for a TV Visualizer or central mixer app). Disabled by default to keep SDP compact. |
+| **`jam-audio` (optional)** | On-demand audio-only WebRTC `MediaStreamTrack` (Opus 48 kHz stereo, `minptime=10`, AEC/AGC/NS disabled) | Negotiated post-handshake over `jam-reliable` (`AudioRoutingUpdate` / `AudioSignal`) only when enabled by Host (e.g., for TV Visualizer or Mixer), keeping initial QR SDPs `< 600` chars (see [`ADR-003`](ADR-003-webrtc-audio-streaming.md)). |
 
 ---
 
@@ -415,7 +415,7 @@ Immediately after both `jam-reliable` and `jam-realtime` open (and the transport
 | Channel | WebRTC Config | Allowed Messages |
 |---|---|---|
 | **`jam-realtime`** | `ordered: false`, `maxRetransmits: 0` | `SyncPing`, `SyncPong`, `MidiNote`, `MidiCC` |
-| **`jam-reliable`** | `ordered: true`, reliable | `PeerHello`, `Welcome`, `RosterUpdate`, `TransportRequest`, `TransportState`, `PatternChange`, `PermissionsUpdate`, `KickPeer`, `ProtocolError`, `Goodbye` |
+| **`jam-reliable`** | `ordered: true`, reliable | `PeerHello`, `Welcome`, `RosterUpdate`, `TransportRequest`, `TransportState`, `PatternChange`, `PermissionsUpdate`, `AudioRoutingUpdate`, `AudioSignal`, `KickPeer`, `ProtocolError`, `Goodbye` |
 
 ### 6.2 Core Types & Permission Bitmasks
 
@@ -512,6 +512,12 @@ pub enum WireMessage {
     MidiCC(MidiCC),                   // jam-realtime
     #[serde(rename = "pat")]
     PatternChange(PatternChange),     // jam-reliable
+
+    // --- On-Demand Audio Streaming (jam-reliable, ADR-003) ---
+    #[serde(rename = "audio_route")]
+    AudioRoutingUpdate(AudioRoutingState),
+    #[serde(rename = "audio_sig")]
+    AudioSignal(AudioSignal),
 
     // --- Governance & Errors (jam-reliable) ---
     #[serde(rename = "perms")]
@@ -780,7 +786,9 @@ The Host **always overwrites `envelope.sender`** with the authenticated `PeerId`
 | `MidiNote` | Any | `CAN_SEND_NOTES` | Forward to `target` (or drop + send `PermissionDenied`) |
 | `MidiCC` | Any | `CAN_SEND_CC` | Forward to `target` (or drop + send `PermissionDenied`) |
 | `PatternChange` | Any | `CAN_SEND_PATTERN` | Verify `schema_version` compatibility if unicast, forward to `target` |
-| `PermissionsUpdate` / `KickPeer` | Host only | — | Apply state change, notify target Guest, broadcast `RosterUpdate` |
+| `AudioRoutingUpdate` | Host only | — | Enable/disable `jam-audio` and designate Mixer peer (`ADR-003`) |
+| `AudioSignal` (`Offer` / `Answer` / `IceCandidate` / `Stop`) | Authorized sender <-> Mixer | `CAN_STREAM_AUDIO` (for Guest senders) | Enforce `CAN_STREAM_AUDIO` & active Mixer target, forward signaling packet between sender and Mixer |
+| `PermissionsUpdate` / `KickPeer` | Host only | — | Apply state change (tearing down `jam-audio` if `CAN_STREAM_AUDIO` revoked), notify target Guest, broadcast `RosterUpdate` |
 
 ---
 
@@ -793,12 +801,13 @@ The Host **always overwrites `envelope.sender`** with the authenticated `PeerId`
 * **Signaling:** `create_invite() -> InvitePayload`, `accept_invite(payload) -> AnswerPayload`, `complete_handshake(answer)`
 * **Transport:** `play(quantize)`, `pause(quantize)`, `stop(quantize)`, `set_bpm(bpm, quantize)`, `get_clock_state() -> ClockSnapshot`
 * **Data:** `send_midi_note(...)`, `send_midi_cc(...)`, `send_pattern(...)`
+* **Optional Audio (`jam-audio`, `ADR-003`):** `set_audio_routing(enabled, mixer_peer_id)`, `get_audio_routing()`, `start_audio_stream(...)`, `stop_audio_stream(...)`
 * **Host Management:** `set_peer_permissions(peer_id, flags)`, `kick_peer(peer_id)`
-* **Events (Observer/Callback):** `on_peer_joined`, `on_peer_left`, `on_transport_changed`, `on_midi_received`, `on_pattern_received`, `on_permissions_changed`, `on_sync_quality_changed`
+* **Events (Observer/Callback):** `on_peer_joined`, `on_peer_left`, `on_transport_changed`, `on_midi_received`, `on_pattern_received`, `on_permissions_changed`, `on_sync_quality_changed`, `on_audio_routing_changed`, `on_remote_audio`
 
 ### 7.2 `JamConnect Web Client`
-* **Delivery:** Installable NPM package (`@jamconnect/web-client` under `clients/web/`, publishing `dist/` + `README.md` with exports `"."` -> `dist/index.js`/`dist/index.d.ts`, `"./wasm"` -> `dist/pkg/jamconnector_bindings_wasm.js`/`dist/pkg/jamconnector_bindings_wasm.d.ts`, and `"./pkg/*"` -> `dist/pkg/*` for Vite/Webpack/Rollup/esbuild and Vanilla ESM) and directly importable ES Modules hosted on **GitHub Pages** (`https://darzid.github.io/JamConnect-Rust/web/latest/index.js`), pairing compiled TypeScript/JS + `initJamConnector()` WASM loader + `jamconnector-bindings-wasm` (`wasm-bindgen` + Error-Correction-Level-L SVG QR renderer `renderQrSvg` + pure-Rust `rqrr` RGBA QR decoder `decodeQrRgba` + `getVersion()`) with a framework-agnostic **Web Component** (`<jam-connect-modal>` in Shadow DOM, working directly in Vanilla JS, React, Vue, or Svelte).
-* **Host UI Flow:** Invite button -> displays WASM-rendered SVG QR code + copyable `JC1:` text -> opens webcam scanner (`getUserMedia` + native `BarcodeDetector`, with automatic built-in canvas + WASM `decodeQrRgba` fallback for Firefox/Safari or caller-supplied `QrFrameDecoder`) or paste box for Guest `JA1:` Answer -> displays XSS-safe text-node peer list with per-peer permission toggles, kick button, connector version badge, and sync indicator (`ms`).
+* **Delivery:** Installable NPM package (`@jamconnect/web-client` under `clients/web/`, publishing `dist/` + `README.md` with exports `"."` -> `dist/index.js`/`dist/index.d.ts`, `"./wasm"` -> `dist/pkg/jamconnector_bindings_wasm.js`/`dist/pkg/jamconnector_bindings_wasm.d.ts`, and `"./pkg/*"` -> `dist/pkg/*` for Vite/Webpack/Rollup/esbuild and Vanilla ESM) and directly importable ES Modules hosted on **GitHub Pages** (`https://darzid.github.io/JamConnect-Rust/web/latest/index.js`), pairing compiled TypeScript/JS + `initJamConnector()` WASM loader + `jamconnector-bindings-wasm` (`wasm-bindgen` + Error-Correction-Level-L SVG QR renderer `renderQrSvg` + pure-Rust `rqrr` RGBA QR decoder `decodeQrRgba` + `getVersion()` + optional on-demand `jam-audio` Opus streaming) with a framework-agnostic **Web Component** (`<jam-connect-modal>` in Shadow DOM, working directly in Vanilla JS, React, Vue, or Svelte).
+* **Host UI Flow:** Invite button -> displays WASM-rendered SVG QR code + copyable `JC1:` text -> opens webcam scanner (`getUserMedia` + native `BarcodeDetector`, with automatic built-in canvas + WASM `decodeQrRgba` fallback for Firefox/Safari or caller-supplied `QrFrameDecoder`) or paste box for Guest `JA1:` Answer -> displays XSS-safe text-node peer list with per-peer permission toggles (including `CAN_STREAM_AUDIO`), kick button, connector version badge, and sync indicator (`ms`).
 * **Guest UI Flow:** Join button -> opens QR scanner (or text input for pasting `JC1:` invite) -> displays `JA1:` Answer SVG QR code + copyable text back to the Host -> shows connection/sync status, connector version badge, permission-gated transport controls, and audio latency compensation slider (`-200 ms` to `+200 ms`).
 
 ### 7.3 `JamConnect Android Client`

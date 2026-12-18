@@ -2,15 +2,19 @@
 //! [`NativeWebRtcTransport`], [`ServerlessQrSignaling`], lock-free [`ClockReader`] /
 //! [`ClockWriter`], and lock-free [`MidiProducer`] / [`MidiConsumer`].
 
+use crate::audio::{
+    NativeAudioEvent, NativeAudioManager, NativeAudioTrackHandle, ReceivedAudioPacket,
+};
 use crate::transport::{
     MonotonicClock, NativeTransportConfig, NativeTransportError, NativeTransportEvent,
     NativeWebRtcTransport,
 };
 use jamconnector_core::{
-    AppEvent, ClockError, ClockReader, ClockReading, ClockSnapshot, CoreInput, CoreOutput,
-    GuestConfig, GuestCore, HostConfig, HostCore, JamCore, LocalCommand, MidiCC, MidiConsumer,
-    MidiNote, MidiProducer, PatternChange, PeerId, Permissions, QuantizeGrid, SdpCodecError,
-    ServerlessQrSignaling, SignalingProvider, WebRtcTransport, clock_channel, connector_version,
+    AppEvent, AudioRoutingState, AudioSignal, AudioSignalKind, ClockError, ClockReader,
+    ClockReading, ClockSnapshot, CoreInput, CoreOutput, GuestConfig, GuestCore, HOST_PEER_ID,
+    HostConfig, HostCore, JamCore, LocalCommand, MidiCC, MidiConsumer, MidiNote, MidiProducer,
+    PatternChange, PeerId, Permissions, QuantizeGrid, SdpCodecError, ServerlessQrSignaling,
+    SignalingProvider, TargetPeer, WebRtcTransport, clock_channel, connector_version,
     midi_ring_buffer,
 };
 use std::fmt;
@@ -35,6 +39,7 @@ pub enum NativeConnectorError {
     Clock(ClockError),
     Transport(NativeTransportError),
     Sdp(SdpCodecError),
+    Audio(String),
     Runtime(String),
     InvalidRole {
         expected: &'static str,
@@ -49,6 +54,7 @@ impl fmt::Display for NativeConnectorError {
             Self::Clock(err) => write!(f, "clock error: {err}"),
             Self::Transport(err) => write!(f, "transport error: {err}"),
             Self::Sdp(err) => write!(f, "SDP signaling error: {err}"),
+            Self::Audio(msg) => write!(f, "audio streaming error: {msg}"),
             Self::Runtime(msg) => write!(f, "Tokio runtime error: {msg}"),
             Self::InvalidRole { expected, actual } => {
                 write!(
@@ -121,6 +127,9 @@ pub struct NativeJamConnector {
     clock_reader: ClockReader,
     midi_consumer: Mutex<Option<MidiConsumer<MIDI_RING_BUFFER_CAPACITY>>>,
     transport: NativeWebRtcTransport,
+    audio: NativeAudioManager,
+    audio_routing: Arc<Mutex<AudioRoutingState>>,
+    audio_packet_subscribers: Arc<Mutex<Vec<mpsc::UnboundedSender<ReceivedAudioPacket>>>>,
     signaling: ServerlessQrSignaling,
     handle: Handle,
     cmd_tx: mpsc::UnboundedSender<DriverCommand>,
@@ -222,8 +231,12 @@ impl NativeJamConnector {
         let event_callback: Arc<Mutex<Option<EventCallback>>> = Arc::new(Mutex::new(None));
         let (driver_done_tx, driver_done_rx) = watch::channel(false);
 
+        let audio_routing = Arc::new(Mutex::new(core.audio_routing()));
+        let audio_packet_subscribers: Arc<Mutex<Vec<mpsc::UnboundedSender<ReceivedAudioPacket>>>> =
+            Arc::new(Mutex::new(Vec::new()));
+
         let transport = NativeWebRtcTransport::with_handle(
-            transport_config,
+            transport_config.clone(),
             handle.clone(),
             clock,
             move |ev| {
@@ -231,7 +244,42 @@ impl NativeJamConnector {
             },
         );
 
+        let audio_cmd_tx = cmd_tx.clone();
+        let audio_routing_cb = Arc::clone(&audio_routing);
+        let audio_subs_cb = Arc::clone(&audio_packet_subscribers);
+        let audio = NativeAudioManager::new(transport_config, handle.clone(), move |ev| match ev {
+            NativeAudioEvent::IceCandidate {
+                peer_id,
+                candidate,
+                sdp_mid,
+                sdp_mline_index,
+            } => {
+                if audio_routing_cb.lock().map(|r| r.enabled).unwrap_or(false) {
+                    let _ = audio_cmd_tx.send(DriverCommand::Command {
+                        now_us: clock.now_us(),
+                        command: LocalCommand::SendAudioSignal(AudioSignal {
+                            target: TargetPeer::Peer(peer_id),
+                            signal: AudioSignalKind::IceCandidate {
+                                candidate,
+                                sdp_mid,
+                                sdp_mline_index,
+                            },
+                        }),
+                    });
+                }
+            }
+            NativeAudioEvent::PacketReceived(pkt) => {
+                let mut subs = audio_subs_cb.lock().unwrap_or_else(|e| e.into_inner());
+                subs.retain(|tx| tx.send(pkt.clone()).is_ok());
+            }
+            NativeAudioEvent::StreamClosed { .. } => {}
+        });
+
         let driver_transport = transport.clone();
+        let driver_audio = audio.clone();
+        let driver_routing = Arc::clone(&audio_routing);
+        let driver_cmd_tx = cmd_tx.clone();
+        let driver_handle = handle.clone();
         let driver_broadcast = broadcast_tx.clone();
         let driver_unbounded = Arc::clone(&unbounded_subscribers);
         let driver_callback = Arc::clone(&event_callback);
@@ -239,9 +287,14 @@ impl NativeJamConnector {
         handle.spawn(async move {
             run_driver_loop(
                 core,
+                is_host,
                 driver_transport,
+                driver_audio,
+                driver_routing,
                 clock,
+                driver_handle,
                 midi_producer,
+                driver_cmd_tx,
                 cmd_rx,
                 transport_rx,
                 driver_broadcast,
@@ -258,6 +311,9 @@ impl NativeJamConnector {
             clock_reader,
             midi_consumer: Mutex::new(Some(midi_consumer)),
             transport,
+            audio,
+            audio_routing,
+            audio_packet_subscribers,
             signaling: ServerlessQrSignaling,
             handle,
             cmd_tx,
@@ -449,6 +505,106 @@ impl NativeJamConnector {
         self.dispatch_command(LocalCommand::SendPattern(pattern))
     }
 
+    /// Return the latest Host-governed `jam-audio` routing configuration.
+    pub fn audio_routing(&self) -> AudioRoutingState {
+        *self.audio_routing.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Host-only: enable/disable `jam-audio` streaming and assign the Mixer peer.
+    pub fn set_audio_routing(
+        &self,
+        enabled: bool,
+        mixer_peer_id: Option<PeerId>,
+    ) -> Result<(), NativeConnectorError> {
+        if !self.is_host {
+            return Err(NativeConnectorError::InvalidRole {
+                expected: "host",
+                actual: "guest",
+            });
+        }
+        self.dispatch_command(LocalCommand::SetAudioRouting {
+            enabled,
+            mixer_peer_id,
+        })
+    }
+
+    /// Open an outbound Opus audio stream to `target_peer_id` (or the designated Mixer),
+    /// returning a track handle for enqueueing Opus frames.
+    pub async fn start_audio_stream(
+        &self,
+        target_peer_id: Option<PeerId>,
+    ) -> Result<NativeAudioTrackHandle, NativeConnectorError> {
+        self.ensure_open()?;
+        let routing = self.audio_routing();
+        if !routing.enabled {
+            return Err(NativeConnectorError::Audio(
+                "audio streaming is disabled".to_string(),
+            ));
+        }
+        let target = target_peer_id
+            .or(routing.mixer_peer_id)
+            .ok_or_else(|| NativeConnectorError::Audio("no designated mixer peer".to_string()))?;
+
+        let audio = self.audio.clone();
+        let (offer_sdp, track_handle) = self
+            .run_on_driver_runtime(async move { Ok(audio.start_offer(target).await?) })
+            .await?;
+
+        if let Err(err) = self.dispatch_command(LocalCommand::SendAudioSignal(AudioSignal {
+            target: TargetPeer::Peer(target),
+            signal: AudioSignalKind::Offer { sdp: offer_sdp },
+        })) {
+            self.audio.close_peer(target);
+            return Err(err);
+        }
+
+        Ok(track_handle)
+    }
+
+    /// Stop an active `jam-audio` stream (or all streams when `target_peer_id` is `None`).
+    pub fn stop_audio_stream(
+        &self,
+        target_peer_id: Option<PeerId>,
+    ) -> Result<(), NativeConnectorError> {
+        self.ensure_open()?;
+        let routing = self.audio_routing();
+        let targets: Vec<PeerId> = match target_peer_id {
+            Some(peer_id) => {
+                self.audio.close_peer(peer_id);
+                vec![peer_id]
+            }
+            None => {
+                let active = self.audio.active_peer_ids();
+                self.audio.close_all();
+                if active.is_empty() {
+                    routing.mixer_peer_id.into_iter().collect()
+                } else {
+                    active
+                }
+            }
+        };
+
+        if routing.enabled {
+            for peer_id in targets {
+                let _ = self.dispatch_command(LocalCommand::SendAudioSignal(AudioSignal {
+                    target: TargetPeer::Peer(peer_id),
+                    signal: AudioSignalKind::Stop,
+                }));
+            }
+        }
+        Ok(())
+    }
+
+    /// Subscribe to incoming remote `jam-audio` Opus RTP payloads (Mixer peer).
+    pub fn subscribe_audio_packets(&self) -> mpsc::UnboundedReceiver<ReceivedAudioPacket> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.audio_packet_subscribers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(tx);
+        rx
+    }
+
     /// Host-only: update the permissions bitmask for a specific Guest.
     pub fn set_peer_permissions(
         &self,
@@ -493,6 +649,7 @@ impl NativeJamConnector {
         }
         let mut transport = self.transport.clone();
         transport.close_all();
+        self.audio.close_all();
 
         let mut rx = self.driver_done_rx.clone();
         let wait_guard = AbortOnDrop(self.handle.spawn(async move {
@@ -538,6 +695,7 @@ impl Drop for NativeJamConnector {
         }
         let mut transport = self.transport.clone();
         transport.close_all();
+        self.audio.close_all();
 
         if let Ok(mut backing) = self.runtime_backing.lock()
             && let RuntimeBacking::Owned(ref mut rt_opt) = *backing
@@ -555,9 +713,14 @@ impl Drop for NativeJamConnector {
 #[allow(clippy::too_many_arguments)]
 async fn run_driver_loop(
     mut core: JamCore,
+    is_host: bool,
     mut transport: NativeWebRtcTransport,
+    audio: NativeAudioManager,
+    audio_routing: Arc<Mutex<AudioRoutingState>>,
     clock: MonotonicClock,
+    handle: Handle,
     mut midi_producer: MidiProducer<MIDI_RING_BUFFER_CAPACITY>,
+    cmd_tx: mpsc::UnboundedSender<DriverCommand>,
     mut cmd_rx: mpsc::UnboundedReceiver<DriverCommand>,
     mut transport_rx: mpsc::UnboundedReceiver<NativeTransportEvent>,
     broadcast_tx: broadcast::Sender<AppEvent>,
@@ -574,7 +737,13 @@ async fn run_driver_loop(
                         let outputs = core.handle_input(CoreInput::LocalCommand { now_us, command });
                         handle_outputs(
                             outputs,
+                            is_host,
                             &mut transport,
+                            &audio,
+                            &audio_routing,
+                            clock,
+                            &handle,
+                            &cmd_tx,
                             &mut midi_producer,
                             &broadcast_tx,
                             &unbounded_subscribers,
@@ -584,6 +753,7 @@ async fn run_driver_loop(
                     }
                     Some(DriverCommand::Shutdown) | None => {
                         transport.close_all();
+                        audio.close_all();
                         break;
                     }
                 }
@@ -615,7 +785,13 @@ async fn run_driver_loop(
                 let outputs = core.handle_input(input);
                 handle_outputs(
                     outputs,
+                    is_host,
                     &mut transport,
+                    &audio,
+                    &audio_routing,
+                    clock,
+                    &handle,
+                    &cmd_tx,
                     &mut midi_producer,
                     &broadcast_tx,
                     &unbounded_subscribers,
@@ -630,7 +806,13 @@ async fn run_driver_loop(
                 let outputs = core.handle_input(CoreInput::Tick { now_us });
                 handle_outputs(
                     outputs,
+                    is_host,
                     &mut transport,
+                    &audio,
+                    &audio_routing,
+                    clock,
+                    &handle,
+                    &cmd_tx,
                     &mut midi_producer,
                     &broadcast_tx,
                     &unbounded_subscribers,
@@ -652,9 +834,16 @@ async fn wait_until_wakeup(clock: MonotonicClock, next_wakeup_us: Option<u64>) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_outputs(
     outputs: Vec<CoreOutput>,
+    is_host: bool,
     transport: &mut NativeWebRtcTransport,
+    audio: &NativeAudioManager,
+    audio_routing: &Arc<Mutex<AudioRoutingState>>,
+    clock: MonotonicClock,
+    handle: &Handle,
+    cmd_tx: &mpsc::UnboundedSender<DriverCommand>,
     midi_producer: &mut MidiProducer<MIDI_RING_BUFFER_CAPACITY>,
     broadcast_tx: &broadcast::Sender<AppEvent>,
     unbounded_subscribers: &Arc<Mutex<Vec<mpsc::UnboundedSender<AppEvent>>>>,
@@ -674,10 +863,70 @@ fn handle_outputs(
             }
             CoreOutput::ClosePeer { peer_id } => {
                 transport.close(peer_id);
+                if is_host {
+                    audio.close_peer(peer_id);
+                } else if peer_id == HOST_PEER_ID {
+                    audio.close_all();
+                }
             }
             CoreOutput::AppEvent(ev) => {
-                if let AppEvent::MidiReceived(midi_ev) = ev {
-                    let _ = midi_producer.push(midi_ev);
+                match &ev {
+                    AppEvent::MidiReceived(midi_ev) => {
+                        let _ = midi_producer.push(*midi_ev);
+                    }
+                    AppEvent::AudioRoutingChanged(routing) => {
+                        *audio_routing.lock().unwrap_or_else(|e| e.into_inner()) = *routing;
+                        if !routing.enabled {
+                            audio.close_all();
+                        }
+                    }
+                    AppEvent::AudioSignalReceived { sender, signal } => {
+                        let sender = *sender;
+                        match signal.clone() {
+                            AudioSignalKind::Offer { sdp } => {
+                                let audio = audio.clone();
+                                let cmd_tx = cmd_tx.clone();
+                                handle.spawn(async move {
+                                    if let Ok(answer_sdp) = audio.accept_offer(sender, &sdp).await {
+                                        let _ = cmd_tx.send(DriverCommand::Command {
+                                            now_us: clock.now_us(),
+                                            command: LocalCommand::SendAudioSignal(AudioSignal {
+                                                target: TargetPeer::Peer(sender),
+                                                signal: AudioSignalKind::Answer { sdp: answer_sdp },
+                                            }),
+                                        });
+                                    }
+                                });
+                            }
+                            AudioSignalKind::Answer { sdp } => {
+                                let audio = audio.clone();
+                                handle.spawn(async move {
+                                    let _ = audio.apply_answer(sender, &sdp).await;
+                                });
+                            }
+                            AudioSignalKind::IceCandidate {
+                                candidate,
+                                sdp_mid,
+                                sdp_mline_index,
+                            } => {
+                                let audio = audio.clone();
+                                handle.spawn(async move {
+                                    let _ = audio
+                                        .add_ice_candidate(
+                                            sender,
+                                            candidate,
+                                            sdp_mid,
+                                            sdp_mline_index,
+                                        )
+                                        .await;
+                                });
+                            }
+                            AudioSignalKind::Stop => {
+                                audio.close_peer(sender);
+                            }
+                        }
+                    }
+                    _ => {}
                 }
 
                 let _ = broadcast_tx.send(ev.clone());

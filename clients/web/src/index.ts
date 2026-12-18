@@ -5,6 +5,8 @@ export {
   clampAudioLatencyCompMs,
   type AnswerPayload,
   type AppEvent,
+  type AudioRoutingState,
+  type AudioSignalKind,
   type CcParameterSpec,
   type ClockReading,
   type ClockSnapshot,
@@ -20,6 +22,7 @@ export {
   type PeerInfo,
   type QrFrameDecoder,
   type QuantizeGrid,
+  type RemoteAudioEvent,
   type RgbaQrDecoder,
   type SyncQuality,
   type TargetPeer,
@@ -51,3 +54,7 @@ export {
   type RawWasmBindingsModule,
   type WasmModuleImporter,
 } from './wasm.ts';
+export {
+  MUSICAL_AUDIO_TRACK_CONSTRAINTS,
+  getMusicalAudioConstraints,
+} from './audio.ts';

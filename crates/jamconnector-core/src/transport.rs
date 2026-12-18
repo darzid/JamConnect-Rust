@@ -3,8 +3,8 @@
 
 use crate::clock::{ScheduledMidiEvent, SyncQuality};
 use crate::protocol::{
-    MidiCC, MidiNote, PatternChange, PeerId, PeerInfo, Permissions, ProtocolError, QuantizeGrid,
-    TransportState,
+    AudioRoutingState, AudioSignal, AudioSignalKind, MidiCC, MidiNote, PatternChange, PeerId,
+    PeerInfo, Permissions, ProtocolError, QuantizeGrid, TransportState,
 };
 use core::future::Future;
 
@@ -49,6 +49,13 @@ pub enum LocalCommand {
     SendPattern(PatternChange),
     /// Set local audio latency compensation (clamped to `-200 ms..=+200 ms`).
     SetAudioLatencyComp { comp_us: i64 },
+    /// Host-only: enable/disable on-demand `jam-audio` streaming and designate the Mixer peer.
+    SetAudioRouting {
+        enabled: bool,
+        mixer_peer_id: Option<PeerId>,
+    },
+    /// Send an on-demand `jam-audio` WebRTC signaling message to a target peer via the Host.
+    SendAudioSignal(AudioSignal),
     /// Host-only: update permissions bitmask for a specific Guest.
     SetPeerPermissions {
         peer_id: PeerId,
@@ -88,6 +95,13 @@ pub enum AppEvent {
     PermissionsChanged {
         peer_id: PeerId,
         permissions: Permissions,
+    },
+    /// Host-governed `jam-audio` routing or Mixer assignment changed.
+    AudioRoutingChanged(AudioRoutingState),
+    /// On-demand `jam-audio` WebRTC signaling message arrived from `sender`.
+    AudioSignalReceived {
+        sender: PeerId,
+        signal: AudioSignalKind,
     },
     /// Incoming MIDI Note or CC with pre-computed local execution timestamp.
     MidiReceived(ScheduledMidiEvent),

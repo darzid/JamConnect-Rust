@@ -16,6 +16,9 @@ pub const HOST_PEER_ID: PeerId = 0;
 /// Maximum permitted `jam-realtime` datagram size (bytes) to avoid UDP/SCTP fragmentation.
 pub const MAX_REALTIME_DATAGRAM_BYTES: usize = 1_200;
 
+/// Maximum permitted size (bytes) for an on-demand `jam-audio` SDP or ICE candidate string.
+pub const MAX_AUDIO_SDP_BYTES: usize = 32_768;
+
 /// Packet inactivity threshold (microseconds) before emitting `PeerDisconnected` / `HostDisconnected`.
 pub const LIVENESS_TIMEOUT_US: u64 = 5_000_000;
 
@@ -48,6 +51,42 @@ pub enum TargetPeer {
     Host,
     /// Deliver to a specific peer (routed via Host).
     Peer(PeerId),
+}
+
+/// Host-governed `jam-audio` session routing state (`ADR-003`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct AudioRoutingState {
+    pub enabled: bool,
+    /// Designated Mixer peer receiving `jam-audio` tracks (`0` = Host, `>0` = Guest).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mixer_peer_id: Option<PeerId>,
+}
+
+/// On-demand `jam-audio` WebRTC signaling payload exchanged over `jam-reliable`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AudioSignalKind {
+    Offer {
+        sdp: String,
+    },
+    Answer {
+        sdp: String,
+    },
+    IceCandidate {
+        candidate: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sdp_mid: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sdp_mline_index: Option<u16>,
+    },
+    Stop,
+}
+
+/// Routed `jam-audio` signaling packet between an audio sender and the designated Mixer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioSignal {
+    pub target: TargetPeer,
+    pub signal: AudioSignalKind,
 }
 
 /// Outer CBOR framing envelope for every WebRTC DataChannel packet.
@@ -100,6 +139,12 @@ pub enum WireMessage {
     #[serde(rename = "pat")]
     PatternChange(PatternChange),
 
+    // --- On-Demand Audio Streaming (jam-reliable) ---
+    #[serde(rename = "audio_route")]
+    AudioRoutingUpdate(AudioRoutingState),
+    #[serde(rename = "audio_sig")]
+    AudioSignal(AudioSignal),
+
     // --- Governance & Errors (jam-reliable) ---
     #[serde(rename = "perms")]
     PermissionsUpdate(PermissionsUpdate),
@@ -138,6 +183,8 @@ pub struct Welcome {
     pub transport: TransportState,
     pub host_time_us: u64,
     pub roster: Vec<PeerInfo>,
+    #[serde(default)]
+    pub audio_routing: AudioRoutingState,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -326,6 +373,94 @@ pub fn decode_envelope(bytes: &[u8]) -> Result<WireEnvelope, CodecError> {
     Ok(envelope)
 }
 
+/// Tune Opus SDP `a=fmtp` lines for low-latency stereo musical audio (`ADR-003`):
+/// ensures `minptime=10`, `useinbandfec=1`, `stereo=1`, `sprop-stereo=1`, and
+/// `maxaveragebitrate=128000` are present on every Opus payload type while preserving
+/// existing parameters and line endings.
+pub fn prefer_musical_opus_sdp(sdp: &str) -> String {
+    let line_ending = if sdp.contains("\r\n") { "\r\n" } else { "\n" };
+    let trailing_newline = sdp.ends_with('\n');
+    let lines: Vec<&str> = sdp.lines().map(|l| l.trim_end_matches('\r')).collect();
+
+    let mut opus_pts: Vec<String> = Vec::new();
+    for line in &lines {
+        if let Some(rest) = line.strip_prefix("a=rtpmap:")
+            && let Some((pt, codec)) = rest.split_once(' ')
+        {
+            let codec_lower = codec.to_ascii_lowercase();
+            if codec_lower.starts_with("opus/48000") {
+                opus_pts.push(pt.to_string());
+            }
+        }
+    }
+
+    if opus_pts.is_empty() {
+        return sdp.to_string();
+    }
+
+    let required_params = [
+        ("minptime", "10"),
+        ("useinbandfec", "1"),
+        ("stereo", "1"),
+        ("sprop-stereo", "1"),
+        ("maxaveragebitrate", "128000"),
+    ];
+
+    let mut seen_fmtp: Vec<String> = Vec::new();
+    let mut out_lines: Vec<String> = Vec::with_capacity(lines.len() + opus_pts.len());
+
+    for line in &lines {
+        if let Some(rest) = line.strip_prefix("a=fmtp:")
+            && let Some((pt, params)) = rest.split_once(' ')
+            && opus_pts.iter().any(|o| o == pt)
+        {
+            seen_fmtp.push(pt.to_string());
+            let mut merged: Vec<String> = params
+                .split(';')
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .map(str::to_string)
+                .collect();
+
+            for (key, val) in required_params {
+                let prefix = format!("{key}=");
+                if !merged.iter().any(|p| p.starts_with(&prefix)) {
+                    merged.push(format!("{key}={val}"));
+                }
+            }
+
+            out_lines.push(format!("a=fmtp:{pt} {}", merged.join(";")));
+            continue;
+        }
+        out_lines.push((*line).to_string());
+    }
+
+    // If an Opus rtpmap had no fmtp line, insert one right after its rtpmap line.
+    let mut final_lines: Vec<String> = Vec::with_capacity(out_lines.len() + opus_pts.len());
+    for line in out_lines {
+        let missing_pt = line
+            .strip_prefix("a=rtpmap:")
+            .and_then(|rest| rest.split_once(' '))
+            .map(|(pt, _)| pt)
+            .filter(|pt| opus_pts.iter().any(|o| o == *pt) && !seen_fmtp.iter().any(|s| s == *pt))
+            .map(str::to_string);
+
+        final_lines.push(line);
+        if let Some(pt) = missing_pt {
+            seen_fmtp.push(pt.clone());
+            final_lines.push(format!(
+                "a=fmtp:{pt} minptime=10;useinbandfec=1;stereo=1;sprop-stereo=1;maxaveragebitrate=128000"
+            ));
+        }
+    }
+
+    let mut out = final_lines.join(line_ending);
+    if trailing_newline {
+        out.push_str(line_ending);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -441,6 +576,65 @@ mod tests {
             decode_envelope(&pat_bytes).expect("decode PatternChange"),
             pat_env
         );
+    }
+
+    #[test]
+    fn audio_routing_and_audio_signal_round_trip_and_opus_sdp_tuning() {
+        let route_env = WireEnvelope {
+            version: PROTOCOL_VERSION,
+            sender: HOST_PEER_ID,
+            message: WireMessage::AudioRoutingUpdate(AudioRoutingState {
+                enabled: true,
+                mixer_peer_id: Some(2),
+            }),
+        };
+        let route_bytes = encode_envelope(&route_env).expect("encode AudioRoutingUpdate");
+        assert_eq!(
+            decode_envelope(&route_bytes).expect("decode AudioRoutingUpdate"),
+            route_env
+        );
+
+        let signals = [
+            AudioSignalKind::Offer {
+                sdp: "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n".to_string(),
+            },
+            AudioSignalKind::Answer {
+                sdp: "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n".to_string(),
+            },
+            AudioSignalKind::IceCandidate {
+                candidate: "candidate:1 1 udp 2122260223 192.168.1.5 50000 typ host".to_string(),
+                sdp_mid: Some("0".to_string()),
+                sdp_mline_index: Some(0),
+            },
+            AudioSignalKind::Stop,
+        ];
+        for signal in signals {
+            let sig_env = WireEnvelope {
+                version: PROTOCOL_VERSION,
+                sender: 1,
+                message: WireMessage::AudioSignal(AudioSignal {
+                    target: TargetPeer::Peer(2),
+                    signal,
+                }),
+            };
+            let bytes = encode_envelope(&sig_env).expect("encode AudioSignal");
+            assert_eq!(
+                decode_envelope(&bytes).expect("decode AudioSignal"),
+                sig_env
+            );
+        }
+
+        let sdp = "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\na=fmtp:111 minptime=10;useinbandfec=1\r\n";
+        let tuned = prefer_musical_opus_sdp(sdp);
+        assert!(tuned.contains(
+            "a=fmtp:111 minptime=10;useinbandfec=1;stereo=1;sprop-stereo=1;maxaveragebitrate=128000\r\n"
+        ));
+
+        let sdp_no_fmtp = "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\n";
+        let tuned_inserted = prefer_musical_opus_sdp(sdp_no_fmtp);
+        assert!(tuned_inserted.contains(
+            "a=fmtp:111 minptime=10;useinbandfec=1;stereo=1;sprop-stereo=1;maxaveragebitrate=128000\r\n"
+        ));
     }
 
     #[test]
