@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/jamconnector-core",
     "crates/jamconnector-sim",
+    "crates/jamconnector-signaling-relay",
     "crates/jamconnector-transport-wasm",
     "crates/jamconnector-bindings-wasm",
 ]
