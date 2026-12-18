@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import * as demoMixer from '../demo/mixer.mjs';
 import {
   AudioMixerEngine,
   PEAK_HOLD_MS,
@@ -12,6 +13,8 @@ import {
   vuSegmentState,
 } from '../demo/mixer.mjs';
 import { DemoSynthEngine } from '../demo/synth.mjs';
+import { AudioMixerEngine as IndexAudioMixerEngine } from '../src/index.ts';
+import * as sdkMixer from '../src/mixer.ts';
 
 function makeAudioParam(initial = 0) {
   const param = {
@@ -335,4 +338,134 @@ test('DemoSynthEngine keeps outbound streaming and mixer bus alive when local sp
       (globalThis as Record<string, unknown>).AudioContext = prevAudioCtx;
     }
   }
+});
+
+test('src/mixer.ts and src/index.ts maintain exact API, math, and engine parity with demo/mixer.mjs', () => {
+  assert.equal(IndexAudioMixerEngine, sdkMixer.AudioMixerEngine);
+
+  assert.deepEqual(Object.keys(sdkMixer).sort(), Object.keys(demoMixer).sort());
+
+  assert.equal(sdkMixer.VU_SEGMENT_COUNT, demoMixer.VU_SEGMENT_COUNT);
+  assert.equal(sdkMixer.PEAK_HOLD_MS, demoMixer.PEAK_HOLD_MS);
+  assert.equal(sdkMixer.UNITY_FADER_NORM, demoMixer.UNITY_FADER_NORM);
+  assert.equal(sdkMixer.MAX_BOOST_DB, demoMixer.MAX_BOOST_DB);
+  assert.equal(sdkMixer.VU_FLOOR_DB, demoMixer.VU_FLOOR_DB);
+  assert.equal(sdkMixer.VU_CEIL_DB, demoMixer.VU_CEIL_DB);
+
+  for (const n of [Number.NaN, -1, 0, 0.0001, 0.25, 0.5, 0.75, 0.9, 1, 2]) {
+    assert.equal(sdkMixer.faderToGain(n), demoMixer.faderToGain(n));
+  }
+  for (const g of [Number.NaN, -0.5, 0, 0.0001, 0.25, 0.5, 1, 1.995]) {
+    assert.equal(sdkMixer.gainToDb(g), demoMixer.gainToDb(g));
+  }
+  for (const db of [Number.NEGATIVE_INFINITY, Number.NaN, -80, -72, -12.34, -0.02, 0, 0.02, 5.99]) {
+    assert.equal(sdkMixer.formatDb(db), demoMixer.formatDb(db));
+  }
+
+  const samples = new Float32Array([0.2, -0.4, 0.8, Number.NaN, 0.1]);
+  assert.deepEqual(sdkMixer.computeRmsAndPeak(samples), demoMixer.computeRmsAndPeak(samples));
+  assert.deepEqual(sdkMixer.computeRmsAndPeak([]), demoMixer.computeRmsAndPeak([]));
+
+  for (const lvl of [Number.NaN, -1, 0, 0.00001, 0.01, 0.25, 1, 3]) {
+    assert.equal(sdkMixer.levelToVuNorm(lvl), demoMixer.levelToVuNorm(lvl));
+  }
+  assert.deepEqual(sdkMixer.vuSegmentState(0.45, 0.92, 16), demoMixer.vuSegmentState(0.45, 0.92, 16));
+  assert.deepEqual(sdkMixer.vuSegmentState(0, 0, 8), demoMixer.vuSegmentState(0, 0, 8));
+
+  // Verify identical engine behavior across both implementations (Mute/Solo/Master/sink/peak-hold/destroy).
+  const envDemo = makeAudioEnv();
+  const envSdk = makeAudioEnv();
+  const engDemo = new demoMixer.AudioMixerEngine({
+    audioContext: envDemo.mockCtx,
+    documentRef: envDemo.mockDocument,
+  });
+  const engSdk = new sdkMixer.AudioMixerEngine({
+    audioContext: envSdk.mockCtx,
+    documentRef: envSdk.mockDocument,
+  });
+
+  const s1 = { id: 'r1' } as unknown as MediaStream;
+  const s2 = { id: 'r2' } as unknown as MediaStream;
+  engDemo.addRemoteStream(1, s1, { label: 'Drum909', appType: 'jam909' });
+  engDemo.addRemoteStream(2, s2, { label: 'FmSynth', appType: 'jam-fm' });
+  engSdk.addRemoteStream(1, s1, { label: 'Drum909', appType: 'jam909' });
+  engSdk.addRemoteStream(2, s2, { label: 'FmSynth', appType: 'jam-fm' });
+
+  engDemo.setChannelFader('peer:1', 0.5);
+  engSdk.setChannelFader('peer:1', 0.5);
+  engDemo.setChannelSolo('peer:2', true);
+  engSdk.setChannelSolo('peer:2', true);
+  engDemo.setChannelMute('peer:2', true);
+  engSdk.setChannelMute('peer:2', true);
+  engDemo.setMasterFader(0.9);
+  engSdk.setMasterFader(0.9);
+
+  assert.deepEqual(engSdk.getChannelStates(), engDemo.getChannelStates());
+  assert.deepEqual(engSdk.getMasterState(), engDemo.getMasterState());
+
+  const sdkCh1Analyser = engSdk.channels.get('peer:1')!.analyser as unknown as {
+    nextSamples: Float32Array;
+  };
+  const sdkMasterAnalyser = engSdk.masterAnalyser as unknown as {
+    nextSamples: Float32Array;
+  };
+  engDemo.channels.get('peer:1')!.analyser.nextSamples.fill(0.4);
+  sdkCh1Analyser.nextSamples.fill(0.4);
+  engDemo.masterAnalyser!.nextSamples.fill(0.6);
+  sdkMasterAnalyser.nextSamples.fill(0.6);
+  assert.deepEqual(engSdk.sampleMeters(100), engDemo.sampleMeters(100));
+
+  engDemo.channels.get('peer:1')!.analyser.nextSamples.fill(0);
+  sdkCh1Analyser.nextSamples.fill(0);
+  engDemo.masterAnalyser!.nextSamples.fill(0);
+  sdkMasterAnalyser.nextSamples.fill(0);
+  assert.deepEqual(engSdk.sampleMeters(100 + PEAK_HOLD_MS - 50), engDemo.sampleMeters(100 + PEAK_HOLD_MS - 50));
+
+  assert.equal(engSdk.removeRemoteStream(1), engDemo.removeRemoteStream(1));
+  engDemo.destroy();
+  engSdk.destroy();
+  assert.equal(engSdk.getChannelStates().length, 0);
+  assert.equal(engDemo.getChannelStates().length, 0);
+});
+
+test('AudioMixerEngine preserves remote channel strips across local appType switches', () => {
+  const { mockCtx, mockDocument } = makeAudioEnv();
+  const mixer = new sdkMixer.AudioMixerEngine({
+    audioContext: mockCtx,
+    documentRef: mockDocument,
+  });
+
+  const remote1 = { id: 'remote-909' } as unknown as MediaStream;
+  const remote2 = { id: 'remote-fm' } as unknown as MediaStream;
+  mixer.addRemoteStream(1, remote1, { label: 'Drummer', appType: 'jam909' });
+  mixer.addRemoteStream(2, remote2, { label: 'Keys', appType: 'jam-fm' });
+  mixer.setChannelFader('peer:1', 0.45);
+  mixer.setChannelSolo('peer:2', true);
+
+  const localBus = mockCtx.createGain();
+  // Start as jam303 instrument
+  mixer.setLocalSource(localBus, { peerId: 0, label: 'Host (You)', appType: 'jam303' });
+  assert.equal(mixer.getChannelStates().length, 3);
+
+  // Switch to controller (no local synth bus) -> remote strips remain intact with fader/solo state
+  mixer.removeLocalSource();
+  let states = mixer.getChannelStates();
+  assert.deepEqual(states.map((c) => c.id), ['peer:1', 'peer:2']);
+  assert.equal(states[0].faderNorm, 0.45);
+  assert.equal(states[1].solo, true);
+
+  // Switch to visualizer -> remote strips intact and master spectrum remains optional & readable
+  const bins = mixer.sampleMasterSpectrum();
+  assert.ok(bins && bins.length === 128);
+  assert.equal(mixer.getChannelStates().length, 2);
+
+  // Switch to jam909 instrument -> local strip re-attaches with updated appType, remotes untouched
+  mixer.setLocalSource(localBus, { peerId: 0, label: 'Host (You)', appType: 'jam909' });
+  states = mixer.getChannelStates();
+  assert.deepEqual(states.map((c) => c.id), ['local', 'peer:1', 'peer:2']);
+  assert.equal(states[0].appType, 'jam909');
+  assert.equal(states[1].faderNorm, 0.45);
+  assert.equal(states[2].solo, true);
+
+  mixer.destroy();
 });

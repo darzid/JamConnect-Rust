@@ -8,7 +8,7 @@
 
 ## 1. Context
 
-JamConnect synchronizes musical collaboration primarily via deterministic clock snapshots and compact CBOR MIDI/pattern events over WebRTC DataChannels (`jam-realtime` and `jam-reliable`). For applications such as a **central Mixer** or **TV Music Visualizer**, users also want the Host to optionally enable live **Opus audio streaming** (`jam-audio`) so performers' audio feeds can be heard, mixed, and visualized on a designated receiver peer.
+JamConnect synchronizes musical collaboration primarily via deterministic clock snapshots and compact CBOR MIDI/pattern events over WebRTC DataChannels (`jam-realtime` and `jam-reliable`). For live audio monitoring and mixing, users also want the Host to optionally enable live **Opus audio streaming** (`jam-audio`) so performers' audio feeds can be heard and mixed on a designated **Mixer** peer—completely independent of what `app_type` that peer runs (and optionally feeding spectrum data if that peer also happens to run a Music Visualizer).
 
 Crucially, `Section 3.1` and `Section 8` of the Technical Specification mandate that **initial QR invite/answer payloads (`JC1:` / `JA1:`) stay under 600 characters**. Embedding `m=audio` media sections and codec/extmap lines in the initial QR SDP would blow past the 600-character QR limit.
 
@@ -18,14 +18,16 @@ Crucially, `Section 3.1` and `Section 8` of the Technical Specification mandate 
 
 ### 2.1 Deferred On-Demand Audio Negotiation (`jam-audio`)
 1. **Initial Connection Unchanged:** Initial `JC1:` / `JA1:` QR handshakes remain **DataChannel-only** (`jam-realtime` + `jam-reliable`), keeping QR strings at 180–360 characters.
-2. **Host-Governed Mixer Routing (`AudioRoutingState`):**
+2. **Host-Governed, App-Type-Agnostic Mixer Routing (`AudioRoutingState`):**
    - `HostCore` maintains `AudioRoutingState { enabled: bool, mixer_peer_id: Option<PeerId> }` (default: disabled).
    - Host broadcasts changes via `WireMessage::AudioRoutingUpdate` on `jam-reliable` (and embeds the active state in `Welcome` for late-joining Guests).
-   - The Host may assign the Mixer role to itself (`HOST_PEER_ID = 0`) or any connected Guest (for example, a peer running `visualizer`).
+   - **Mixer role is completely independent of `app_type`:** The Host may assign or unassign the Mixer role to itself (`HOST_PEER_ID = 0`) or any connected Guest—regardless of whether that peer runs an instrument (`jam303`, `jam909`, `jam-fm`), `controller`, `visualizer`, or any custom app.
+   - Whichever peer satisfies `enabled == true && assigned_peer_id == mixer_peer_id` holds the Mixer role and presents the Audio Mixer console. Switching a peer's `app_type` never grants, revokes, or interferes with the Mixer role or active remote audio streams.
+   - Music Visualizer spectrum reactivity is strictly an **optional enhancement** when the active Mixer peer also happens to run a Visualizer.
 3. **1-Hop Peer-to-Mixer Audio Connections (`WireMessage::AudioSignal`):**
    - When `enabled == true` and `mixer_peer_id == Some(M)`, each authorized sender `S != M` (`HOST_PEER_ID` or a Guest with `Permissions::CAN_STREAM_AUDIO`) opens a dedicated on-demand audio-only `RTCPeerConnection` directly to Mixer `M`.
    - `Offer`, `Answer`, `IceCandidate`, and `Stop` signals are relayed over the already-authenticated `jam-reliable` DataChannel via `WireMessage::AudioSignal`, so zero additional QR scans or external relay servers are needed.
-   - Direct `S -> M` audio connections keep audio latency to 1 hop even when a Guest (such as the TV Visualizer) is the Mixer, avoid multi-stream SDP glare on the DataChannel connection, and associate each incoming `MediaStream` / RTP track 1:1 with `sender: PeerId`.
+   - Direct `S -> M` audio connections keep audio latency to 1 hop even when a Guest is the Mixer, avoid multi-stream SDP glare on the DataChannel connection, and associate each incoming `MediaStream` / RTP track 1:1 with `sender: PeerId`.
 
 ### 2.2 Permission & Lifecycle Enforcement
 - `HostCore` strictly validates every `WireMessage::AudioSignal` (and Host-local `LocalCommand::SendAudioSignal`):
@@ -57,4 +59,5 @@ Because speech processing destroys musical transients, harmonic sustain, and ste
 ## 3. Consequences
 - Default QR handshakes stay `< 600` characters (`<= 360` chars in practice).
 - Both Web (`WasmWebRtcTransport` / `JamConnector`) and Native (`NativeWebRtcTransport` / `NativeJamConnector`) share identical `HostCore`/`GuestCore` signaling and permission enforcement.
+- Any web application consuming `@jamconnect/web-client` can expose per-user Mixer role assignment via `JamConnectController` / `<jam-connect-modal>` and mount the reusable `AudioMixerEngine` whenever `isLocalMixer` is `true`, regardless of `appType`.
 - Browser Mixer playback attaches a muted `<audio>` element sink alongside `MediaStreamAudioSourceNode` so Chromium pumps decoded remote WebRTC audio frames reliably through Web Audio mixing and VU metering (`crbug.com/933677`).
