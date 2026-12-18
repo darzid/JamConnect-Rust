@@ -12,10 +12,17 @@ use crate::clock::{
 use crate::protocol::{
     AudioRoutingState, AudioSignal, AudioSignalKind, CcParameterSpec, CodecError, ErrorCode,
     HOST_PEER_ID, KickPeer, LIVENESS_TIMEOUT_US, MAX_AUDIO_SDP_BYTES, MAX_REALTIME_DATAGRAM_BYTES,
+<<<<<<< HEAD
     MAX_RELIABLE_MESSAGE_BYTES, MidiCC, MidiNote, PROTOCOL_VERSION, PatternChange, PeerHello,
     PeerId, PeerInfo, PeerProfileUpdate, Permissions, PermissionsUpdate, ProtocolError,
     RosterUpdate, SyncPing, SyncPong, TargetPeer, TransportRequest, TransportState, Welcome,
     WireEnvelope, WireMessage, decode_envelope, encode_envelope,
+=======
+    MidiCC, MidiNote, PROTOCOL_VERSION, ParamControl, ParamControlKind, PatternChange, PeerHello,
+    PeerId, PeerInfo, Permissions, PermissionsUpdate, ProtocolError, RosterUpdate, SyncPing,
+    SyncPong, TargetPeer, TransportRequest, TransportState, Welcome, WireEnvelope, WireMessage,
+    decode_envelope, encode_envelope,
+>>>>>>> 47f8d03 (feat(core,wasm,native): add remote parameter control consent & is_targeted MIDI metadata (#47))
 };
 use crate::transport::{
     AppEvent, ChannelKind, CoreInput, CoreOutput, DisconnectReason, LocalCommand,
@@ -128,6 +135,7 @@ pub const fn expected_channel(msg: &WireMessage) -> ChannelKind {
         | WireMessage::PatternChange(_)
         | WireMessage::AudioRoutingUpdate(_)
         | WireMessage::AudioSignal(_)
+        | WireMessage::ParamControl(_)
         | WireMessage::PermissionsUpdate(_)
         | WireMessage::ProtocolError(_) => ChannelKind::Reliable,
     }
@@ -151,6 +159,8 @@ pub struct HostCore {
     clock_writer: Option<ClockWriter>,
     audio_routing: AudioRoutingState,
     active_audio_senders: BTreeSet<PeerId>,
+    param_control_grants: BTreeSet<(PeerId, PeerId)>,
+    pending_param_requests: BTreeSet<(PeerId, PeerId)>,
 }
 
 impl HostCore {
@@ -181,6 +191,8 @@ impl HostCore {
             clock_writer: None,
             audio_routing: AudioRoutingState::default(),
             active_audio_senders: BTreeSet::new(),
+            param_control_grants: BTreeSet::new(),
+            pending_param_requests: BTreeSet::new(),
         })
     }
 
@@ -211,6 +223,16 @@ impl HostCore {
     /// Current Host-governed `jam-audio` routing & Mixer designation.
     pub const fn audio_routing(&self) -> AudioRoutingState {
         self.audio_routing
+    }
+
+    /// Active approved `(requester, target)` remote parameter-control grants.
+    pub const fn param_control_grants(&self) -> &BTreeSet<(PeerId, PeerId)> {
+        &self.param_control_grants
+    }
+
+    /// Pending `(requester, target)` remote parameter-control requests awaiting approval.
+    pub const fn pending_param_requests(&self) -> &BTreeSet<(PeerId, PeerId)> {
+        &self.pending_param_requests
     }
 
     /// Current roster including the Host (`PeerId = 0`) and all authenticated Guests.
@@ -432,6 +454,9 @@ impl HostCore {
             WireMessage::AudioSignal(audio_signal) => {
                 self.handle_audio_signal(sender, audio_signal, out);
             }
+            WireMessage::ParamControl(control) => {
+                self.handle_param_control(sender, control, out);
+            }
             // Host-only messages are never accepted from Guests.
             WireMessage::Welcome(_)
             | WireMessage::RosterUpdate(_)
@@ -505,9 +530,11 @@ impl HostCore {
         out: &mut Vec<CoreOutput>,
     ) {
         let sanitized = sanitize_profile_update(profile);
+        let app_type_changed;
         if sender == HOST_PEER_ID {
+            app_type_changed = self.host_info.app_type != sanitized.app_type;
             let changed = self.host_info.display_name != sanitized.display_name
-                || self.host_info.app_type != sanitized.app_type
+                || app_type_changed
                 || self.host_info.pattern_schema != sanitized.pattern_schema
                 || self.host_info.supported_cc != sanitized.supported_cc;
             if !changed {
@@ -525,8 +552,9 @@ impl HostCore {
             && session.authenticated
             && let Some(info) = session.info.as_mut()
         {
+            app_type_changed = info.app_type != sanitized.app_type;
             let changed = info.display_name != sanitized.display_name
-                || info.app_type != sanitized.app_type
+                || app_type_changed
                 || info.pattern_schema != sanitized.pattern_schema
                 || info.supported_cc != sanitized.supported_cc;
             if !changed {
@@ -540,6 +568,9 @@ impl HostCore {
             return;
         }
 
+        if app_type_changed {
+            self.revoke_ineligible_param_grants_for(sender, out);
+        }
         self.broadcast_roster(out);
     }
 
@@ -698,30 +729,60 @@ impl HostCore {
             return;
         }
 
-        let deliver_to_host = |out: &mut Vec<CoreOutput>| {
-            out.push(CoreOutput::AppEvent(AppEvent::MidiReceived(
-                ScheduledMidiEvent::from_cc(sender, cc, now_us),
-            )));
-        };
-
         match cc.target {
-            TargetPeer::Host => {
-                if sender != HOST_PEER_ID {
-                    deliver_to_host(out);
+            TargetPeer::Host | TargetPeer::Peer(HOST_PEER_ID) => {
+                if sender == HOST_PEER_ID {
+                    self.report_param_error(
+                        sender,
+                        ErrorCode::PermissionDenied,
+                        "cannot target self with remote parameter control",
+                        out,
+                    );
+                    return;
                 }
+                if !self.is_param_control_authorized(sender, HOST_PEER_ID) {
+                    self.report_param_error(
+                        sender,
+                        ErrorCode::PermissionDenied,
+                        "targeted remote parameter control requires eligible app_type and accepted approval",
+                        out,
+                    );
+                    return;
+                }
+                out.push(CoreOutput::AppEvent(AppEvent::MidiReceived(
+                    ScheduledMidiEvent::from_cc_targeted(sender, cc, true, now_us),
+                )));
             }
             TargetPeer::Peer(dest) => {
-                if dest == HOST_PEER_ID {
-                    deliver_to_host(out);
-                } else if self.is_authenticated_guest(dest) {
-                    self.send_to(dest, sender, WireMessage::MidiCC(cc), out);
-                } else {
-                    self.report_unknown_target(sender, dest, out);
+                if dest == sender {
+                    self.report_param_error(
+                        sender,
+                        ErrorCode::PermissionDenied,
+                        "cannot target self with remote parameter control",
+                        out,
+                    );
+                    return;
                 }
+                if !self.is_authenticated_guest(dest) {
+                    self.report_unknown_target(sender, dest, out);
+                    return;
+                }
+                if !self.is_param_control_authorized(sender, dest) {
+                    self.report_param_error(
+                        sender,
+                        ErrorCode::PermissionDenied,
+                        "targeted remote parameter control requires eligible app_type and accepted approval",
+                        out,
+                    );
+                    return;
+                }
+                self.send_to(dest, sender, WireMessage::MidiCC(cc), out);
             }
             TargetPeer::Broadcast => {
                 if sender != HOST_PEER_ID {
-                    deliver_to_host(out);
+                    out.push(CoreOutput::AppEvent(AppEvent::MidiReceived(
+                        ScheduledMidiEvent::from_cc_targeted(sender, cc, false, now_us),
+                    )));
                 }
                 self.broadcast_except(sender, sender, WireMessage::MidiCC(cc), out);
             }
@@ -856,6 +917,39 @@ impl HostCore {
             }
             LocalCommand::SendAudioSignal(signal) => {
                 self.handle_audio_signal(HOST_PEER_ID, signal, out);
+            }
+            LocalCommand::RequestParamControl { target } => {
+                self.handle_param_control(
+                    HOST_PEER_ID,
+                    ParamControl {
+                        target,
+                        action: ParamControlKind::Request,
+                    },
+                    out,
+                );
+            }
+            LocalCommand::RespondParamControl {
+                requester,
+                accepted,
+            } => {
+                self.handle_param_control(
+                    HOST_PEER_ID,
+                    ParamControl {
+                        target: peer_to_target(requester),
+                        action: ParamControlKind::Response { accepted },
+                    },
+                    out,
+                );
+            }
+            LocalCommand::RevokeParamControl { peer_id } => {
+                self.handle_param_control(
+                    HOST_PEER_ID,
+                    ParamControl {
+                        target: peer_to_target(peer_id),
+                        action: ParamControlKind::Revoke,
+                    },
+                    out,
+                );
             }
             LocalCommand::SetPeerPermissions {
                 peer_id,
@@ -1201,6 +1295,206 @@ impl HostCore {
         }
     }
 
+    fn handle_param_control(
+        &mut self,
+        sender: PeerId,
+        control: ParamControl,
+        out: &mut Vec<CoreOutput>,
+    ) {
+        let dest = match control.target {
+            TargetPeer::Broadcast => {
+                self.report_param_error(
+                    sender,
+                    ErrorCode::PermissionDenied,
+                    "parameter control messages cannot be broadcast",
+                    out,
+                );
+                return;
+            }
+            TargetPeer::Host => HOST_PEER_ID,
+            TargetPeer::Peer(id) => id,
+        };
+        if dest == sender {
+            self.report_param_error(
+                sender,
+                ErrorCode::PermissionDenied,
+                "cannot send parameter control message to self",
+                out,
+            );
+            return;
+        }
+        if dest != HOST_PEER_ID && !self.is_authenticated_guest(dest) {
+            self.report_unknown_target(sender, dest, out);
+            return;
+        }
+
+        match control.action {
+            ParamControlKind::Request => {
+                if !self.is_param_pair_eligible(sender, dest) {
+                    self.report_param_error(
+                        sender,
+                        ErrorCode::PermissionDenied,
+                        "incompatible app types for remote parameter control",
+                        out,
+                    );
+                    return;
+                }
+                if self.param_control_grants.contains(&(sender, dest))
+                    || !self.pending_param_requests.insert((sender, dest))
+                {
+                    return;
+                }
+                self.deliver_param_control(dest, sender, dest, ParamControlKind::Request, out);
+            }
+            ParamControlKind::Response { accepted } => {
+                let (requester, target) = (dest, sender);
+                if !self.pending_param_requests.remove(&(requester, target)) {
+                    self.report_param_error(
+                        sender,
+                        ErrorCode::PermissionDenied,
+                        "no pending parameter control request from peer",
+                        out,
+                    );
+                    return;
+                }
+                if accepted {
+                    if !self.is_param_pair_eligible(requester, target) {
+                        self.report_param_error(
+                            sender,
+                            ErrorCode::PermissionDenied,
+                            "incompatible app types for remote parameter control",
+                            out,
+                        );
+                        self.deliver_param_control(
+                            requester,
+                            requester,
+                            target,
+                            ParamControlKind::Response { accepted: false },
+                            out,
+                        );
+                        return;
+                    }
+                    self.param_control_grants.insert((requester, target));
+                }
+                let action = ParamControlKind::Response { accepted };
+                self.deliver_param_control(requester, requester, target, action, out);
+                self.deliver_param_control(target, requester, target, action, out);
+            }
+            ParamControlKind::Revoke => {
+                for (requester, target) in [(sender, dest), (dest, sender)] {
+                    let removed_pending = self.pending_param_requests.remove(&(requester, target));
+                    let removed_grant = self.param_control_grants.remove(&(requester, target));
+                    if removed_pending || removed_grant {
+                        self.notify_param_revoked(requester, target, out);
+                    }
+                }
+            }
+        }
+    }
+
+    fn peer_app_type(&self, peer_id: PeerId) -> Option<&str> {
+        if peer_id == HOST_PEER_ID {
+            Some(self.host_info.app_type.as_str())
+        } else {
+            self.peers
+                .get(&peer_id)
+                .filter(|s| s.authenticated)
+                .and_then(|s| s.info.as_ref())
+                .map(|info| info.app_type.as_str())
+        }
+    }
+
+    fn is_param_pair_eligible(&self, requester: PeerId, target: PeerId) -> bool {
+        let (Some(req_app), Some(tgt_app)) =
+            (self.peer_app_type(requester), self.peer_app_type(target))
+        else {
+            return false;
+        };
+        is_param_control_eligible(req_app, tgt_app)
+    }
+
+    fn is_param_control_authorized(&self, requester: PeerId, target: PeerId) -> bool {
+        self.param_control_grants.contains(&(requester, target))
+            && self.is_param_pair_eligible(requester, target)
+    }
+
+    /// Deliver a canonical `(requester, target)` parameter-control action to `recipient`.
+    /// On the wire, `envelope.sender` is always `requester` and `msg.target` is always `target`.
+    fn deliver_param_control(
+        &self,
+        recipient: PeerId,
+        requester: PeerId,
+        target: PeerId,
+        action: ParamControlKind,
+        out: &mut Vec<CoreOutput>,
+    ) {
+        if recipient == HOST_PEER_ID {
+            let event = match action {
+                ParamControlKind::Request => AppEvent::ParamControlRequested { requester },
+                ParamControlKind::Response { accepted } => AppEvent::ParamControlResponded {
+                    requester,
+                    target,
+                    accepted,
+                },
+                ParamControlKind::Revoke => AppEvent::ParamControlRevoked { requester, target },
+            };
+            out.push(CoreOutput::AppEvent(event));
+        } else if self.is_authenticated_guest(recipient) {
+            self.send_to(
+                recipient,
+                requester,
+                WireMessage::ParamControl(ParamControl {
+                    target: peer_to_target(target),
+                    action,
+                }),
+                out,
+            );
+        }
+    }
+
+    fn notify_param_revoked(&self, requester: PeerId, target: PeerId, out: &mut Vec<CoreOutput>) {
+        self.deliver_param_control(requester, requester, target, ParamControlKind::Revoke, out);
+        if target != requester {
+            self.deliver_param_control(target, requester, target, ParamControlKind::Revoke, out);
+        }
+    }
+
+    /// Remove any pending requests or active grants involving `changed_peer_id` that are
+    /// no longer eligible after an `app_type` change, notifying both surviving peers.
+    pub(crate) fn revoke_ineligible_param_grants_for(
+        &mut self,
+        changed_peer_id: PeerId,
+        out: &mut Vec<CoreOutput>,
+    ) {
+        let to_revoke: Vec<(PeerId, PeerId)> = self
+            .pending_param_requests
+            .iter()
+            .chain(self.param_control_grants.iter())
+            .filter(|&&(req, tgt)| {
+                (req == changed_peer_id || tgt == changed_peer_id)
+                    && !self.is_param_pair_eligible(req, tgt)
+            })
+            .copied()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        for (requester, target) in to_revoke {
+            self.pending_param_requests.remove(&(requester, target));
+            self.param_control_grants.remove(&(requester, target));
+            self.notify_param_revoked(requester, target, out);
+        }
+    }
+
+    fn report_param_error(
+        &self,
+        sender: PeerId,
+        code: ErrorCode,
+        detail: &str,
+        out: &mut Vec<CoreOutput>,
+    ) {
+        self.report_audio_error(sender, code, detail, out);
+    }
+
     fn apply_local_transport(
         &mut self,
         req: TransportRequest,
@@ -1273,6 +1567,20 @@ impl HostCore {
             && let Some(mixer_id) = self.audio_routing.mixer_peer_id
         {
             self.deliver_audio_signal(mixer_id, peer_id, AudioSignalKind::Stop, out);
+        }
+        let affected_param_pairs: Vec<(PeerId, PeerId)> = self
+            .pending_param_requests
+            .iter()
+            .chain(self.param_control_grants.iter())
+            .filter(|&&(req, tgt)| req == peer_id || tgt == peer_id)
+            .copied()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        for (requester, target) in affected_param_pairs {
+            self.pending_param_requests.remove(&(requester, target));
+            self.param_control_grants.remove(&(requester, target));
+            self.notify_param_revoked(requester, target, out);
         }
         if removed.authenticated {
             out.push(CoreOutput::AppEvent(AppEvent::PeerLeft { peer_id, reason }));
@@ -1440,6 +1748,8 @@ pub struct GuestCore {
     permissions: Permissions,
     roster: Vec<PeerInfo>,
     audio_routing: AudioRoutingState,
+    param_control_grants: BTreeSet<(PeerId, PeerId)>,
+    pending_param_requests: BTreeSet<(PeerId, PeerId)>,
     clock_sync: ClockSync,
     last_host_seen_us: u64,
     snapshot: ClockSnapshot,
@@ -1459,6 +1769,8 @@ impl GuestCore {
             permissions: Permissions::NONE,
             roster: Vec::new(),
             audio_routing: AudioRoutingState::default(),
+            param_control_grants: BTreeSet::new(),
+            pending_param_requests: BTreeSet::new(),
             clock_sync: ClockSync::new(0),
             last_host_seen_us: 0,
             snapshot,
@@ -1492,6 +1804,16 @@ impl GuestCore {
     /// Current session `jam-audio` routing configuration.
     pub const fn audio_routing(&self) -> AudioRoutingState {
         self.audio_routing
+    }
+
+    /// Active approved `(requester, target)` remote parameter-control grants involving this Guest.
+    pub const fn param_control_grants(&self) -> &BTreeSet<(PeerId, PeerId)> {
+        &self.param_control_grants
+    }
+
+    /// Pending incoming `(requester, target)` remote parameter-control requests awaiting decision.
+    pub const fn pending_param_requests(&self) -> &BTreeSet<(PeerId, PeerId)> {
+        &self.pending_param_requests
     }
 
     /// Latest [`ClockSnapshot`] synchronized with the Host.
@@ -1531,6 +1853,7 @@ impl GuestCore {
                     self.phase = GuestPhase::Disconnected;
                     self.audio_routing = AudioRoutingState::default();
                     self.pending_profile_update = false;
+                    self.clear_param_control_state();
                     out.push(CoreOutput::AppEvent(AppEvent::HostDisconnected {
                         reason: DisconnectReason::Closed,
                     }));
@@ -1553,12 +1876,21 @@ impl GuestCore {
         out
     }
 
+    fn clear_param_control_state(&mut self) {
+        self.param_control_grants.clear();
+        self.pending_param_requests.clear();
+    }
+
     fn on_host_connected(&mut self, now_us: u64, out: &mut Vec<CoreOutput>) {
         self.phase = GuestPhase::Handshaking;
         self.assigned_peer_id = None;
         self.permissions = Permissions::NONE;
         self.audio_routing = AudioRoutingState::default();
+<<<<<<< HEAD
         self.pending_profile_update = false;
+=======
+        self.clear_param_control_state();
+>>>>>>> 47f8d03 (feat(core,wasm,native): add remote parameter control consent & is_targeted MIDI metadata (#47))
         self.last_host_seen_us = now_us;
         self.clock_sync = ClockSync::new(now_us);
 
@@ -1578,6 +1910,7 @@ impl GuestCore {
             self.phase = GuestPhase::Disconnected;
             self.audio_routing = AudioRoutingState::default();
             self.pending_profile_update = false;
+            self.clear_param_control_state();
             out.push(CoreOutput::ClosePeer {
                 peer_id: HOST_PEER_ID,
             });
@@ -1727,8 +2060,12 @@ impl GuestCore {
                 )));
             }
             WireMessage::MidiCC(cc) => {
+                let is_targeted = matches!(
+                    cc.target,
+                    TargetPeer::Peer(id) if Some(id) == self.assigned_peer_id
+                );
                 out.push(CoreOutput::AppEvent(AppEvent::MidiReceived(
-                    ScheduledMidiEvent::from_cc(envelope.sender, cc, now_us),
+                    ScheduledMidiEvent::from_cc_targeted(envelope.sender, cc, is_targeted, now_us),
                 )));
             }
             WireMessage::PatternChange(pattern) => {
@@ -1747,10 +2084,17 @@ impl GuestCore {
                     signal: audio_signal.signal,
                 }));
             }
+            WireMessage::ParamControl(control) => {
+                self.handle_param_control(envelope.sender, control, out);
+            }
             WireMessage::KickPeer(kick) => {
                 self.phase = GuestPhase::Disconnected;
                 self.audio_routing = AudioRoutingState::default();
+<<<<<<< HEAD
                 self.pending_profile_update = false;
+=======
+                self.clear_param_control_state();
+>>>>>>> 47f8d03 (feat(core,wasm,native): add remote parameter control consent & is_targeted MIDI metadata (#47))
                 out.push(CoreOutput::ClosePeer {
                     peer_id: HOST_PEER_ID,
                 });
@@ -1761,7 +2105,11 @@ impl GuestCore {
             WireMessage::Goodbye => {
                 self.phase = GuestPhase::Disconnected;
                 self.audio_routing = AudioRoutingState::default();
+<<<<<<< HEAD
                 self.pending_profile_update = false;
+=======
+                self.clear_param_control_state();
+>>>>>>> 47f8d03 (feat(core,wasm,native): add remote parameter control consent & is_targeted MIDI metadata (#47))
                 out.push(CoreOutput::ClosePeer {
                     peer_id: HOST_PEER_ID,
                 });
@@ -1780,6 +2128,50 @@ impl GuestCore {
             | WireMessage::PeerProfileUpdate(_)
             | WireMessage::SyncPing(_)
             | WireMessage::TransportRequest(_) => {}
+        }
+    }
+
+    fn handle_param_control(
+        &mut self,
+        requester: PeerId,
+        control: ParamControl,
+        out: &mut Vec<CoreOutput>,
+    ) {
+        let target = match control.target {
+            TargetPeer::Host => HOST_PEER_ID,
+            TargetPeer::Peer(id) => id,
+            TargetPeer::Broadcast => return,
+        };
+        match control.action {
+            ParamControlKind::Request => {
+                if Some(target) == self.assigned_peer_id {
+                    self.pending_param_requests.insert((requester, target));
+                    out.push(CoreOutput::AppEvent(AppEvent::ParamControlRequested {
+                        requester,
+                    }));
+                }
+            }
+            ParamControlKind::Response { accepted } => {
+                self.pending_param_requests.remove(&(requester, target));
+                if accepted {
+                    self.param_control_grants.insert((requester, target));
+                } else {
+                    self.param_control_grants.remove(&(requester, target));
+                }
+                out.push(CoreOutput::AppEvent(AppEvent::ParamControlResponded {
+                    requester,
+                    target,
+                    accepted,
+                }));
+            }
+            ParamControlKind::Revoke => {
+                self.pending_param_requests.remove(&(requester, target));
+                self.param_control_grants.remove(&(requester, target));
+                out.push(CoreOutput::AppEvent(AppEvent::ParamControlRevoked {
+                    requester,
+                    target,
+                }));
+            }
         }
     }
 
@@ -1810,7 +2202,11 @@ impl GuestCore {
                 self.send_to_host(WireMessage::Goodbye, out);
                 self.phase = GuestPhase::Disconnected;
                 self.audio_routing = AudioRoutingState::default();
+<<<<<<< HEAD
                 self.pending_profile_update = false;
+=======
+                self.clear_param_control_state();
+>>>>>>> 47f8d03 (feat(core,wasm,native): add remote parameter control consent & is_targeted MIDI metadata (#47))
                 out.push(CoreOutput::ClosePeer {
                     peer_id: HOST_PEER_ID,
                 });
@@ -1880,6 +2276,50 @@ impl GuestCore {
             }
             LocalCommand::SendAudioSignal(signal) => {
                 self.send_audio_signal(signal, out);
+            }
+            LocalCommand::RequestParamControl { target } => {
+                let my_id = self.assigned_peer_id.unwrap_or(0);
+                if matches!(target, TargetPeer::Broadcast)
+                    || matches!(target, TargetPeer::Peer(id) if Some(id) == self.assigned_peer_id)
+                {
+                    out.push(CoreOutput::AppEvent(AppEvent::ProtocolError {
+                        peer_id: my_id,
+                        error: ProtocolError {
+                            code: ErrorCode::PermissionDenied,
+                            detail: "invalid target for remote parameter control request"
+                                .to_string(),
+                        },
+                    }));
+                    return;
+                }
+                self.send_to_host(
+                    WireMessage::ParamControl(ParamControl {
+                        target,
+                        action: ParamControlKind::Request,
+                    }),
+                    out,
+                );
+            }
+            LocalCommand::RespondParamControl {
+                requester,
+                accepted,
+            } => {
+                self.send_to_host(
+                    WireMessage::ParamControl(ParamControl {
+                        target: peer_to_target(requester),
+                        action: ParamControlKind::Response { accepted },
+                    }),
+                    out,
+                );
+            }
+            LocalCommand::RevokeParamControl { peer_id } => {
+                self.send_to_host(
+                    WireMessage::ParamControl(ParamControl {
+                        target: peer_to_target(peer_id),
+                        action: ParamControlKind::Revoke,
+                    }),
+                    out,
+                );
             }
             LocalCommand::SetPeerPermissions { .. }
             | LocalCommand::SetDefaultGuestPermissions { .. }
@@ -2144,6 +2584,7 @@ fn sanitize_str(input: &str, fallback: &str) -> String {
     trimmed.chars().take(MAX_DISPLAY_STR_LEN).collect()
 }
 
+<<<<<<< HEAD
 fn sanitize_optional_str(input: Option<&str>) -> Option<String> {
     let cleaned: String = input?
         .chars()
@@ -2190,5 +2631,131 @@ fn sanitize_profile_update(update: PeerProfileUpdate) -> PeerProfileUpdate {
         app_type: sanitize_str(&update.app_type, "unknown"),
         supported_cc: sanitize_supported_cc(update.supported_cc),
         pattern_schema: sanitize_optional_str(update.pattern_schema.as_deref()),
+    }
+}
+
+fn is_param_control_eligible(requester_app: &str, target_app: &str) -> bool {
+    requester_app == "controller"
+        || (requester_app != "unknown" && !requester_app.is_empty() && requester_app == target_app)
+}
+
+const fn peer_to_target(peer_id: PeerId) -> TargetPeer {
+    if peer_id == HOST_PEER_ID {
+        TargetPeer::Host
+    } else {
+        TargetPeer::Peer(peer_id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn authenticate_guest(host: &mut HostCore, peer_id: PeerId, name: &str, app_type: &str) {
+        let _ = host.handle_input(CoreInput::PeerConnected {
+            peer_id,
+            now_us: 100,
+        });
+        let hello = encode_envelope(&WireEnvelope {
+            version: PROTOCOL_VERSION,
+            sender: 0,
+            message: WireMessage::PeerHello(PeerHello {
+                display_name: name.to_string(),
+                app_type: app_type.to_string(),
+                app_version: "1.0.0".to_string(),
+                supported_cc: Vec::new(),
+                pattern_schema: None,
+            }),
+        })
+        .expect("encode hello");
+        let _ = host.handle_input(CoreInput::PacketReceived {
+            peer_id,
+            channel: ChannelKind::Reliable,
+            now_us: 200,
+            bytes: hello,
+        });
+    }
+
+    #[test]
+    fn param_control_eligibility_rules() {
+        assert!(is_param_control_eligible("controller", "jam303"));
+        assert!(is_param_control_eligible("controller", "unknown"));
+        assert!(is_param_control_eligible("controller", "controller"));
+        assert!(is_param_control_eligible("jam303", "jam303"));
+        assert!(!is_param_control_eligible("jam909", "jam303"));
+        assert!(!is_param_control_eligible("visualizer", "jam303"));
+        assert!(!is_param_control_eligible("unknown", "unknown"));
+        assert!(!is_param_control_eligible("", ""));
+    }
+
+    #[test]
+    fn revoke_ineligible_param_grants_for_clears_and_notifies_both_peers() {
+        let mut host = HostCore::new(
+            HostConfig::new(PeerConfig::new("Host", "jam303", "1.0.0")),
+            0,
+        )
+        .expect("host init");
+        authenticate_guest(&mut host, 1, "SynthA", "jam303");
+        authenticate_guest(&mut host, 2, "Ctrl", "controller");
+        authenticate_guest(&mut host, 3, "SynthB", "jam303");
+
+        // Grant (1 -> 0), grant (2 -> 1), and pending (3 -> 1)
+        host.param_control_grants.insert((1, HOST_PEER_ID));
+        host.param_control_grants.insert((2, 1));
+        host.pending_param_requests.insert((3, 1));
+
+        // Guest 1 switches from jam303 -> jam909:
+        // (1 -> 0) and pending (3 -> 1) become ineligible; (2 -> 1) (controller -> jam909) stays valid!
+        if let Some(info) = host.peers.get_mut(&1).and_then(|s| s.info.as_mut()) {
+            info.app_type = "jam909".to_string();
+        }
+        let mut out = Vec::new();
+        host.revoke_ineligible_param_grants_for(1, &mut out);
+
+        assert!(!host.param_control_grants().contains(&(1, HOST_PEER_ID)));
+        assert!(!host.pending_param_requests().contains(&(3, 1)));
+        assert!(host.param_control_grants().contains(&(2, 1)));
+
+        assert!(out.iter().any(|o| matches!(
+            o,
+            CoreOutput::AppEvent(AppEvent::ParamControlRevoked {
+                requester: 1,
+                target: HOST_PEER_ID
+            })
+        )));
+        // Guest 1 and Guest 3 must both receive wire Revoke for (3, 1).
+        for recipient in [1u32, 3u32] {
+            assert!(out.iter().any(|o| match o {
+                CoreOutput::SendPacket {
+                    peer_id,
+                    channel: ChannelKind::Reliable,
+                    bytes,
+                } if *peer_id == recipient => {
+                    decode_envelope(bytes).is_ok_and(|env| {
+                        env.sender == 3
+                            && env.message
+                                == WireMessage::ParamControl(ParamControl {
+                                    target: TargetPeer::Peer(1),
+                                    action: ParamControlKind::Revoke,
+                                })
+                    })
+                }
+                _ => false,
+            }));
+        }
+
+        // Guest 2 (controller) switches to visualizer -> (2 -> 1) (jam909) becomes ineligible.
+        if let Some(info) = host.peers.get_mut(&2).and_then(|s| s.info.as_mut()) {
+            info.app_type = "visualizer".to_string();
+        }
+        out.clear();
+        host.revoke_ineligible_param_grants_for(2, &mut out);
+        assert!(host.param_control_grants().is_empty());
+        assert!(
+            out.iter()
+                .filter(|o| matches!(o, CoreOutput::SendPacket { .. }))
+                .count()
+                == 2
+        );
     }
 }

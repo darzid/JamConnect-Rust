@@ -26,10 +26,11 @@ pub use clock::{
 pub use protocol::{
     AudioRoutingState, AudioSignal, AudioSignalKind, CcParameterSpec, ErrorCode, HOST_PEER_ID,
     KickPeer, LIVENESS_TIMEOUT_US, MAX_AUDIO_SDP_BYTES, MAX_REALTIME_DATAGRAM_BYTES,
-    MAX_RELIABLE_MESSAGE_BYTES, MidiCC, MidiNote, PROTOCOL_VERSION, PatternChange, PeerHello,
-    PeerId, PeerInfo, PeerProfileUpdate, Permissions, PermissionsUpdate, ProtocolError,
-    QuantizeGrid, RosterUpdate, SyncPing, SyncPong, TargetPeer, TransportRequest, TransportState,
-    Welcome, WireEnvelope, WireMessage, decode_envelope, encode_envelope, prefer_musical_opus_sdp,
+    MAX_RELIABLE_MESSAGE_BYTES, MidiCC, MidiNote, PROTOCOL_VERSION, ParamControl, ParamControlKind,
+    PatternChange, PeerHello, PeerId, PeerInfo, PeerProfileUpdate, Permissions, PermissionsUpdate,
+    ProtocolError, QuantizeGrid, RosterUpdate, SyncPing, SyncPong, TargetPeer, TransportRequest,
+    TransportState, Welcome, WireEnvelope, WireMessage, decode_envelope, encode_envelope,
+    prefer_musical_opus_sdp,
 };
 pub use sdp::{
     ANSWER_PREFIX, CompactAddress, CompactCandidate, CompactSdp, CompactSdpKind,

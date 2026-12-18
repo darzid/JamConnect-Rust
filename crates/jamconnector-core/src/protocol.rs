@@ -94,6 +94,22 @@ pub struct AudioSignal {
     pub signal: AudioSignalKind,
 }
 
+/// Action for remote parameter-control consent signaling over `jam-reliable`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ParamControlKind {
+    Request,
+    Response { accepted: bool },
+    Revoke,
+}
+
+/// Routed consent message governing targeted remote `MidiCC` parameter changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParamControl {
+    pub target: TargetPeer,
+    pub action: ParamControlKind,
+}
+
 /// Outer CBOR framing envelope for every WebRTC DataChannel packet.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WireEnvelope {
@@ -151,6 +167,10 @@ pub enum WireMessage {
     AudioRoutingUpdate(AudioRoutingState),
     #[serde(rename = "audio_sig")]
     AudioSignal(AudioSignal),
+
+    // --- Remote Parameter Control Consent (jam-reliable) ---
+    #[serde(rename = "param_ctrl")]
+    ParamControl(ParamControl),
 
     // --- Governance & Errors (jam-reliable) ---
     #[serde(rename = "perms")]
@@ -656,6 +676,38 @@ mod tests {
         assert!(tuned_inserted.contains(
             "a=fmtp:111 minptime=10;useinbandfec=1;stereo=1;sprop-stereo=1;maxaveragebitrate=128000\r\n"
         ));
+    }
+
+    #[test]
+    fn param_control_round_trip_and_size_budget() {
+        let actions = [
+            ParamControlKind::Request,
+            ParamControlKind::Response { accepted: true },
+            ParamControlKind::Response { accepted: false },
+            ParamControlKind::Revoke,
+        ];
+        for target in [TargetPeer::Host, TargetPeer::Peer(2)] {
+            for action in actions {
+                let env = WireEnvelope {
+                    version: PROTOCOL_VERSION,
+                    sender: 1,
+                    message: WireMessage::ParamControl(ParamControl { target, action }),
+                };
+                let bytes = encode_envelope(&env).expect("encode ParamControl");
+                assert!(
+                    bytes.len() < MAX_REALTIME_DATAGRAM_BYTES,
+                    "ParamControl exceeded size budget: {} bytes",
+                    bytes.len()
+                );
+                assert!(
+                    bytes.len() < 120,
+                    "ParamControl should stay compact (<120B), got {}B",
+                    bytes.len()
+                );
+                let decoded = decode_envelope(&bytes).expect("decode ParamControl");
+                assert_eq!(decoded, env);
+            }
+        }
     }
 
     #[test]

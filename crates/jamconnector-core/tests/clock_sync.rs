@@ -581,6 +581,7 @@ fn spsc_midi_ring_buffer_is_fifo_lossless_and_bounded() {
                     cc: (i % 128) as u8,
                     value: (i % 16_384) as u16,
                     is_14bit: true,
+                    is_targeted: true,
                 }
             );
         }
@@ -588,4 +589,65 @@ fn spsc_midi_ring_buffer_is_fifo_lossless_and_bounded() {
 
     prod_thread.join().expect("producer thread");
     assert!(consumer.is_empty());
+
+    // Verify bit 4 (is_targeted) does not collide with bit 5 (value LSB) across boundary values.
+    let boundary_cases = [
+        (TargetPeer::Broadcast, 0u16, false, false),
+        (TargetPeer::Broadcast, 16_383u16, true, false),
+        (TargetPeer::Broadcast, 127u16, false, false),
+        (TargetPeer::Host, 0u16, false, true),
+        (TargetPeer::Peer(42), 16_383u16, true, true),
+        (TargetPeer::Peer(42), 127u16, false, true),
+    ];
+    for (target, value, is_14bit, expected_targeted) in boundary_cases {
+        let ev = ScheduledMidiEvent::from_cc(
+            12,
+            MidiCC {
+                target,
+                channel: 15,
+                cc: 127,
+                value,
+                is_14bit,
+            },
+            777_777,
+        );
+        assert!(prod.push(ev).is_ok());
+        let popped = cons.pop().expect("pop boundary CC");
+        assert_eq!(popped, ev);
+        assert_eq!(
+            popped.payload,
+            ScheduledMidiPayload::ControlChange {
+                channel: 15,
+                cc: 127,
+                value,
+                is_14bit,
+                is_targeted: expected_targeted,
+            }
+        );
+    }
+
+    // Verify explicit override via from_cc_targeted (used by GuestCore).
+    let overridden = ScheduledMidiEvent::from_cc_targeted(
+        5,
+        MidiCC {
+            target: TargetPeer::Peer(99),
+            channel: 2,
+            cc: 71,
+            value: 65,
+            is_14bit: false,
+        },
+        false,
+        888_888,
+    );
+    assert!(prod.push(overridden).is_ok());
+    assert_eq!(
+        cons.pop().expect("pop overridden CC").payload,
+        ScheduledMidiPayload::ControlChange {
+            channel: 2,
+            cc: 71,
+            value: 65,
+            is_14bit: false,
+            is_targeted: false,
+        }
+    );
 }

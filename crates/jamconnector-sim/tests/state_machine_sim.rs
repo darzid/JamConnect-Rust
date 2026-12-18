@@ -262,6 +262,7 @@ fn guest_to_guest_scheduled_midi_routing_and_anti_spoofing() {
             cc: 74,
             value: 12_345,
             is_14bit: true,
+            is_targeted: false,
         }
     );
     // Originator g1 must NOT receive its own broadcast echo.
