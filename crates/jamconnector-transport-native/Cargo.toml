@@ -1,0 +1,13 @@
+[package]
+name = "jamconnector-transport-native"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Native Tokio + webrtc-rs RTCPeerConnection transport and runtime driver for JamConnect"
+
+[dependencies]
+bytes.workspace = true
+jamconnector-core = { path = "../jamconnector-core" }
+tokio.workspace = true
+webrtc.workspace = true
