@@ -69,9 +69,26 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - working-directory: clients/web
-        run: npm test
-      - run: node --test scripts/test/release-scripts.test.mjs
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@wasm-pack
+      - name: Install TypeScript 5.8
+        run: npm install -g typescript@5.8
+      - name: Run release script tests
+        run: node --test scripts/test/release-scripts.test.mjs
+      - name: Typecheck & unit-test Web Client
+        working-directory: clients/web
+        run: |
+          npm run typecheck
+          npm test
+      - name: Build WASM + TypeScript package & verify NPM packaging
+        working-directory: clients/web
+        run: |
+          npm run build
+          npm run test:packaging
+          npm pack --dry-run
 
   ci-gate:
     name: CI Gate
