@@ -377,6 +377,286 @@
       gap: 4px;
     }
 
+    .audio-routing-box {
+      border-top: 1px solid var(--border);
+      padding-top: 10px;
+      margin-top: 4px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .mixer-panel {
+      border-color: #334155;
+      background: linear-gradient(180deg, #131c2e 0%, #0b111e 100%);
+    }
+
+    .mixer-desk {
+      background: #060911;
+      border: 1px solid #1e293b;
+      border-radius: 12px;
+      padding: 14px;
+      display: flex;
+      align-items: stretch;
+      gap: 12px;
+      overflow-x: auto;
+      box-shadow: inset 0 2px 10px rgba(0, 0, 0, 0.7);
+    }
+
+    .mixer-strips {
+      display: flex;
+      align-items: stretch;
+      gap: 10px;
+      flex: 1 1 auto;
+      min-height: 280px;
+    }
+
+    .mixer-empty {
+      flex: 1 1 auto;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      text-align: center;
+      color: var(--muted);
+      font-size: 12px;
+      padding: 24px;
+      border: 1px dashed #1e293b;
+      border-radius: 10px;
+    }
+
+    .mixer-divider {
+      width: 2px;
+      background: linear-gradient(180deg, transparent, #334155, transparent);
+      margin: 4px 2px;
+      flex-shrink: 0;
+    }
+
+    .mixer-strip {
+      width: 118px;
+      flex-shrink: 0;
+      background: linear-gradient(180deg, #162033 0%, #0f172a 100%);
+      border: 1px solid #283548;
+      border-radius: 10px;
+      padding: 10px 8px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 8px;
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
+    }
+
+    .mixer-strip.master-strip {
+      width: 130px;
+      background: linear-gradient(180deg, #1c2438 0%, #111726 100%);
+      border-color: rgba(245, 158, 11, 0.5);
+    }
+
+    .mixer-strip-tag {
+      font-size: 9px;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--sky);
+      background: rgba(56, 189, 248, 0.12);
+      border: 1px solid rgba(56, 189, 248, 0.3);
+      border-radius: 999px;
+      padding: 2px 7px;
+      max-width: 100%;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .mixer-strip.master-strip .mixer-strip-tag {
+      color: var(--amber);
+      background: rgba(245, 158, 11, 0.14);
+      border-color: rgba(245, 158, 11, 0.4);
+    }
+
+    .mixer-strip-name {
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--text);
+      text-align: center;
+      max-width: 100%;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .mixer-btn-row {
+      display: flex;
+      gap: 6px;
+      width: 100%;
+      justify-content: center;
+    }
+
+    .mixer-mini-btn {
+      width: 30px;
+      height: 22px;
+      padding: 0;
+      font-size: 10px;
+      font-weight: 700;
+      border-radius: 5px;
+      background: #1e293b;
+      color: var(--muted);
+      border: 1px solid #334155;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .mixer-mini-btn.mute-active {
+      background: var(--danger);
+      color: #fff;
+      border-color: #fb7185;
+      box-shadow: 0 0 8px rgba(244, 63, 94, 0.45);
+    }
+
+    .mixer-mini-btn.solo-active {
+      background: var(--amber);
+      color: #0b1120;
+      border-color: #fbbf24;
+      box-shadow: 0 0 8px rgba(245, 158, 11, 0.45);
+    }
+
+    .mixer-fader-bay {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      height: 164px;
+      width: 100%;
+      padding: 6px 4px;
+      background: #080d18;
+      border: 1px solid #1e293b;
+      border-radius: 8px;
+    }
+
+    .mixer-scale {
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      height: 148px;
+      font-size: 8px;
+      color: #64748b;
+      text-align: right;
+      user-select: none;
+    }
+
+    .mixer-fader-wrap {
+      width: 28px;
+      height: 148px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      position: relative;
+    }
+
+    input[type="range"].mixer-vslider {
+      writing-mode: vertical-lr;
+      direction: rtl;
+      -webkit-appearance: slider-vertical;
+      appearance: none;
+      width: 24px;
+      height: 144px;
+      padding: 0;
+      margin: 0;
+      background: transparent;
+      cursor: ns-resize;
+    }
+
+    input[type="range"].mixer-vslider::-webkit-slider-runnable-track {
+      width: 6px;
+      background: #020617;
+      border: 1px solid #334155;
+      border-radius: 999px;
+    }
+
+    input[type="range"].mixer-vslider::-webkit-slider-thumb {
+      -webkit-appearance: none;
+      appearance: none;
+      width: 22px;
+      height: 12px;
+      margin-left: -9px;
+      border-radius: 3px;
+      background: linear-gradient(180deg, #e2e8f0 0%, #94a3b8 48%, #e2e8f0 100%);
+      border: 1px solid #0f172a;
+      box-shadow: 0 2px 5px rgba(0, 0, 0, 0.7);
+    }
+
+    input[type="range"].mixer-vslider::-moz-range-track {
+      width: 6px;
+      background: #020617;
+      border: 1px solid #334155;
+      border-radius: 999px;
+    }
+
+    input[type="range"].mixer-vslider::-moz-range-thumb {
+      width: 22px;
+      height: 12px;
+      border-radius: 3px;
+      background: linear-gradient(180deg, #e2e8f0 0%, #94a3b8 48%, #e2e8f0 100%);
+      border: 1px solid #0f172a;
+    }
+
+    .mixer-vu-meter {
+      display: flex;
+      flex-direction: column-reverse;
+      gap: 2px;
+      height: 144px;
+      width: 14px;
+      padding: 3px;
+      background: #020617;
+      border: 1px solid #1e293b;
+      border-radius: 4px;
+    }
+
+    .vu-seg {
+      flex: 1 1 0;
+      border-radius: 1.5px;
+      background: #172033;
+      transition: background-color 45ms linear, box-shadow 45ms linear;
+    }
+
+    .vu-seg.zone-green.lit {
+      background: #10b981;
+      box-shadow: 0 0 6px rgba(16, 185, 129, 0.75);
+    }
+
+    .vu-seg.zone-amber.lit {
+      background: #f59e0b;
+      box-shadow: 0 0 6px rgba(245, 158, 11, 0.8);
+    }
+
+    .vu-seg.zone-red.lit {
+      background: #f43f5e;
+      box-shadow: 0 0 7px rgba(244, 63, 94, 0.9);
+    }
+
+    .vu-seg.peak {
+      outline: 1px solid #f8fafc;
+      background: #f8fafc;
+    }
+
+    .mixer-db-readout {
+      font-size: 10px;
+      color: var(--accent);
+      background: #020617;
+      border: 1px solid #1e293b;
+      border-radius: 4px;
+      padding: 2px 6px;
+      width: 100%;
+      text-align: center;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .badge.mixer-badge {
+      background: rgba(245, 158, 11, 0.16);
+      border-color: rgba(245, 158, 11, 0.5);
+      color: var(--amber);
+    }
+
     [hidden] { display: none !important; }
   </style>
 </head>
@@ -393,6 +673,7 @@
       <div class="row">
         <span id="version-badge" class="badge">v--</span>
         <span id="sync-badge" class="badge">Sync: --</span>
+        <span id="audio-stream-badge" class="badge" hidden>Audio: Off</span>
         <button id="mute-btn" class="secondary" type="button">Audio: ON</button>
         <button id="disconnect-btn" class="danger" type="button" hidden>Disconnect</button>
       </div>
@@ -454,6 +735,21 @@
                 <button id="complete-handshake-btn" type="button">Complete Handshake</button>
                 <button id="host-scan-btn" class="secondary" type="button">Scan Answer QR</button>
               </div>
+            </div>
+          </div>
+
+          <div id="host-audio-routing-box" class="audio-routing-box">
+            <div class="row" style="justify-content: space-between; align-items: center;">
+              <label class="perm-item" for="audio-routing-enabled-toggle" style="font-size: 12px; font-weight: 700;">
+                <input id="audio-routing-enabled-toggle" type="checkbox" />
+                <span>Enable WebRTC Audio Streaming (jam-audio)</span>
+              </label>
+            </div>
+            <div class="field">
+              <label for="audio-mixer-select">Mixer Role Assignment (Audio Receiver)</label>
+              <select id="audio-mixer-select">
+                <option value="0">Host (Self)</option>
+              </select>
             </div>
           </div>
         </div>
@@ -566,6 +862,41 @@
           <div class="row">
             <button id="viz-test-note-btn" class="secondary" type="button">Trigger Test Burst</button>
           </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Hardware-Style Audio Mixer Console (Visible only when peer holds "mixer" role) -->
+    <section id="audio-mixer-panel" class="panel mixer-panel" hidden>
+      <h2 class="panel-title">
+        <span>Audio Mixer Console (Live WebRTC Streams)</span>
+        <span id="mixer-role-badge" class="badge mixer-badge">MIXER ACTIVE</span>
+      </h2>
+      <div class="mixer-desk">
+        <div id="mixer-strips-container" class="mixer-strips">
+          <div class="mixer-empty">Waiting for audio streams from peers with CAN_STREAM_AUDIO permission...</div>
+        </div>
+        <div class="mixer-divider"></div>
+        <div id="mixer-master-strip" class="mixer-strip master-strip">
+          <span class="mixer-strip-tag">MASTER BUS</span>
+          <div class="mixer-strip-name">Main Out</div>
+          <div class="mixer-btn-row">
+            <button id="mixer-master-mute-btn" class="mixer-mini-btn" type="button" aria-pressed="false" title="Mute Master Output">M</button>
+          </div>
+          <div class="mixer-fader-bay">
+            <div class="mixer-scale" aria-hidden="true">
+              <span>+6</span>
+              <span>0</span>
+              <span>-12</span>
+              <span>-24</span>
+              <span>-∞</span>
+            </div>
+            <div class="mixer-fader-wrap">
+              <input id="mixer-master-fader" class="mixer-vslider" type="range" min="0" max="1" step="0.01" value="0.75" aria-label="Master Fader" />
+            </div>
+            <div id="mixer-master-vu" class="mixer-vu-meter" data-rms-norm="0.000" data-peak-norm="0.000" aria-label="Master VU Meter"></div>
+          </div>
+          <div id="mixer-master-db" class="mixer-db-readout">+0.0 dB</div>
         </div>
       </div>
     </section>
