@@ -1007,9 +1007,28 @@ function handleAppEvent(event) {
       appendLog(`Peer #${event.peerId} left (${event.reason.type})`);
       break;
     case 'hostDisconnected':
+      assignedPeerId = null;
+      localPermissions = DEMO_PERMISSIONS.NONE;
+      audioRouting = { enabled: false, mixerPeerId: null };
+      activeAudioStreamTarget = null;
+      pendingAudioStreamTarget = null;
+      peers = [];
+      remoteController.updateRoster([], null);
+      synth.setStreamingActive(false);
+      try {
+        connector?.stopAudioStream?.();
+      } catch {
+        // Ignore cleanup errors.
+      }
       statusDot.className = 'status-dot';
       statusText.textContent = `Host disconnected (${event.reason.type}) — audio free-running`;
       appendLog(`Host disconnected (${event.reason.type})`, 'error');
+      renderHostAudioControls();
+      syncMixerRoleAndSources();
+      renderRoster();
+      renderRemoteControllerPanel();
+      syncAudioUiBadges();
+      updateControlsUI();
       break;
     case 'rosterUpdated':
       peers = event.peers;
