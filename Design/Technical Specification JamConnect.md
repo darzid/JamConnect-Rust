@@ -62,6 +62,7 @@ A native Rust WebRTC stack (such as `webrtc-rs`) does not compile to WebAssembly
 | **`jamconnector-bindings-wasm`** | `wasm-bindgen` layer with TypeScript definitions (`.d.ts`). | Web (JS/TS) |
 | **`jamconnector-bindings-uniffi`** | Mozilla `UniFFI` for idiomatic Kotlin and Swift bindings; additionally `flutter_rust_bridge` (or FFI) for Flutter. | Android (Kotlin, Flutter) |
 | **`jamconnector-bindings-cabi`** | C-ABI (`.dll` + `jamconnector.h` via `cbindgen`) + C# P/Invoke wrapper (`csbindgen`). | Windows (C++, C#, JUCE/VST) |
+| **`jamconnector-signaling-relay`** | Optional stateless HTTP/1.1 Rendezvous relay server (`jamconnect-relay`) and `RelaySignalingProvider` (`ADR-001`). | Cloud/Self-Hosted Relay & Native Clients |
 
 ### 2.1 Cargo Workspace Structure
 
@@ -80,6 +81,7 @@ jamconnect/
 │   │       ├── state.rs                  # Host & Guest Sans-IO state machines
 │   │       └── transport.rs              # Async WebRtcTransport adapter trait, CoreInput, CoreOutput
 │   ├── jamconnector-sim/                 # Deterministic mock network (latency, jitter, packet loss)
+│   ├── jamconnector-signaling-relay/     # Optional stateless Rendezvous HTTP relay + SignalingProvider
 │   ├── jamconnector-transport-native/    # Tokio + webrtc-rs implementation of Transport
 │   ├── jamconnector-transport-wasm/      # web-sys RTCPeerConnection implementation of Transport
 │   ├── jamconnector-bindings-wasm/       # wasm-bindgen + TS types for Web Client
@@ -231,10 +233,10 @@ Establishing a WebRTC connection requires exchanging an **SDP Offer/Answer** and
    * The Host generates a WebRTC Offer, waits for ICE gathering (with a max timeout of 1500 ms), strips unnecessary SDP lines, compresses the payload (CBOR + Deflate + Base45), and displays it as a **QR code (Error Correction Level L)** as well as a copyable text string (`JC1:...`).
    * The Guest scans the QR code (or pastes the text) and generates a compressed **Answer QR code / text string** (`JA1:...`).
    * The Host scans or pastes the Answer -> connection is active.
-2. **Short Code + Token (Optional Rendezvous Mode — Future Plug-in):**
-   * A full SDP cannot fit into a manually typed 6-character code. Because signaling is abstracted behind `SignalingProvider`, either of these mechanisms can plug in later without breaking changes to `jamconnector-core`:
+2. **Short Code + Token (Optional Rendezvous Mode — Phase 4):**
+   * A full SDP cannot fit into a manually typed 6-character code. Because signaling is abstracted behind `SignalingProvider`, optional Rendezvous providers plug in without breaking changes to `jamconnector-core`:
      * **LAN Discovery (mDNS / UDP Broadcast):** Works only on the same Wi-Fi network (supported on Android/Windows, not directly from a browser without a local bridge).
-     * **Stateless Signaling Relay (Recommended Fallback):** A minimal, open-source WebSocket/HTTP relay that temporarily (60-second TTL) maps the SDP Offer/Answer to a session code + token. All actual music and MIDI traffic remains 100% peer-to-peer via WebRTC.
+     * **Stateless Signaling Relay (`jamconnector-signaling-relay`):** A minimal, open-source HTTP/1.1 long-poll relay (default **60-second TTL**, zero persistent storage, per-IP sliding-window rate limiting, 2 KiB payload cap, `subtle` constant-time token verification) that temporarily maps compact `JC1:`/`JA1:` Offer/Answer payloads to a 6-character unambiguous session code + high-entropy token and separate `host_secret`. All actual music and MIDI traffic remains 100% peer-to-peer via WebRTC. See [ADR-001-rendezvous-relay-signaling.md](ADR-001-rendezvous-relay-signaling.md) for the full REST API, security model, and `RelaySignalingProvider` specification.
 
 ### 3.1 SDP Compression & QR Encoding Algorithm
 
