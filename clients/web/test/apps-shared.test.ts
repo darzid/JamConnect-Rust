@@ -14,6 +14,7 @@ import {
   JamSessionBridge,
   createMasterAudioTap,
 } from '../apps/shared/jam-session-bridge.ts';
+import { VisualizerBase } from '../apps/shared/controls/visualizer-base.ts';
 import type { AudioGraphParameters, PatternCodec, PatternPayloadState } from '../apps/shared/types.ts';
 import {
   JamConnectController,
@@ -631,5 +632,66 @@ test('JamSessionBridge handles offline transport, #47 targeted CC, and cross-app
 
   bridge.dispose();
   assert.equal(audioMuted, false);
+});
+
+test('VisualizerBase leaves inline styles untouched on hidden canvases and syncs size when visible', () => {
+  const prevDoc = (globalThis as { document?: unknown }).document;
+  const prevWin = (globalThis as { window?: unknown }).window;
+  const prevRaf = (globalThis as { requestAnimationFrame?: unknown }).requestAnimationFrame;
+
+  let rectWidth = 0;
+  let rectHeight = 0;
+  let fillCalls = 0;
+  const canvas = {
+    width: 96,
+    height: 12,
+    clientWidth: 0,
+    clientHeight: 0,
+    style: { width: '', height: '' },
+    getBoundingClientRect: () => ({ width: rectWidth, height: rectHeight }),
+    getContext: () => ({
+      fillStyle: '',
+      fillRect: () => {
+        fillCalls += 1;
+      },
+    }),
+  };
+
+  (globalThis as { document?: unknown }).document = {
+    getElementById: (id: string) => (id === 'test-meter' ? canvas : null),
+  };
+  (globalThis as { window?: unknown }).window = { devicePixelRatio: 2 };
+  (globalThis as { requestAnimationFrame?: unknown }).requestAnimationFrame = () => 1;
+
+  try {
+    const vis = new VisualizerBase({ connect: () => ({}) }, 'test-meter');
+    assert.equal(canvas.style.width, '');
+    assert.equal(canvas.style.height, '');
+    assert.equal(canvas.width, 96);
+    assert.equal(canvas.height, 12);
+
+    // While hidden (0x0), drawVisualizer skips clearCanvas/draw and leaves style untouched.
+    vis.drawVisualizer();
+    assert.equal(fillCalls, 0);
+    assert.equal(canvas.style.width, '');
+    assert.equal(canvas.style.height, '');
+
+    // Once visible, syncCanvasSize updates backing buffer using DPR without mutating style.
+    rectWidth = 100;
+    rectHeight = 12;
+    vis.drawVisualizer();
+    assert.equal(fillCalls, 1);
+    assert.equal(canvas.width, 200);
+    assert.equal(canvas.height, 24);
+    assert.equal(canvas.style.width, '');
+    assert.equal(canvas.style.height, '');
+  } finally {
+    if (prevDoc === undefined) delete (globalThis as { document?: unknown }).document;
+    else (globalThis as { document?: unknown }).document = prevDoc;
+    if (prevWin === undefined) delete (globalThis as { window?: unknown }).window;
+    else (globalThis as { window?: unknown }).window = prevWin;
+    if (prevRaf === undefined) delete (globalThis as { requestAnimationFrame?: unknown }).requestAnimationFrame;
+    else (globalThis as { requestAnimationFrame?: unknown }).requestAnimationFrame = prevRaf;
+  }
 });
 

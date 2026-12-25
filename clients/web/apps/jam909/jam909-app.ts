@@ -184,7 +184,7 @@ export class Jam909App extends JamConnectApp {
     optionNames: string[],
   ): HTMLElement {
     const wrapper = document.createElement('div');
-    wrapper.className = 'device-switch non-mixer-knob flex flex-wrap items-center justify-between gap-gutter-sm';
+    wrapper.className = 'device-switch non-mixer-knob w-full flex flex-col items-center gap-gutter-xs';
 
     const label = document.createElement('span');
     label.className = 'font-label text-label-sm uppercase tracking-wider text-light-on-surface';
@@ -194,7 +194,7 @@ export class Jam909App extends JamConnectApp {
     const group = document.createElement('div');
     group.id = `${deviceName}.${parameterName}`;
     group.className =
-      'items-center inline-flex flex-wrap rounded-sm bg-metal-silver-dark border border-metal-silver-border p-gutter-xs gap-gutter-xs';
+      'w-full inline-flex flex-wrap items-center justify-center rounded-sm bg-metal-silver-dark border border-metal-silver-border p-gutter-xs gap-gutter-xs';
 
     options.forEach((option, index) => {
       const btn = document.createElement('button');
