@@ -10,7 +10,11 @@ import {
   midiNoteName,
 } from './pattern.mjs';
 import { DemoSynthEngine } from './synth.mjs';
-import { MusicVisualizerEngine } from './visualizer.mjs';
+import {
+  MusicVisualizerEngine,
+  VISUALIZER_TARGETS,
+  VISUALIZER_TARGET_LABELS,
+} from './visualizer.mjs';
 
 const synth = new DemoSynthEngine();
 const mixerEngine = new AudioMixerEngine();
@@ -89,6 +93,8 @@ const remoteCcContainer = $('remote-cc-container');
 const controllerPadsGrid = $('controller-pads-grid');
 const visualizerCanvas = $('visualizer-canvas');
 const vizStatsBadge = $('viz-stats-badge');
+const vizParamMappings = $('viz-param-mappings');
+const vizResetMappingsBtn = $('viz-reset-mappings-btn');
 const rosterContainer = $('roster-container');
 const peerCountBadge = $('peer-count-badge');
 const eventLog = $('event-log');
@@ -1069,6 +1075,130 @@ function renderParamControlPanel() {
   paramControlList.replaceChildren(...rows);
 }
 
+function defaultVisualizerTargetForCc(cc) {
+  if (cc === 74) return 'beatColor';
+  if (cc === 71) return 'beatGlow';
+  if (cc === 75) return 'trailDecay';
+  if (cc === 73 || cc === 76) return 'hueShift';
+  return 'brightness';
+}
+
+function renderVisualizerParamMappings() {
+  if (!vizParamMappings) {
+    return;
+  }
+  const peersWithCc = peers.filter(
+    (peer) => Array.isArray(peer.supportedCc) && peer.supportedCc.length > 0,
+  );
+  if (peersWithCc.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'subtitle';
+    empty.textContent =
+      'No peers with advertised supported_cc parameters yet. Connect 303, 909, or FM Synth peers to map their parameters independently.';
+    vizParamMappings.replaceChildren(empty);
+    return;
+  }
+
+  // Strictly DOM text nodes only — never innerHTML — to prevent XSS from untrusted peer/CC names.
+  const cards = peersWithCc.map((peer) => {
+    const card = document.createElement('div');
+    card.className = 'cc-target-card';
+    card.dataset.vizPeerId = String(peer.peerId);
+
+    const header = document.createElement('div');
+    header.className = 'row';
+    header.style.justifyContent = 'space-between';
+
+    const title = document.createElement('strong');
+    title.textContent = `${peer.displayName} [${peer.appType}]`;
+
+    const badge = document.createElement('span');
+    badge.className = 'badge';
+    badge.textContent = peer.peerId === 0 ? 'HOST' : `GUEST #${peer.peerId}`;
+
+    header.appendChild(title);
+    header.appendChild(badge);
+    card.appendChild(header);
+
+    for (const spec of peer.supportedCc) {
+      const existing = visualizer.getParameterMapping(peer.peerId, spec.cc);
+      const isEnabled = Boolean(existing?.enabled);
+      const selectedTarget = existing?.target ?? defaultVisualizerTargetForCc(spec.cc);
+
+      const row = document.createElement('div');
+      row.className = 'row';
+      row.style.justifyContent = 'space-between';
+      row.style.gap = '8px';
+      row.dataset.vizParamRow = `${peer.peerId}:${spec.cc}`;
+
+      const label = document.createElement('label');
+      label.className = 'perm-item';
+      const checkbox = document.createElement('input');
+      checkbox.type = 'checkbox';
+      checkbox.checked = isEnabled;
+      checkbox.dataset.vizPeerId = String(peer.peerId);
+      checkbox.dataset.vizCc = String(spec.cc);
+      checkbox.setAttribute(
+        'aria-label',
+        `Map ${peer.displayName} CC ${spec.cc} ${spec.name}`,
+      );
+
+      const span = document.createElement('span');
+      const bitsTag = spec.is_14bit ? ' 14-bit' : '';
+      span.textContent = `CC ${spec.cc} · ${spec.name}${bitsTag}`;
+      label.appendChild(checkbox);
+      label.appendChild(span);
+
+      const select = document.createElement('select');
+      select.dataset.vizPeerId = String(peer.peerId);
+      select.dataset.vizCc = String(spec.cc);
+      select.style.width = 'auto';
+      select.style.minWidth = '150px';
+      select.setAttribute(
+        'aria-label',
+        `Visual target for ${peer.displayName} CC ${spec.cc}`,
+      );
+
+      for (const targetKey of VISUALIZER_TARGETS) {
+        const opt = document.createElement('option');
+        opt.value = targetKey;
+        opt.textContent = VISUALIZER_TARGET_LABELS[targetKey];
+        select.appendChild(opt);
+      }
+      select.value = selectedTarget;
+
+      checkbox.addEventListener('change', () => {
+        if (checkbox.checked) {
+          visualizer.setExplicitMappingMode(true);
+          visualizer.setParameterMapping(peer.peerId, spec.cc, select.value, true);
+        } else {
+          visualizer.setParameterEnabled(peer.peerId, spec.cc, false);
+        }
+      });
+
+      select.addEventListener('change', () => {
+        if (checkbox.checked || visualizer.getParameterMapping(peer.peerId, spec.cc)) {
+          visualizer.setExplicitMappingMode(true);
+          visualizer.setParameterMapping(
+            peer.peerId,
+            spec.cc,
+            select.value,
+            checkbox.checked,
+          );
+        }
+      });
+
+      row.appendChild(label);
+      row.appendChild(select);
+      card.appendChild(row);
+    }
+
+    return card;
+  });
+
+  vizParamMappings.replaceChildren(...cards);
+}
+
 function renderRemoteControllerPanel() {
   const targets = remoteController.getTargets();
   if (targets.length === 0) {
@@ -1334,6 +1464,8 @@ function handleAppEvent(event) {
       grantedParamTargets.delete(event.peerId);
       grantedParamRequesters.delete(event.peerId);
       renderParamControlPanel();
+      visualizer.pruneMappingsForRoster(peers);
+      renderVisualizerParamMappings();
       appendLog(`Peer #${event.peerId} left (${event.reason.type})`);
       break;
     case 'hostDisconnected':
@@ -1347,6 +1479,7 @@ function handleAppEvent(event) {
       pendingAudioStreamTarget = null;
       peers = [];
       remoteController.updateRoster([], null);
+      visualizer.clearParameterMappings();
       synth.setStreamingActive(false);
       try {
         connector?.stopAudioStream?.();
@@ -1361,17 +1494,20 @@ function handleAppEvent(event) {
       syncMixerRoleAndSources();
       renderRoster();
       renderRemoteControllerPanel();
+      renderVisualizerParamMappings();
       syncAudioUiBadges();
       updateControlsUI();
       break;
     case 'rosterUpdated':
       peers = event.peers;
       remoteController.updateRoster(peers, assignedPeerId);
+      visualizer.pruneMappingsForRoster(peers);
       refreshStatusTextFromRoster();
       renderHostAudioControls();
       renderParamControlPanel();
       renderRoster();
       renderRemoteControllerPanel();
+      renderVisualizerParamMappings();
       syncMixerRoleAndSources();
       syncAudioUiBadges();
       break;
@@ -1524,7 +1660,7 @@ function handleAppEvent(event) {
           }
         }
         // Broadcast telemetry always feeds Music Visualizer without mutating unapproved synths.
-        visualizer.onMidiCC({ cc: ev.cc, value: ev.value, is14bit: ev.is14bit });
+        visualizer.onMidiCC({ sender: ev.sender, cc: ev.cc, value: ev.value, is14bit: ev.is14bit });
         if (remoteController.recordIncomingCc(ev.sender, ev.cc, ev.value)) {
           const slider = $(`remote-cc-${ev.sender}-${ev.cc}`);
           const valSpan = $(`remote-cc-val-${ev.sender}-${ev.cc}`);
@@ -1613,6 +1749,7 @@ function disconnectSession() {
   pendingAudioStreamTarget = null;
   peers = [];
   remoteController.updateRoster([], null);
+  visualizer.clearParameterMappings();
   lastTriggeredTotalStep = -1;
   activeStepIndex = -1;
   statusDot.className = 'status-dot';
@@ -1625,6 +1762,7 @@ function disconnectSession() {
   renderMixerConsole();
   renderRoster();
   renderRemoteControllerPanel();
+  renderVisualizerParamMappings();
   renderStepsGrid();
   syncAudioUiBadges();
   updateControlsUI();
@@ -1795,7 +1933,11 @@ function clockLoop(nowMs) {
       visualizer.renderToCanvas(ctx, visualizerCanvas.width, visualizerCanvas.height);
     }
     const pulsePct = Math.round(state.beatPulse * 100);
-    vizStatsBadge.textContent = `Beat Pulse: ${pulsePct}% · Step: ${state.activeStep >= 0 ? state.activeStep + 1 : '--'} · Bursts: ${state.burstCount}`;
+    const glowPct = Math.round((state.beatGlowIntensity ?? 0) * 100);
+    vizStatsBadge.dataset.beatHue = String(state.beatHue ?? 0);
+    vizStatsBadge.dataset.beatGlow = (state.beatGlowIntensity ?? 0).toFixed(3);
+    vizStatsBadge.dataset.mappingCount = String(state.mappingCount ?? 0);
+    vizStatsBadge.textContent = `Beat Pulse: ${pulsePct}% · Hue: ${state.beatHue ?? 0}° · Glow: ${glowPct}% · Step: ${state.activeStep >= 0 ? state.activeStep + 1 : '--'} · Bursts: ${state.burstCount}`;
   }
 
   requestAnimationFrame(clockLoop);
@@ -1844,6 +1986,8 @@ $('app-profile-select').addEventListener('change', (ev) => {
   renderParamControlPanel();
   renderRoster();
   renderRemoteControllerPanel();
+  visualizer.pruneMappingsForRoster(peers);
+  renderVisualizerParamMappings();
   syncMixerRoleAndSources();
   void syncOutboundAudioStream();
   updateControlsUI();
@@ -1906,6 +2050,14 @@ $('start-host-btn').addEventListener('click', startHost);
 $('start-guest-btn').addEventListener('click', startGuest);
 $('disconnect-btn').addEventListener('click', disconnectSession);
 $('clear-log-btn').addEventListener('click', () => eventLog.replaceChildren());
+
+if (vizResetMappingsBtn) {
+  vizResetMappingsBtn.addEventListener('click', () => {
+    visualizer.clearParameterMappings();
+    renderVisualizerParamMappings();
+    appendLog('Reset Visualizer parameter mappings to Auto mode');
+  });
+}
 
 $('viz-test-note-btn').addEventListener('click', () => {
   const note = 48 + Math.floor(Math.random() * 24);
@@ -2040,6 +2192,7 @@ async function boot() {
   renderLivePads();
   renderLocalCcSliders();
   renderRemoteControllerPanel();
+  renderVisualizerParamMappings();
   renderHostAudioControls();
   renderMixerConsole();
   renderRoster();
