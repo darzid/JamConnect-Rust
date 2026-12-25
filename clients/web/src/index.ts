@@ -46,6 +46,7 @@ export {
   registerJamConnectModal,
   renderPeerRosterSafe,
   type ModalViewState,
+  type ParamControlState,
   type RenderPeerRosterOptions,
   type SessionRole,
 } from './jam-connect-modal.ts';

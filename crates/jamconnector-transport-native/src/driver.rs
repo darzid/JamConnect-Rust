@@ -513,6 +513,28 @@ impl NativeJamConnector {
         self.dispatch_command(LocalCommand::UpdatePeerProfile(profile))
     }
 
+    /// Request explicit remote parameter-control consent from `target`.
+    pub fn request_param_control(&self, target: TargetPeer) -> Result<(), NativeConnectorError> {
+        self.dispatch_command(LocalCommand::RequestParamControl { target })
+    }
+
+    /// Accept or decline a pending remote parameter-control request from `requester`.
+    pub fn respond_param_control(
+        &self,
+        requester: PeerId,
+        accepted: bool,
+    ) -> Result<(), NativeConnectorError> {
+        self.dispatch_command(LocalCommand::RespondParamControl {
+            requester,
+            accepted,
+        })
+    }
+
+    /// Revoke an active grant or cancel a pending parameter-control relationship with `peer_id`.
+    pub fn revoke_param_control(&self, peer_id: PeerId) -> Result<(), NativeConnectorError> {
+        self.dispatch_command(LocalCommand::RevokeParamControl { peer_id })
+    }
+
     /// Return the latest Host-governed `jam-audio` routing configuration.
     pub fn audio_routing(&self) -> AudioRoutingState {
         *self.audio_routing.lock().unwrap_or_else(|e| e.into_inner())

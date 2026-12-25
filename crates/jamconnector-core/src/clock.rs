@@ -7,7 +7,8 @@
 //! on the audio thread.
 
 use crate::protocol::{
-    MidiCC, MidiNote, PeerId, QuantizeGrid, SyncPing, SyncPong, TransportRequest, TransportState,
+    MidiCC, MidiNote, PeerId, QuantizeGrid, SyncPing, SyncPong, TargetPeer, TransportRequest,
+    TransportState,
 };
 use std::fmt;
 use std::sync::Arc;
@@ -770,6 +771,7 @@ pub enum ScheduledMidiPayload {
         cc: u8,
         value: u16,
         is_14bit: bool,
+        is_targeted: bool,
     },
 }
 
@@ -798,6 +800,17 @@ impl ScheduledMidiEvent {
 
     /// Construct a scheduled Control Change event from a wire [`MidiCC`].
     pub const fn from_cc(sender: PeerId, cc: MidiCC, scheduled_local_time_us: u64) -> Self {
+        let is_targeted = !matches!(cc.target, TargetPeer::Broadcast);
+        Self::from_cc_targeted(sender, cc, is_targeted, scheduled_local_time_us)
+    }
+
+    /// Construct a scheduled Control Change event with an explicit `is_targeted` flag.
+    pub const fn from_cc_targeted(
+        sender: PeerId,
+        cc: MidiCC,
+        is_targeted: bool,
+        scheduled_local_time_us: u64,
+    ) -> Self {
         let masked_value = if cc.is_14bit {
             cc.value & 0x3FFF
         } else {
@@ -811,6 +824,7 @@ impl ScheduledMidiEvent {
                 cc: cc.cc & 0x7F,
                 value: masked_value,
                 is_14bit: cc.is_14bit,
+                is_targeted,
             },
         }
     }
@@ -834,12 +848,14 @@ impl ScheduledMidiEvent {
                 cc,
                 value,
                 is_14bit,
+                is_targeted,
             } => {
                 (1u64 << 31)
                     | (((channel & 0x0F) as u64) << 27)
                     | ((is_14bit as u64) << 26)
                     | (((cc & 0x7F) as u64) << 19)
                     | (((value & 0x3FFF) as u64) << 5)
+                    | ((is_targeted as u64) << 4)
             }
         };
         (self.scheduled_local_time_us, sender_bits | meta)
@@ -854,11 +870,13 @@ impl ScheduledMidiEvent {
 
         let payload = if is_cc {
             let value = ((word1 >> 5) & 0x3FFF) as u16;
+            let is_targeted = ((word1 >> 4) & 1) != 0;
             ScheduledMidiPayload::ControlChange {
                 channel,
                 cc: byte1,
                 value,
                 is_14bit: flag,
+                is_targeted,
             }
         } else {
             let velocity = ((word1 >> 12) & 0x7F) as u8;

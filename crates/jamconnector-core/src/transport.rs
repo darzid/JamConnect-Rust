@@ -4,7 +4,8 @@
 use crate::clock::{ScheduledMidiEvent, SyncQuality};
 use crate::protocol::{
     AudioRoutingState, AudioSignal, AudioSignalKind, MidiCC, MidiNote, PatternChange, PeerId,
-    PeerInfo, PeerProfileUpdate, Permissions, ProtocolError, QuantizeGrid, TransportState,
+    PeerInfo, PeerProfileUpdate, Permissions, ProtocolError, QuantizeGrid, TargetPeer,
+    TransportState,
 };
 use core::future::Future;
 
@@ -58,6 +59,12 @@ pub enum LocalCommand {
     },
     /// Send an on-demand `jam-audio` WebRTC signaling message to a target peer via the Host.
     SendAudioSignal(AudioSignal),
+    /// Request explicit consent to send targeted parameter-change `MidiCC` to `target`.
+    RequestParamControl { target: TargetPeer },
+    /// Accept or decline a pending remote parameter-control request from `requester`.
+    RespondParamControl { requester: PeerId, accepted: bool },
+    /// Revoke an active grant or cancel a pending parameter-control relationship with `peer_id`.
+    RevokeParamControl { peer_id: PeerId },
     /// Host-only: update permissions bitmask for a specific Guest.
     SetPeerPermissions {
         peer_id: PeerId,
@@ -105,6 +112,16 @@ pub enum AppEvent {
         sender: PeerId,
         signal: AudioSignalKind,
     },
+    /// Another peer requested explicit permission to change this peer's parameters.
+    ParamControlRequested { requester: PeerId },
+    /// A pending remote parameter-control request was accepted or declined.
+    ParamControlResponded {
+        requester: PeerId,
+        target: PeerId,
+        accepted: bool,
+    },
+    /// A parameter-control grant or pending request between `requester` and `target` was revoked.
+    ParamControlRevoked { requester: PeerId, target: PeerId },
     /// Incoming MIDI Note or CC with pre-computed local execution timestamp.
     MidiReceived(ScheduledMidiEvent),
     /// Incoming compatible pattern payload.

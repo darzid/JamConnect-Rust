@@ -250,7 +250,7 @@ async fn loopback_host_guest_full_session_lifecycle() {
     .expect("host send midi note");
 
     host.send_midi_cc(MidiCC {
-        target: TargetPeer::Peer(guest_peer_id),
+        target: TargetPeer::Broadcast,
         channel: 1,
         cc: 74,
         value: 96,
@@ -283,6 +283,7 @@ async fn loopback_host_guest_full_session_lifecycle() {
                     ScheduledMidiPayload::ControlChange {
                         cc: 74,
                         value: 96,
+                        is_targeted: false,
                         ..
                     }
                 )
@@ -301,7 +302,14 @@ async fn loopback_host_guest_full_session_lifecycle() {
         }
         if !got_cc {
             got_cc = pop_midi_matching(&mut guest_midi, |p| {
-                matches!(p, ScheduledMidiPayload::ControlChange { cc: 74, .. })
+                matches!(
+                    p,
+                    ScheduledMidiPayload::ControlChange {
+                        cc: 74,
+                        is_targeted: false,
+                        ..
+                    }
+                )
             })
             .is_some();
         }

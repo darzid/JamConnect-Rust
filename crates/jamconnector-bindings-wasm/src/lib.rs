@@ -353,6 +353,7 @@ pub enum JsMidiEvent {
         cc: u8,
         value: u16,
         is_14bit: bool,
+        is_targeted: bool,
     },
 }
 
@@ -377,6 +378,7 @@ impl From<ScheduledMidiEvent> for JsMidiEvent {
                 cc,
                 value,
                 is_14bit,
+                is_targeted,
             } => Self::ControlChange {
                 sender: ev.sender,
                 scheduled_local_time_us: ev.scheduled_local_time_us as f64,
@@ -384,6 +386,7 @@ impl From<ScheduledMidiEvent> for JsMidiEvent {
                 cc,
                 value,
                 is_14bit,
+                is_targeted,
             },
         }
     }
@@ -513,6 +516,18 @@ pub enum JsAppEvent {
         sender: PeerId,
         signal: JsAudioSignalKind,
     },
+    ParamControlRequested {
+        requester: PeerId,
+    },
+    ParamControlResponded {
+        requester: PeerId,
+        target: PeerId,
+        accepted: bool,
+    },
+    ParamControlRevoked {
+        requester: PeerId,
+        target: PeerId,
+    },
     MidiReceived {
         event: JsMidiEvent,
     },
@@ -573,6 +588,21 @@ impl From<AppEvent> for JsAppEvent {
                 sender,
                 signal: signal.into(),
             },
+            AppEvent::ParamControlRequested { requester } => {
+                Self::ParamControlRequested { requester }
+            }
+            AppEvent::ParamControlResponded {
+                requester,
+                target,
+                accepted,
+            } => Self::ParamControlResponded {
+                requester,
+                target,
+                accepted,
+            },
+            AppEvent::ParamControlRevoked { requester, target } => {
+                Self::ParamControlRevoked { requester, target }
+            }
             AppEvent::MidiReceived(event) => Self::MidiReceived {
                 event: event.into(),
             },
@@ -1190,6 +1220,31 @@ impl WasmJamConnector {
         Ok(())
     }
 
+    /// Request explicit consent to send targeted parameter-change `MidiCC` to `target`.
+    #[wasm_bindgen(js_name = requestParamControl)]
+    pub fn request_param_control(&self, target: JsValue) -> Result<(), JsValue> {
+        let target: JsTargetPeer = serde_wasm_bindgen::from_value(target)
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        self.dispatch_command(LocalCommand::RequestParamControl {
+            target: target.into(),
+        });
+        Ok(())
+    }
+
+    /// Accept or decline a pending remote parameter-control request from `requester`.
+    #[wasm_bindgen(js_name = respondParamControl)]
+    pub fn respond_param_control(&self, requester: PeerId, accepted: bool) {
+        self.dispatch_command(LocalCommand::RespondParamControl {
+            requester,
+            accepted,
+        });
+    }
+
+    /// Revoke an active grant or cancel a pending parameter-control relationship with `peerId`.
+    #[wasm_bindgen(js_name = revokeParamControl)]
+    pub fn revoke_param_control(&self, peer_id: PeerId) {
+        self.dispatch_command(LocalCommand::RevokeParamControl { peer_id });
+    }
     /// Host-only: enable/disable `jam-audio` streaming and designate the Mixer peer (`0` = Host, `>0` = Guest).
     #[wasm_bindgen(js_name = setAudioRouting)]
     pub fn set_audio_routing(&self, enabled: bool, mixer_peer_id: Option<PeerId>) {
@@ -2062,13 +2117,48 @@ a=candidate:1 1 udp 2122260223 192.168.1.99 61234 typ host\r\n";
                 cc: 74,
                 value: 64,
                 is_14bit: false,
+                is_targeted: true,
             },
         };
         let midi_cc_keys = collect_serialized_keys(&midi_cc_ev);
-        for required in ["scheduledLocalTimeUs", "is14bit"] {
+        for required in ["scheduledLocalTimeUs", "is14bit", "isTargeted"] {
             assert!(
                 midi_cc_keys.iter().any(|k| k == required),
                 "missing `{required}` in {midi_cc_keys:?}"
+            );
+        }
+
+        let param_req_ev = JsAppEvent::from(AppEvent::ParamControlRequested { requester: 2 });
+        let param_req_keys = collect_serialized_keys(&param_req_ev);
+        for required in ["type", "requester"] {
+            assert!(
+                param_req_keys.iter().any(|k| k == required),
+                "missing `{required}` in {param_req_keys:?}"
+            );
+        }
+
+        let param_resp_ev = JsAppEvent::from(AppEvent::ParamControlResponded {
+            requester: 2,
+            target: 1,
+            accepted: true,
+        });
+        let param_resp_keys = collect_serialized_keys(&param_resp_ev);
+        for required in ["type", "requester", "target", "accepted"] {
+            assert!(
+                param_resp_keys.iter().any(|k| k == required),
+                "missing `{required}` in {param_resp_keys:?}"
+            );
+        }
+
+        let param_revoke_ev = JsAppEvent::from(AppEvent::ParamControlRevoked {
+            requester: 2,
+            target: 1,
+        });
+        let param_revoke_keys = collect_serialized_keys(&param_revoke_ev);
+        for required in ["type", "requester", "target"] {
+            assert!(
+                param_revoke_keys.iter().any(|k| k == required),
+                "missing `{required}` in {param_revoke_keys:?}"
             );
         }
 
@@ -2114,6 +2204,9 @@ a=candidate:1 1 udp 2122260223 192.168.1.99 61234 typ host\r\n";
             ice_keys,
             midi_note_keys,
             midi_cc_keys,
+            param_req_keys,
+            param_resp_keys,
+            param_revoke_keys,
             pattern_keys,
             err_keys,
         ]

@@ -11,10 +11,18 @@ import {
   type PeerProfileUpdate,
   type QrFrameDecoder,
   type SyncQuality,
+  type TargetPeer,
   type TransportState,
 } from './types.ts';
 
 export type SessionRole = 'idle' | 'host' | 'guest';
+
+export interface ParamControlState {
+  incomingRequests: number[];
+  outgoingPending: number[];
+  activeGrantsAsRequester: number[];
+  activeGrantsAsTarget: number[];
+}
 
 export interface ModalViewState {
   role: SessionRole;
@@ -23,6 +31,7 @@ export interface ModalViewState {
   assignedPeerId: number | null;
   localPermissions: number;
   audioRouting: AudioRoutingState;
+  paramControl: ParamControlState;
   transport: TransportState;
   peers: PeerInfo[];
   syncQuality: SyncQuality | null;
@@ -42,6 +51,15 @@ const DEFAULT_TRANSPORT: TransportState = {
   quantum: 4,
 };
 
+function emptyParamControlState(): ParamControlState {
+  return {
+    incomingRequests: [],
+    outgoingPending: [],
+    activeGrantsAsRequester: [],
+    activeGrantsAsTarget: [],
+  };
+}
+
 /**
  * Pure UI state controller backing `<jam-connect-modal>`.
  * Separated from Shadow DOM plumbing so all Host/Guest flows, dual permission gating,
@@ -60,6 +78,7 @@ export class JamConnectController {
       assignedPeerId: null,
       localPermissions: Permissions.NONE,
       audioRouting: { enabled: false, mixerPeerId: null },
+      paramControl: emptyParamControlState(),
       transport: { ...DEFAULT_TRANSPORT },
       peers: [],
       syncQuality: null,
@@ -75,6 +94,12 @@ export class JamConnectController {
     return {
       ...this.state,
       audioRouting: { ...this.state.audioRouting },
+      paramControl: {
+        incomingRequests: [...this.state.paramControl.incomingRequests],
+        outgoingPending: [...this.state.paramControl.outgoingPending],
+        activeGrantsAsRequester: [...this.state.paramControl.activeGrantsAsRequester],
+        activeGrantsAsTarget: [...this.state.paramControl.activeGrantsAsTarget],
+      },
       transport: { ...this.state.transport },
       peers: this.state.peers.map((p) => ({ ...p })),
       syncQuality: this.state.syncQuality ? { ...this.state.syncQuality } : null,
@@ -97,6 +122,7 @@ export class JamConnectController {
     this.state.assignedPeerId = role === 'host' ? 0 : null;
     this.state.localPermissions = role === 'host' ? Permissions.ALL : Permissions.NONE;
     this.state.audioRouting = this.readConnectorAudioRouting();
+    this.state.paramControl = emptyParamControlState();
     this.state.pendingInvite = null;
     this.state.pendingAnswer = null;
     this.state.errorText = null;
@@ -221,6 +247,38 @@ export class JamConnectController {
     this.connector.updatePeerProfile?.(profile);
   }
 
+  requestParamControl(target: TargetPeer): void {
+    if (!this.connector || this.state.role === 'idle' || target === 'broadcast') {
+      return;
+    }
+    const targetId = target === 'host' ? 0 : target.peer;
+    if (this.state.assignedPeerId === targetId) {
+      return;
+    }
+    this.connector.requestParamControl?.(target);
+    if (
+      !this.state.paramControl.outgoingPending.includes(targetId) &&
+      !this.state.paramControl.activeGrantsAsRequester.includes(targetId)
+    ) {
+      this.state.paramControl.outgoingPending.push(targetId);
+      this.emit();
+    }
+  }
+
+  respondParamControl(requesterPeerId: number, accepted: boolean): void {
+    if (!this.connector || this.state.role === 'idle') {
+      return;
+    }
+    this.connector.respondParamControl?.(requesterPeerId, accepted);
+  }
+
+  revokeParamControl(peerId: number): void {
+    if (!this.connector || this.state.role === 'idle') {
+      return;
+    }
+    this.connector.revokeParamControl?.(peerId);
+  }
+
   setAudioLatencyCompMs(compMs: number): number {
     const clamped = clampAudioLatencyCompMs(compMs);
     this.state.audioLatencyCompMs = clamped;
@@ -260,6 +318,7 @@ export class JamConnectController {
     this.state.assignedPeerId = null;
     this.state.localPermissions = Permissions.NONE;
     this.state.audioRouting = { enabled: false, mixerPeerId: null };
+    this.state.paramControl = emptyParamControlState();
     this.state.peers = [];
     this.state.pendingInvite = null;
     this.state.pendingAnswer = null;
@@ -299,12 +358,73 @@ export class JamConnectController {
           mixerPeerId: event.routing?.mixerPeerId ?? null,
         };
         break;
+      case 'paramControlRequested':
+        if (!this.state.paramControl.incomingRequests.includes(event.requester)) {
+          this.state.paramControl.incomingRequests.push(event.requester);
+        }
+        break;
+      case 'paramControlResponded': {
+        const localId = this.state.assignedPeerId;
+        this.state.paramControl.incomingRequests =
+          this.state.paramControl.incomingRequests.filter((id) => id !== event.requester);
+        this.state.paramControl.outgoingPending =
+          this.state.paramControl.outgoingPending.filter((id) => id !== event.target);
+        if (event.accepted) {
+          if (localId === event.requester) {
+            if (!this.state.paramControl.activeGrantsAsRequester.includes(event.target)) {
+              this.state.paramControl.activeGrantsAsRequester.push(event.target);
+            }
+          }
+          if (localId === event.target) {
+            if (!this.state.paramControl.activeGrantsAsTarget.includes(event.requester)) {
+              this.state.paramControl.activeGrantsAsTarget.push(event.requester);
+            }
+          }
+        } else {
+          if (localId === event.requester) {
+            this.state.paramControl.activeGrantsAsRequester =
+              this.state.paramControl.activeGrantsAsRequester.filter((id) => id !== event.target);
+          }
+          if (localId === event.target) {
+            this.state.paramControl.activeGrantsAsTarget =
+              this.state.paramControl.activeGrantsAsTarget.filter((id) => id !== event.requester);
+          }
+        }
+        break;
+      }
+      case 'paramControlRevoked': {
+        const localId = this.state.assignedPeerId;
+        if (localId === event.target) {
+          this.state.paramControl.incomingRequests =
+            this.state.paramControl.incomingRequests.filter((id) => id !== event.requester);
+          this.state.paramControl.activeGrantsAsTarget =
+            this.state.paramControl.activeGrantsAsTarget.filter((id) => id !== event.requester);
+        }
+        if (localId === event.requester) {
+          this.state.paramControl.outgoingPending =
+            this.state.paramControl.outgoingPending.filter((id) => id !== event.target);
+          this.state.paramControl.activeGrantsAsRequester =
+            this.state.paramControl.activeGrantsAsRequester.filter((id) => id !== event.target);
+        }
+        break;
+      }
+      case 'peerLeft':
+        this.state.paramControl.incomingRequests =
+          this.state.paramControl.incomingRequests.filter((id) => id !== event.peerId);
+        this.state.paramControl.outgoingPending =
+          this.state.paramControl.outgoingPending.filter((id) => id !== event.peerId);
+        this.state.paramControl.activeGrantsAsRequester =
+          this.state.paramControl.activeGrantsAsRequester.filter((id) => id !== event.peerId);
+        this.state.paramControl.activeGrantsAsTarget =
+          this.state.paramControl.activeGrantsAsTarget.filter((id) => id !== event.peerId);
+        break;
       case 'syncQualityChanged':
         this.state.syncQuality = { ...event.quality };
         break;
       case 'hostDisconnected':
         this.state.connected = false;
         this.state.audioRouting = { enabled: false, mixerPeerId: null };
+        this.state.paramControl = emptyParamControlState();
         this.state.statusText =
           event.reason.type === 'kicked'
             ? `Disconnected: ${event.reason.reason}`
@@ -314,7 +434,6 @@ export class JamConnectController {
         this.state.errorText = `${event.code}: ${event.detail}`;
         break;
       case 'peerJoined':
-      case 'peerLeft':
       case 'audioSignalReceived':
       case 'midiReceived':
       case 'patternReceived':
