@@ -1,0 +1,222 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { parameters } from '../apps/jam909/jam909-audiograph-params.ts';
+import {
+  DRUM_PAD_NOTE_NAMES,
+  DRUM_TO_MIDI_NOTE,
+  DRUM_TRACKS,
+  JAM909_PATTERN_BYTE_LENGTH,
+  JAM909_PATTERN_FORMAT_VERSION,
+  JAM909_PATTERN_SCHEMA_VERSION,
+  JAM909_STEPS,
+  MIDI_NOTE_TO_DRUM,
+  drumToMidiNote,
+  jam909PatternCodec,
+  midiNoteToDrum,
+  padNoteToMidiNote,
+} from '../apps/jam909/jam909-codec.ts';
+import { MAX_CC_SLOTS, ParameterCcBridge } from '../apps/shared/param-cc-bridge.ts';
+import type { InstrumentPatterns } from '../apps/shared/types.ts';
+
+function buildFullTestPatterns(): InstrumentPatterns {
+  const patterns: InstrumentPatterns = {};
+  DRUM_TRACKS.forEach((track, trackIdx) => {
+    patterns[track] = Array.from({ length: JAM909_STEPS }, (_, stepIdx) => ({
+      gate: (stepIdx + trackIdx) % 3 === 0 || (trackIdx === 9 && stepIdx === 15),
+      accent: (stepIdx * 3 + trackIdx) % 5 === 0,
+    }));
+  });
+  return patterns;
+}
+
+test('jam909.full.v1 codec round-trips all 10 tracks × 16 steps × gate/accent and swing', () => {
+  assert.equal(jam909PatternCodec.schemaVersion, 'jam909.full.v1');
+  assert.equal(JAM909_PATTERN_SCHEMA_VERSION, 'jam909.full.v1');
+  assert.equal(DRUM_TRACKS.length, 10);
+  // 2-byte header (version + swing) + 10 tracks * 4 bytes (gate u16 + accent u16) = 42 bytes
+  assert.equal(JAM909_PATTERN_BYTE_LENGTH, 42);
+
+  const patterns = buildFullTestPatterns();
+  const encoded = jam909PatternCodec.encode({ patterns, swingPct: 37 });
+  assert.equal(encoded.byteLength, JAM909_PATTERN_BYTE_LENGTH);
+  assert.equal(encoded[0], JAM909_PATTERN_FORMAT_VERSION);
+  assert.equal(encoded[1], 37);
+
+  const decoded = jam909PatternCodec.decode(encoded, 'jam909.full.v1');
+  assert.ok(decoded, 'valid buffer should decode');
+  assert.equal(decoded.swingPct, 37);
+  assert.deepEqual(Object.keys(decoded.patterns), [...DRUM_TRACKS]);
+
+  for (const track of DRUM_TRACKS) {
+    assert.equal(decoded.patterns[track].length, JAM909_STEPS);
+    assert.deepEqual(decoded.patterns[track], patterns[track], `track ${track} should round-trip`);
+  }
+
+  // Decode without explicit schemaVersion argument also works.
+  const decodedImplicit = jam909PatternCodec.decode(encoded);
+  assert.ok(decodedImplicit);
+  assert.equal(decodedImplicit.swingPct, 37);
+
+  // Sparse / missing tracks encode safely as all false.
+  const sparse = jam909PatternCodec.encode({
+    patterns: { BD: [{ gate: true, accent: true }] },
+    swingPct: 0,
+  });
+  const sparseDecoded = jam909PatternCodec.decode(sparse);
+  assert.ok(sparseDecoded);
+  assert.equal(sparseDecoded.patterns.BD[0].gate, true);
+  assert.equal(sparseDecoded.patterns.BD[0].accent, true);
+  assert.equal(sparseDecoded.patterns.BD[1].gate, false);
+  assert.equal(sparseDecoded.patterns.SD.every((s) => !s.gate && !s.accent), true);
+});
+
+test('jam909.full.v1 codec clamps swing on encode and rejects malformed/wrong-length buffers', () => {
+  const emptyPatterns: InstrumentPatterns = {};
+
+  assert.equal(jam909PatternCodec.decode(jam909PatternCodec.encode({ patterns: emptyPatterns, swingPct: -25 }))?.swingPct, 0);
+  assert.equal(jam909PatternCodec.decode(jam909PatternCodec.encode({ patterns: emptyPatterns, swingPct: 145 }))?.swingPct, 100);
+  assert.equal(jam909PatternCodec.decode(jam909PatternCodec.encode({ patterns: emptyPatterns, swingPct: 18.6 }))?.swingPct, 19);
+  assert.equal(jam909PatternCodec.decode(jam909PatternCodec.encode({ patterns: emptyPatterns, swingPct: Number.NaN }))?.swingPct, 0);
+
+  // Wrong lengths
+  assert.equal(jam909PatternCodec.decode(new Uint8Array(0)), null);
+  assert.equal(jam909PatternCodec.decode(new Uint8Array(1)), null);
+  assert.equal(jam909PatternCodec.decode(new Uint8Array(JAM909_PATTERN_BYTE_LENGTH - 1)), null);
+  assert.equal(jam909PatternCodec.decode(new Uint8Array(JAM909_PATTERN_BYTE_LENGTH + 1)), null);
+
+  // Wrong format version byte
+  const badVersion = jam909PatternCodec.encode({ patterns: emptyPatterns, swingPct: 10 });
+  badVersion[0] = 0x02;
+  assert.equal(jam909PatternCodec.decode(badVersion), null);
+
+  // Out-of-range swing byte (> 100)
+  const badSwing = jam909PatternCodec.encode({ patterns: emptyPatterns, swingPct: 10 });
+  badSwing[1] = 101;
+  assert.equal(jam909PatternCodec.decode(badSwing), null);
+
+  // Wrong schemaVersion
+  const valid = jam909PatternCodec.encode({ patterns: emptyPatterns, swingPct: 20 });
+  assert.equal(jam909PatternCodec.decode(valid, 'jam303.full.v1'), null);
+  assert.equal(jam909PatternCodec.decode(valid, 'jam909.full.v2'), null);
+});
+
+test('Jam909 drum MIDI note mapping is complete and round-trips bijectively', () => {
+  assert.equal(Object.keys(DRUM_TO_MIDI_NOTE).length, DRUM_TRACKS.length);
+  assert.equal(Object.keys(MIDI_NOTE_TO_DRUM).length, DRUM_TRACKS.length);
+  assert.equal(Object.keys(DRUM_PAD_NOTE_NAMES).length, DRUM_TRACKS.length);
+
+  const seenNotes = new Set<number>();
+  for (const drum of DRUM_TRACKS) {
+    const midi = drumToMidiNote(drum);
+    assert.ok(Number.isInteger(midi) && midi >= 0 && midi <= 127);
+    assert.ok(!seenNotes.has(midi), `duplicate MIDI note ${midi} for ${drum}`);
+    seenNotes.add(midi);
+
+    assert.equal(midiNoteToDrum(midi), drum);
+    assert.equal(midiNoteToDrum(String(midi)), drum);
+    assert.equal(midiNoteToDrum(DRUM_PAD_NOTE_NAMES[drum]), drum);
+    assert.equal(padNoteToMidiNote(DRUM_PAD_NOTE_NAMES[drum]), midi);
+    assert.equal(padNoteToMidiNote(midi), midi);
+  }
+
+  assert.equal(midiNoteToDrum(99), null);
+  assert.equal(midiNoteToDrum(36.5), null);
+  assert.equal(midiNoteToDrum('Z9'), null);
+  assert.equal(padNoteToMidiNote('Z9'), null);
+  assert.equal(padNoteToMidiNote(128), null);
+});
+
+test('ParameterCcBridge maps all Jam909 parameters to unique CCs 0..127 and clamps encode/decode', () => {
+  const bridge = new ParameterCcBridge(parameters);
+
+  let totalParams = 0;
+  for (const dev of Object.keys(parameters)) {
+    totalParams += Object.keys(parameters[dev]).length;
+  }
+
+  assert.equal(totalParams, 61);
+  assert.equal(bridge.specs.length, totalParams);
+  assert.ok(bridge.specs.length <= MAX_CC_SLOTS);
+
+  // Every CC is unique and within 0..127
+  const usedCcs = new Set<number>();
+  for (const spec of bridge.specs) {
+    assert.ok(Number.isInteger(spec.cc) && spec.cc >= 0 && spec.cc < MAX_CC_SLOTS);
+    assert.ok(!usedCcs.has(spec.cc), `duplicate CC ${spec.cc} for ${spec.name}`);
+    usedCcs.add(spec.cc);
+  }
+
+  // Explicit hardware mapping preserved for reverb.decay (CC 91)
+  assert.equal(bridge.getEntryByParamId('reverb.decay')?.spec.cc, 91);
+
+  // Continuous knob encode/decode round-trip and clamping
+  const bdTune = bridge.encodeParamToCc('BD.tune', 186.24);
+  assert.ok(bdTune && bdTune.is14bit);
+  const bdTuneDecoded = bridge.decodeCcToParam(bdTune.cc, bdTune.value, bdTune.is14bit);
+  assert.ok(bdTuneDecoded && typeof bdTuneDecoded.value === 'number');
+  assert.ok(Math.abs(bdTuneDecoded.value - 186.24) < 0.5);
+
+  const clampedHigh = bridge.encodeParamToCc('BD.tune', 99999);
+  assert.ok(clampedHigh);
+  assert.equal(clampedHigh.value, 16_383);
+
+  const clampedLow = bridge.encodeParamToCc('BD.tune', -99999);
+  assert.ok(clampedLow);
+  assert.equal(clampedLow.value, 0);
+
+  // Option parameter (distortion.oversample) round-trip and clamping
+  const ov = bridge.encodeParamToCc('distortion.oversample', '4x');
+  assert.ok(ov && !ov.is14bit);
+  assert.equal(ov.value, 2);
+  assert.deepEqual(bridge.decodeCcToParam(ov.cc, 99, false), {
+    parameterId: 'distortion.oversample',
+    value: '4x',
+  });
+  assert.deepEqual(bridge.decodeCcToParam(ov.cc, -5, false), {
+    parameterId: 'distortion.oversample',
+    value: 'none',
+  });
+});
+
+test('Jam909 index.html removes legacy scripts/SW and keeps unified JAM tab + MIDI selectors', () => {
+  const html = readFileSync(
+    fileURLToPath(new URL('../apps/jam909/index.html', import.meta.url)),
+    'utf8',
+  );
+
+  // Legacy scripts and SW completely removed
+  for (const forbidden of [
+    'system.js',
+    'config.js',
+    'peerjs',
+    'qrcodejs',
+    'html5-qrcode',
+    'eruda',
+    'jam909-service-worker.js',
+    'id="invite-btn"',
+    'id="join-btn"',
+    'id="resync-btn"',
+    'id="jamconnect"',
+  ]) {
+    assert.ok(!html.includes(forbidden), `index.html must not contain ${forbidden}`);
+  }
+
+  // Required unified shell hooks & assets
+  for (const required of [
+    'href="../shared/styles.css"',
+    'href="./css/jam909.css"',
+    'src="../dist/apps/jam909/jam909-app.js"',
+    'type="module"',
+    'href="../"',
+    'id="jam-tab-root"',
+    'id="midi-input-select"',
+    'id="midi-output-select"',
+    'id="comp-reductionmeter-canvas"',
+    'id="limiter-reductionmeter-canvas"',
+    'id="mixer-toggle"',
+  ]) {
+    assert.ok(html.includes(required), `index.html must contain ${required}`);
+  }
+});

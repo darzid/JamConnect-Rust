@@ -1,0 +1,411 @@
+import { LevelMeter } from '../shared/controls/level-meter.ts';
+import { ReductionMeter } from '../shared/controls/reduction-meter.ts';
+import { JamConnectApp } from '../shared/jamconnect-app.ts';
+import type {
+  AudioParameterDefinition,
+  InstrumentPatterns,
+  SequencerPreset,
+  SequencerStep,
+} from '../shared/types.ts';
+import { type DrumVoiceLike, Jam909AudioGraph } from './jam909-audiograph.ts';
+import {
+  DRUM_TO_MIDI_NOTE,
+  isDrumInstrumentName,
+  jam909PatternCodec,
+  midiNoteToDrum,
+  padNoteToMidiNote,
+} from './jam909-codec.ts';
+import { JAM909_PRESET_FILES, Jam909Sequencer } from './jam909-sequencer.ts';
+
+const PAD_TRIGGER_VELOCITY = 100;
+const ACCENT_MIDI_VELOCITY_THRESHOLD = 115;
+
+export class Jam909App extends JamConnectApp {
+  jam909AudioGraph: Jam909AudioGraph;
+  jam909Sequencer: Jam909Sequencer;
+  renderDebounceTimers: Record<string, ReturnType<typeof setTimeout>>;
+
+  mixerToggle: HTMLInputElement | null;
+  nonMixerKnobs: NodeListOf<HTMLElement>;
+  nonMixerElements: NodeListOf<HTMLElement>;
+  deviceKnobs: NodeListOf<HTMLElement>;
+  deviceKnobTitleButtons: NodeListOf<HTMLElement>;
+
+  compReductionMeter: ReductionMeter | null = null;
+  limiterReductionMeter: ReductionMeter | null = null;
+
+  constructor() {
+    const audioGraph = new Jam909AudioGraph();
+    super(audioGraph, {
+      appType: 'jam909',
+      defaultDisplayName: 'Jam909',
+      themeColorName: 'amber',
+      visualizerStrokeColor: '#FBBF24',
+      visualizerBackgroundColor: '#151B24',
+      defaultBpm: 120,
+      patternCodec: jam909PatternCodec,
+      presetStoragePrefix: 'jam909',
+      noteBridge: {
+        onRemoteMidiNote: ({ note, velocity, isOn, scheduledAudioTimeSec }) => {
+          if (!isOn) return;
+          const drum = midiNoteToDrum(note);
+          if (!drum) return;
+          const audioNow = typeof Tone !== 'undefined' ? Tone.now() : 0;
+          const playAt = Math.max(audioNow, scheduledAudioTimeSec);
+          this.playDrum(drum, playAt, velocity >= ACCENT_MIDI_VELOCITY_THRESHOLD);
+        },
+        toMidiMessage: (_instrumentName, note, velocity, isOn) => {
+          const midiNote = padNoteToMidiNote(note);
+          if (midiNote === null) return null;
+          return { channel: 0, note: midiNote, velocity, isOn };
+        },
+      },
+    });
+    this.jam909AudioGraph = audioGraph;
+    this.renderDebounceTimers = {};
+
+    this.jam909Sequencer = new Jam909Sequencer(this.jam909AudioGraph, this.themeColorName);
+    this.sequencer = this.jam909Sequencer;
+
+    this.mixerToggle = document.getElementById('mixer-toggle') as HTMLInputElement | null;
+    this.nonMixerKnobs = document.querySelectorAll<HTMLElement>('.non-mixer-knob');
+    this.nonMixerElements = document.querySelectorAll<HTMLElement>('.non-mixer-element');
+    this.deviceKnobs = document.querySelectorAll<HTMLElement>('.device-knobs');
+    this.deviceKnobTitleButtons = document.querySelectorAll<HTMLElement>('.device-knobs-title');
+    this.deviceKnobTitleButtons.forEach((button) => {
+      button.title = button.innerText;
+    });
+    this.mixerToggle?.addEventListener('click', () => this.expandCollapseAllDevices());
+
+    try {
+      this.compReductionMeter = new ReductionMeter(
+        this.audioGraph.devices.effects.compressor,
+        'comp-reductionmeter-canvas',
+        { direction: 'Horizontal' },
+      );
+    } catch {
+      this.compReductionMeter = null;
+    }
+    try {
+      this.limiterReductionMeter = new ReductionMeter(
+        this.audioGraph.devices.effects.limiter,
+        'limiter-reductionmeter-canvas',
+        { direction: 'Horizontal' },
+      );
+    } catch {
+      this.limiterReductionMeter = null;
+    }
+
+    this.setupParameterControls();
+  }
+
+  get mixerMode(): boolean {
+    return this.mixerToggle?.checked ?? false;
+  }
+
+  override createParameterKnob(
+    parameterId: string,
+    _parameterControlMapping: AudioParameterDefinition,
+  ): void {
+    const [deviceName, parameterName] = parameterId.split('.');
+    const deviceKnobs = document.getElementById(`${deviceName}-knobs`);
+    if (!deviceKnobs) return;
+    deviceKnobs.appendChild(this.createKnobElement(deviceName, parameterName));
+  }
+
+  createKnobElement(deviceName: string, parameterName: string): HTMLElement {
+    const mixerKnobs: Record<string, string> = {
+      compressor: 'threshold',
+      limiter: 'threshold',
+      reverb: 'decay',
+      distortion: 'distortion',
+      '*': 'level',
+    };
+
+    const isMixerKnob = mixerKnobs[deviceName]
+      ? mixerKnobs[deviceName] === parameterName
+      : mixerKnobs['*'] === parameterName;
+
+    const wrapper = document.createElement('div');
+    wrapper.className = `device-knob ${isMixerKnob ? 'mixer-knob' : 'non-mixer-knob'} flex flex-col items-center gap-0.5`;
+
+    const label = document.createElement('span');
+    label.className = 'non-mixer-element font-label text-[10px] uppercase tracking-wider text-light-on-surface';
+    label.textContent = parameterName.toUpperCase();
+    wrapper.appendChild(label);
+
+    const bezel = document.createElement('div');
+    bezel.className = 'w-12 h-12 rounded-full metal-knob-bezel p-1 flex items-center justify-center';
+
+    const dial = document.createElement('div');
+    dial.id = `${deviceName}.${parameterName}`;
+    dial.dataset.value = '1';
+    dial.className = `knob-dial${parameterName === 'level' ? ' can-disable' : ''} w-full h-full rounded-full bg-oled-surface border border-oled-outline relative`;
+
+    const indicator = document.createElement('span');
+    indicator.className = 'absolute top-1 left-1/2 -translate-x-1/2 w-1 h-2.5 rounded-full bg-oled-blue';
+    dial.appendChild(indicator);
+    bezel.appendChild(dial);
+    wrapper.appendChild(bezel);
+
+    const readout = document.createElement('span');
+    readout.className = 'non-mixer-element font-mono text-[10px] tabular-nums text-light-on-surface mb-1';
+    readout.dataset.parameter = `${deviceName}.${parameterName}`;
+    readout.textContent = '100';
+    wrapper.appendChild(readout);
+
+    return wrapper;
+  }
+
+  override createParameterSwitch(
+    parameterId: string,
+    parameterControlMapping: AudioParameterDefinition,
+  ): void {
+    const [deviceName, parameterName] = parameterId.split('.');
+    const deviceSwitches = document.getElementById(`${deviceName}-knobs`);
+    if (!deviceSwitches) return;
+
+    const options = Array.isArray(parameterControlMapping.options)
+      ? parameterControlMapping.options.map((o) => String(o))
+      : [];
+    const optionNames = Array.isArray(parameterControlMapping.optionNames)
+      ? parameterControlMapping.optionNames.map((o) => String(o))
+      : options;
+
+    deviceSwitches.appendChild(
+      this.createSwitchElement(deviceName, parameterName, options, optionNames),
+    );
+  }
+
+  createSwitchElement(
+    deviceName: string,
+    parameterName: string,
+    options: string[],
+    optionNames: string[],
+  ): HTMLElement {
+    const wrapper = document.createElement('div');
+    wrapper.className = 'device-switch non-mixer-knob flex flex-wrap items-center justify-between gap-gutter-sm';
+
+    const label = document.createElement('span');
+    label.className = 'font-label text-label-sm uppercase tracking-wider text-light-on-surface';
+    label.textContent = parameterName.toUpperCase();
+    wrapper.appendChild(label);
+
+    const group = document.createElement('div');
+    group.id = `${deviceName}.${parameterName}`;
+    group.className =
+      'items-center inline-flex flex-wrap rounded-sm bg-metal-silver-dark border border-metal-silver-border p-gutter-xs gap-gutter-xs';
+
+    options.forEach((option, index) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.dataset.parameter = `${deviceName}.${parameterName}`;
+      btn.dataset.value = option;
+      btn.className = `${index === 0 ? 'active-led ' : ''}studio-switch-btn tactile-key px-2 py-1 rounded-xs border border-metal-silver-border font-mono text-mono-sm uppercase text-light-on-surface`;
+      btn.textContent = optionNames[index] ?? option;
+      group.appendChild(btn);
+    });
+
+    wrapper.appendChild(group);
+    return wrapper;
+  }
+
+  override onAudioInitialized(): void {
+    super.onAudioInitialized();
+    if (!this.vuMeter) {
+      try {
+        this.vuMeter = new LevelMeter(this.audioGraph.output, 'levelmeter-canvas');
+        this.vuMeter.start();
+      } catch {
+        // Level meter optional in minimal/headless markup.
+      }
+    }
+    this.compReductionMeter?.start();
+    this.limiterReductionMeter?.start();
+  }
+
+  expandCollapseAllDevices(): void {
+    const isMixer = this.mixerMode;
+    this.deviceKnobs.forEach((container) => container.classList.toggle('expanded', !isMixer));
+    this.deviceKnobTitleButtons.forEach((button) => {
+      button.innerText = isMixer ? '🔻' + button.title : button.title;
+    });
+    this.nonMixerKnobs.forEach((nonMixerKnob) => nonMixerKnob.classList.toggle('hidden', isMixer));
+    this.nonMixerElements.forEach((nonMixerElement) =>
+      nonMixerElement.classList.toggle('hidden', isMixer),
+    );
+  }
+
+  expandCollapseDevice(padBtn: HTMLElement): void {
+    const parent = padBtn.parentElement;
+    if (!parent) return;
+    padBtn.innerText = padBtn.innerText.startsWith('🔻')
+      ? '🔺️' + padBtn.title
+      : '🔻' + padBtn.title;
+    const isExpanded = padBtn.innerText.startsWith('🔺️');
+    parent.classList.toggle('expanded', isExpanded);
+
+    const instrumentNonMixerKnobs = parent.querySelectorAll<HTMLElement>('.non-mixer-knob');
+    instrumentNonMixerKnobs.forEach((knob) => knob.classList.toggle('hidden'));
+
+    const instrumentNonMixerElements = parent.querySelectorAll<HTMLElement>('.non-mixer-element');
+    instrumentNonMixerElements.forEach((element) => element.classList.toggle('hidden'));
+  }
+
+  override playNote(
+    instrumentName: string,
+    _note: string | number | undefined,
+    stepData: SequencerStep,
+    _duration: string | number,
+    time: number,
+  ): void {
+    this.playDrum(instrumentName, time, Boolean(stepData.accent));
+  }
+
+  playDrum(instrumentName: string, time: number, accent: boolean): void {
+    const isLive = this.jam909AudioGraph.liveMode[instrumentName];
+    const velocity = accent ? 1 : 0.7;
+
+    // Hi-hat choke group: CH stops OH immediately.
+    if (instrumentName === 'CH') {
+      const ohLive = this.jam909AudioGraph.devices.instruments.OH as DrumVoiceLike | undefined;
+      const ohPlayer = this.jam909AudioGraph.players.OH;
+      ohLive?.triggerRelease?.(time);
+      if (ohPlayer && ohPlayer.loaded) {
+        ohPlayer.stop(time);
+      }
+    }
+
+    const player = this.jam909AudioGraph.players[instrumentName];
+    if (!isLive && player && player.loaded) {
+      player.start(time, 0);
+      return;
+    }
+
+    const instrument = this.jam909AudioGraph.devices.instruments[
+      instrumentName
+    ] as DrumVoiceLike | undefined;
+    if (instrument) {
+      this.jam909AudioGraph.playDrum(instrument, time, velocity);
+    }
+  }
+
+  override onParameterChange(
+    parameterId: string,
+    parameterControlMapping: AudioParameterDefinition,
+    parameterValue: unknown,
+    parameterDisplayValue: string | null = null,
+  ): void {
+    if (parameterDisplayValue !== null) {
+      const displayEl = document.querySelector<HTMLElement>(
+        `span[data-parameter="${parameterId}"]`,
+      );
+      if (displayEl) {
+        displayEl.textContent = parameterDisplayValue;
+      }
+    }
+
+    const [instrumentName] = parameterId.split('.');
+    if (
+      this.audioGraph.isAudioStarted &&
+      this.jam909AudioGraph.devices.instruments[instrumentName]
+    ) {
+      // 1. Instantly switch to live synthesis while tweaking this voice.
+      if (this.jam909AudioGraph.liveMode[instrumentName] !== undefined) {
+        this.jam909AudioGraph.liveMode[instrumentName] = true;
+      }
+
+      // 2. Clear pending debounce timer.
+      if (this.renderDebounceTimers[instrumentName]) {
+        clearTimeout(this.renderDebounceTimers[instrumentName]);
+      }
+
+      // 3. Debounce offline sample re-render after user pauses tweaking.
+      this.renderDebounceTimers[instrumentName] = setTimeout(() => {
+        void this._rerenderDrumSample(instrumentName);
+      }, 400);
+    }
+
+    super.onParameterChange(
+      parameterId,
+      parameterControlMapping,
+      parameterValue,
+      parameterDisplayValue,
+    );
+  }
+
+  private async _rerenderDrumSample(instrumentName: string): Promise<void> {
+    const buttons = document.querySelectorAll<HTMLButtonElement>(
+      `button[data-pad-inst="${instrumentName}"]`,
+    );
+    buttons.forEach((button) => button.classList.add('rendering'));
+    try {
+      const newBuffer = await this.jam909AudioGraph.renderDrumBuffer(
+        instrumentName,
+        this.jam909AudioGraph.params,
+      );
+      const player = this.jam909AudioGraph.players[instrumentName];
+      if (player) {
+        player.buffer = newBuffer;
+        this.jam909AudioGraph.sampleBuffers[instrumentName] = newBuffer;
+      }
+      this.jam909AudioGraph.liveMode[instrumentName] = false;
+    } catch (err) {
+      console.error(`Failed to render drum sample ${instrumentName}`, err);
+    } finally {
+      buttons.forEach((button) => button.classList.remove('rendering'));
+    }
+  }
+
+  private async _loadBuiltInPresets(): Promise<void> {
+    if (this.jam909Sequencer.presetSelect && this.jam909Sequencer.presetSelect.options.length === 0) {
+      const placeholder = document.createElement('option');
+      placeholder.value = '';
+      placeholder.textContent = '-- Select Preset --';
+      this.jam909Sequencer.presetSelect.appendChild(placeholder);
+    }
+
+    await Promise.all(
+      JAM909_PRESET_FILES.map(async ({ name, file }) => {
+        try {
+          const response = await fetch(`./presets/${file}`);
+          if (!response.ok) return;
+          const data = (await response.json()) as SequencerPreset | InstrumentPatterns;
+          this.jam909Sequencer.registerBuiltInPreset(name, data);
+        } catch {
+          // Optional built-in presets; ignore if unavailable offline.
+        }
+      }),
+    );
+  }
+
+  override init(): void {
+    super.init();
+
+    // Bind PADS tab buttons and SOUND tab header pad buttons.
+    document.querySelectorAll<HTMLButtonElement>('button.jam-pad').forEach((padBtn) => {
+      padBtn.addEventListener('pointerdown', (e: PointerEvent) => {
+        if (this.tabControl.activeTab === 'SOUND' && this.mixerMode) {
+          this.expandCollapseDevice(padBtn);
+          return;
+        }
+
+        const inst = padBtn.dataset.padInst;
+        if (!inst || !isDrumInstrumentName(inst)) return;
+
+        e.preventDefault();
+        void (async () => {
+          await this.audioGraph.initializeAudio();
+          const now = typeof Tone !== 'undefined' ? Tone.now() : 0;
+          this.playDrum(inst, now, false);
+          this.sendLiveMidiNote(DRUM_TO_MIDI_NOTE[inst], PAD_TRIGGER_VELOCITY, true);
+        })();
+      });
+    });
+
+    void this._loadBuiltInPresets();
+  }
+}
+
+const app = new Jam909App();
+app.init();
