@@ -70,6 +70,7 @@ export class JamTabController {
   private _stripRefs = new Map<string, MixerStripRefs>();
   private _lastMixerSignature = '';
   private _lastQrPayload = '';
+  private _lastControllerError: string | null = null;
   private _displayNameDebounce: ReturnType<typeof setTimeout> | null = null;
 
   // DOM refs
@@ -615,7 +616,8 @@ export class JamTabController {
       }
     }
 
-    if (state.errorText) {
+    if (state.errorText !== this._lastControllerError) {
+      this._lastControllerError = state.errorText;
       this.showError(state.errorText);
     }
 
