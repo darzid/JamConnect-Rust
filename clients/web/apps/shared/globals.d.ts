@@ -58,19 +58,46 @@ interface ToneGlobal {
   start(): Promise<void>;
   getContext(): ToneContextLike;
   getDestination(): ToneAudioNodeLike;
+  getTransport(): ToneTransportGlobal;
+  getDraw(): {
+    schedule(callback: () => void, time: number): void;
+  };
+  connect(source: unknown, destination: unknown, outputNum?: number, inputNum?: number): void;
+  setContext(context: unknown): void;
   Transport: ToneTransportGlobal;
   Time(value: string | number): ToneTimeLike;
   Draw: {
     schedule(callback: () => void, time: number): void;
   };
+  Context: new (options?: Record<string, unknown> | AudioContext) => ToneContextLike;
+  Loop: new (callback: (time: number) => void, interval: string | number) => {
+    start(time?: number | string): unknown;
+    stop(time?: number | string): unknown;
+    dispose?(): void;
+    [key: string]: unknown;
+  };
   Gain: new (gain?: number) => ToneGainLike;
   Split: new (channels?: number) => ToneAudioNodeLike;
   Merge: new (channels?: number) => ToneAudioNodeLike;
-  Compressor: new (threshold?: number, ratio?: number) => ToneAudioNodeLike;
+  Compressor: new (threshold?: number | Record<string, unknown>, ratio?: number) => ToneAudioNodeLike;
   Limiter: new (threshold?: number) => ToneAudioNodeLike;
   Meter: new (options?: { smoothing?: number; normalRange?: boolean; channels?: number }) => ToneMeterLike;
   Waveform: new (size?: number) => ToneAnalyserLike;
   FFT: new (options?: { size?: number; normalRange?: boolean; smoothing?: number }) => ToneAnalyserLike;
+  WaveShaper: new (
+    mapping?: ((value: number, index: number) => number) | Float32Array | number[],
+    length?: number,
+  ) => ToneAudioNodeLike;
+  Oscillator: new (options?: Record<string, unknown> | number | string) => ToneAudioNodeLike;
+  FatOscillator: new (options?: Record<string, unknown>) => ToneAudioNodeLike;
+  AmplitudeEnvelope: new (options?: Record<string, unknown>) => ToneAudioNodeLike;
+  FrequencyEnvelope: new (options?: Record<string, unknown>) => ToneAudioNodeLike;
+  Volume: new (volume?: number) => ToneAudioNodeLike;
+  Analyser: new (type?: 'fft' | 'waveform' | Record<string, unknown>, size?: number) => ToneAnalyserLike;
+  Delay: new (delayTime?: number | string | Record<string, unknown>, maxDelay?: number) => ToneAudioNodeLike;
+  Add: new (value?: number) => ToneAudioNodeLike;
+  Multiply: new (value?: number) => ToneAudioNodeLike;
+  Follower: new (smoothing?: number | Record<string, unknown>) => ToneAudioNodeLike;
   [key: string]: unknown;
 }
 

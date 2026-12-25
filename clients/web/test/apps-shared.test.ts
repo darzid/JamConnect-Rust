@@ -10,12 +10,19 @@ import {
 import { ParameterCcBridge } from '../apps/shared/param-cc-bridge.ts';
 import { formatLatencyCompMs } from '../apps/shared/jam-tab.ts';
 import { isPatternTargetCompatible } from '../apps/shared/jamconnect-app.ts';
-import type { AudioGraphParameters } from '../apps/shared/types.ts';
+import {
+  JamSessionBridge,
+  createMasterAudioTap,
+} from '../apps/shared/jam-session-bridge.ts';
+import type { AudioGraphParameters, PatternCodec, PatternPayloadState } from '../apps/shared/types.ts';
 import {
   JamConnectController,
   Permissions,
   renderPeerRosterSafe,
+  type AppEvent,
+  type JamConnectorLike,
   type PeerInfo,
+  type TargetPeer,
 } from '../src/index.ts';
 
 test('clock-scheduler pure math computes step indices, swing, and latency comp accurately', () => {
@@ -329,5 +336,300 @@ test('isPatternTargetCompatible prevents cross-app unicast SchemaMismatch while 
   assert.equal(isPatternTargetCompatible('jam303.full.v1', 'broadcast', peers), true);
   assert.equal(isPatternTargetCompatible(null, 'broadcast', peers), false);
   assert.equal(isPatternTargetCompatible(undefined, { peer: 1 }, peers), false);
+});
+
+test('createMasterAudioTap decouples local speaker mute from stream and mixer taps', () => {
+  const connected: unknown[] = [];
+  const disconnected: unknown[] = [];
+  const masterNode = {
+    connect(dest: unknown) {
+      connected.push(dest);
+      return this;
+    },
+    disconnect(dest?: unknown) {
+      disconnected.push(dest);
+      return this;
+    },
+    toDestination() {
+      return this;
+    },
+  };
+  const speakerGainNode = {
+    gain: { value: 1 },
+    connect(dest: unknown) {
+      connected.push(dest);
+      return this;
+    },
+    disconnect() {
+      disconnected.push('speakerGain');
+      return this;
+    },
+    chain() {
+      return this;
+    },
+    dispose() {},
+    toDestination() {
+      return this;
+    },
+  };
+  const fakeStream = { id: 'stream-1' } as unknown as MediaStream;
+  const fakeStreamDest = { stream: fakeStream } as unknown as MediaStreamAudioDestinationNode;
+  const fakeMixerGain = {
+    gain: { value: 1 },
+    disconnect() {
+      disconnected.push('mixerTap');
+    },
+  } as unknown as GainNode;
+  const fakeCtx = {
+    createMediaStreamDestination: () => fakeStreamDest,
+    createGain: () => fakeMixerGain,
+  } as unknown as AudioContext;
+  const fakeDest = { id: 'dest' };
+
+  const tap = createMasterAudioTap(masterNode, fakeCtx, {
+    createGain: () => speakerGainNode,
+    destination: fakeDest,
+  });
+
+  assert.equal(tap.getAudioContext(), fakeCtx);
+  assert.equal(tap.isLocalSpeakerMuted(), false);
+  assert.equal(speakerGainNode.gain.value, 1);
+
+  const streamA = tap.getAudioStream();
+  const streamB = tap.getAudioStream();
+  assert.equal(streamA, fakeStream);
+  assert.equal(streamB, fakeStream);
+
+  const mixerA = tap.getMixerSourceNode();
+  const mixerB = tap.getMixerSourceNode();
+  assert.equal(mixerA, fakeMixerGain);
+  assert.equal(mixerB, fakeMixerGain);
+
+  tap.setLocalSpeakerMuted(true);
+  assert.equal(tap.isLocalSpeakerMuted(), true);
+  assert.equal(speakerGainNode.gain.value, 0);
+  assert.equal(fakeMixerGain.gain.value, 1);
+  assert.ok(connected.includes(fakeStreamDest));
+  assert.ok(connected.includes(fakeMixerGain));
+
+  tap.dispose();
+  assert.ok(disconnected.includes(speakerGainNode));
+  assert.ok(disconnected.includes(fakeStreamDest));
+  assert.ok(disconnected.includes(fakeMixerGain));
+});
+
+test('JamSessionBridge handles offline transport, #47 targeted CC, and cross-app peerJoined sync', async () => {
+  const params: AudioGraphParameters = {
+    synth: {
+      cutoff: {
+        value: 500,
+        deviceParameter: 'filter.frequency',
+        midiControlMapping: 74,
+        range: { min: 100, max: 8100 },
+      },
+    },
+  };
+  const codec: PatternCodec = {
+    schemaVersion: 'jam-test.full.v1',
+    encode: (state) => Uint8Array.from([Math.round(state.swingPct)]),
+    decode: (bytes) => (bytes.length === 1 ? { patterns: {}, swingPct: bytes[0] } : null),
+  };
+
+  const sentCc: Array<{ target: TargetPeer; cc: number; value: number; is14bit: boolean }> = [];
+  const sentPatterns: Array<{ target: TargetPeer; schema: string; payload: Uint8Array }> = [];
+  const appliedParams: Array<{ id: string; value: unknown }> = [];
+  const appliedPatterns: PatternPayloadState[] = [];
+  const bpms: number[] = [];
+  const playingStates: boolean[] = [];
+  let eventCb: ((ev: AppEvent) => void) | null = null;
+  let currentSwing = 30;
+  let audioMuted = false;
+
+  const mockConnector = {
+    getVersion: () => '0.1.14',
+    getAudioRouting: () => ({ enabled: false, mixerPeerId: null }),
+    getClockReading: () => ({
+      effectiveHostTimeUs: 0,
+      isPlaying: false,
+      beat: 0,
+      phase: 0,
+      bpm: 136,
+      quantum: 4,
+    }),
+    getClockState: () => ({ audioLatencyCompUs: 0 }),
+    getPeerId: () => 0,
+    setEventCallback: (cb: (ev: AppEvent) => void) => {
+      eventCb = cb;
+    },
+    setRemoteAudioCallback: () => {},
+    createInvite: async () => 'JC1:TEST',
+    createInviteOffer: async () => 'JC1:TEST',
+    sendMidiCC: (target: TargetPeer, _ch: number, cc: number, value: number, is14bit: boolean) => {
+      sentCc.push({ target, cc, value, is14bit });
+    },
+    sendPattern: (target: TargetPeer, _app: string, schema: string, payload: Uint8Array) => {
+      sentPatterns.push({ target, schema, payload });
+    },
+    sendMidiNote: () => {},
+    setTransportPlay: () => {},
+    setTransportStop: () => {},
+    setBpm: () => {},
+    setAudioRouting: () => {},
+    startAudioStream: async () => {},
+    stopAudioStream: () => {},
+    updatePeerProfile: () => {},
+    requestParamControl: () => {},
+    respondParamControl: () => {},
+    revokeParamControl: () => {},
+    setAudioLatencyCompMs: () => {},
+    destroy: () => {},
+  } as unknown as JamConnectorLike;
+
+  const tap = {
+    getAudioContext: () => null,
+    getAudioStream: () => null,
+    getMixerSourceNode: () => null,
+    setLocalSpeakerMuted: (m: boolean) => {
+      audioMuted = m;
+    },
+    isLocalSpeakerMuted: () => audioMuted,
+    dispose: () => {},
+  };
+
+  const bridge = new JamSessionBridge({
+    appType: 'jam-test',
+    defaultDisplayName: 'JamTest',
+    defaultBpm: 136,
+    jamTabContainer: null,
+    params,
+    patternCodec: codec,
+    connectorFactory: {
+      createHost: () => mockConnector,
+      createGuest: () => mockConnector,
+    },
+    callbacks: {
+      ensureAudioReady: () => {},
+      getMasterAudioTap: () => tap,
+      getSwingPct: () => currentSwing,
+      onStep: () => {},
+      onBpmChanged: (bpm) => bpms.push(bpm),
+      onPlayingChanged: (p) => playingStates.push(p),
+      getCurrentPatternState: () => ({ patterns: {}, swingPct: currentSwing }),
+      applyRemotePatternState: (s) => {
+        currentSwing = s.swingPct;
+        appliedPatterns.push(s);
+      },
+      applyRemoteParameter: (id, value) => appliedParams.push({ id, value }),
+    },
+  });
+
+  // Offline transport and BPM clamping
+  await bridge.play();
+  assert.equal(bridge.isPlaying, true);
+  assert.equal(playingStates.at(-1), true);
+  bridge.setBpm(999);
+  assert.equal(bridge.bpm, 300);
+  bridge.setBpm(10);
+  assert.equal(bridge.bpm, 30);
+  bridge.setBpm(136);
+  bridge.stop();
+  assert.equal(bridge.isPlaying, false);
+
+  // Connect as Host
+  await bridge.startHostSession('Host');
+  assert.equal(bridge.isConnected, true);
+
+  // Cross-app peerJoined (different schema) must NOT trigger unicast sendPattern
+  eventCb!({
+    type: 'peerJoined',
+    peer: {
+      peerId: 1,
+      displayName: 'Jam909 Guest',
+      appType: 'jam909',
+      permissions: Permissions.DEFAULT_GUEST,
+      rttUs: 0,
+      supportedCc: [],
+      patternSchema: 'jam909.full.v1',
+    },
+  });
+  assert.equal(sentPatterns.length, 0);
+
+  // Same-schema peerJoined MUST sync immediately via knownPeer before rosterUpdated
+  eventCb!({
+    type: 'peerJoined',
+    peer: {
+      peerId: 2,
+      displayName: 'SameApp Guest',
+      appType: 'jam-test',
+      permissions: Permissions.DEFAULT_GUEST,
+      rttUs: 0,
+      supportedCc: [],
+      patternSchema: 'jam-test.full.v1',
+    },
+  });
+  assert.equal(sentPatterns.length, 1);
+  assert.deepEqual(sentPatterns[0].target, { peer: 2 });
+  assert.equal(sentPatterns[0].schema, 'jam-test.full.v1');
+  assert.deepEqual([...sentPatterns[0].payload], [30]);
+
+  // #47 Targeted CC fan-out on outbound parameter change
+  eventCb!({
+    type: 'paramControlResponded',
+    requester: 0,
+    target: 2,
+    accepted: true,
+  } as unknown as AppEvent);
+  bridge.notifyParameterChanged('synth.cutoff', 4100);
+  assert.equal(sentCc.length, 2);
+  assert.equal(sentCc[0].target, 'broadcast');
+  assert.deepEqual(sentCc[1].target, { peer: 2 });
+  assert.equal(sentCc[0].cc, 74);
+
+  // Incoming untargeted CC must be ignored (#47 consent)
+  eventCb!({
+    type: 'midiReceived',
+    event: {
+      kind: 'controlChange',
+      sender: 2,
+      channel: 0,
+      cc: 74,
+      value: 8192,
+      is14bit: true,
+      isTargeted: false,
+    },
+  } as unknown as AppEvent);
+  assert.equal(appliedParams.length, 0);
+
+  // Incoming targeted CC must apply cleanly
+  eventCb!({
+    type: 'midiReceived',
+    event: {
+      kind: 'controlChange',
+      sender: 2,
+      channel: 0,
+      cc: 74,
+      value: 8192,
+      is14bit: true,
+      isTargeted: true,
+    },
+  } as unknown as AppEvent);
+  assert.equal(appliedParams.length, 1);
+  assert.equal(appliedParams[0].id, 'synth.cutoff');
+
+  // Incoming pattern applies without echo broadcast
+  const sentBefore = sentPatterns.length;
+  eventCb!({
+    type: 'patternReceived',
+    sender: 2,
+    appType: 'jam-test',
+    schemaVersion: 'jam-test.full.v1',
+    payload: [45],
+  } as unknown as AppEvent);
+  assert.equal(appliedPatterns.length, 1);
+  assert.equal(appliedPatterns[0].swingPct, 45);
+  assert.equal(sentPatterns.length, sentBefore);
+
+  bridge.dispose();
+  assert.equal(audioMuted, false);
 });
 

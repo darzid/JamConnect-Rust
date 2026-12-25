@@ -2,10 +2,10 @@
 
 - **Status:** Accepted
 - **Date:** 2026-12-25
-- **Related Issues:** `#64`, `#65`, `#66`, `#67`
+- **Related Issues:** `#64`, `#65`, `#66`, `#67`, `#74`, `#75`, `#76`
 
 ## Context
-The original `darzid/JamConnectDemoApps` repository hosts **Jam303**, **Jam909**, and **JamFM**, all built on legacy PeerJS, runtime SystemJS + TS4 transpilation, `qrcodejs`, `html5-qrcode`, `eruda`, and `Tone.Transport`-driven sync. Migrating each app independently would duplicate `JamConnector` session wiring, QR/text-blob pairing, latency compensation, parameter control consent, and Audio Mixer UI across three codebases.
+The original `darzid/JamConnectDemoApps` repository hosts **Jam303**, **Jam909**, and **JamFM** (inheriting legacy `JamConnectApp`), plus standalone Tone.js apps **JamBREAKZ** and **JamBASS**, all built on legacy PeerJS, runtime SystemJS + TS4 transpilation, `qrcodejs`, `html5-qrcode`, `eruda`, and `Tone.Transport`-driven sync. Migrating each app independently would duplicate `JamConnector` session wiring, QR/text-blob pairing, latency compensation, parameter control consent, and Audio Mixer UI across five codebases.
 
 ## Decision
 1. **Branch & Deployment Strategy (`rust-dev`):**
@@ -20,6 +20,7 @@ The original `darzid/JamConnectDemoApps` repository hosts **Jam303**, **Jam909**
    - `controls/` ports `Knob`, `Switch`, `Toggle`, `TabControl`, `VisualizerBase`, `Visualizer`, `LevelMeter`, and `ReductionMeter` to strict TypeScript 5.8.
    - `audiograph-base.ts` splits `masterLevel` into a mutable local speaker gain (`localSpeakerGain`) and a lazy `MediaStreamAudioDestinationNode` tap so local monitoring can mute without interrupting outbound WebRTC `jam-audio` streaming or the local Mixer strip.
    - `sequencer-base.ts` removes all legacy `JamConnectClient` coupling and renders preset/instrument `<option>` labels strictly with `textContent`.
+   - `jam-session-bridge.ts` (`#74`) provides the composition-based `JamSessionBridge` adapter and `createMasterAudioTap(masterNode, rawCtx)` helper for standalone Tone.js apps that do not extend `JamConnectApp` / `AudioGraphBase` / `SequencerBase` (JamBREAKZ and JamBASS). It reuses `JamConnectController`, `JamTabController`, `ClockLookaheadScheduler`, `ParameterCcBridge`, and `isPatternTargetCompatible`, keeping cross-app `SchemaMismatch` protection, `#47` targeted CC consent gating, and `#62`/mixer `jam-audio` lifecycle identical across all five apps.
 
 3. **Unified Clock & Lookahead Scheduler (`clock-scheduler.ts`):**
    - Drives 16th-note playback from `JamConnector.getClockReading()` (falling back to a monotonic local clock when offline).
@@ -39,8 +40,10 @@ The original `darzid/JamConnectDemoApps` repository hosts **Jam303**, **Jam909**
    - **Jam303 (`#65`):** `appType: "jam303"`, `patternSchema: "jam303.full.v1"` (16 steps × `note`/`octave`/`gate`/`accent`/`slide` + `swing`).
    - **Jam909 (`#66`):** `appType: "jam909"`, `patternSchema: "jam909.full.v1"` (compact bit-packed 10 tracks × 16 steps × `gate`/`accent` + `swing`).
    - **JamFM (`#67`):** `appType: "jam-fm"` (aligned with `/demo/` and `jamconnector-sim`), `patternSchema: "jam-fm.full.v1"` (accepts `"jamfm.full.v1"` on decode; 16 steps × `note`/`octave`/`gate`/`duration`/`velocity`/`accent`/`slide` + `swing`).
+   - **JamBREAKZ (`#75`):** `appType: "jam-breakz"`, `patternSchema: "jam-breakz.full.v1"` (6 tracks × length/muted/solo/recipe + 16 P-Lock steps + `swingPct`).
+   - **JamBASS (`#76`):** `appType: "jam-bass"`, `patternSchema: "jam-bass.full.v1"` (`rootKey`, `octave`, `kickEnabled`, `swingPct`, 16 steps × `active`/`accent`/`semitone`/`gate`).
 
 ## Consequences
-- Adding or updating sync, consent, mixer, or pairing behavior updates all three migrated apps from a single shared module.
-- All three apps interoperate seamlessly with each other, `/demo/` studio instruments, Remote CC Controller, and Music Visualizer.
+- Adding or updating sync, consent, mixer, or pairing behavior updates all five migrated apps from a single shared module.
+- All five apps interoperate seamlessly with each other, `/demo/` studio instruments, Remote CC Controller, and Music Visualizer.
 - Zero external bundler or `node_modules` dependencies are introduced into `clients/web/`.

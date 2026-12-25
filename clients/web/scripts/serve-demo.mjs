@@ -27,6 +27,8 @@ const TRAILING_SLASH_REDIRECTS = new Set([
   '/apps/jam303',
   '/apps/jam909',
   '/apps/jamFM',
+  '/apps/jamBREAKZ',
+  '/apps/jamBASS',
 ]);
 
 const server = http.createServer(async (req, res) => {
