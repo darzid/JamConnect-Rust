@@ -1,0 +1,660 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <meta name="description" content="JamBREAKZ // Tone.js 15.1.22 Analog Drum Voice Synthesizer &amp; Self-Sampling 6-Track Breakbeat Sequencer powered by JamConnect-Rust" />
+  <title>JamBREAKZ // Brushed Hardware Breakbeat Synth &amp; Sampler</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23fbbf24' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect width='24' height='24' rx='5' fill='%230A0E14' stroke='none'/%3E%3Ccircle cx='12' cy='12' r='8'/%3E%3Cpath d='M8 12h2l1.5-3.5 2 7L15 12h1'/%3E%3C/svg%3E" />
+
+  <!-- Tailwind CSS -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>
+    globalThis.tailwind = globalThis.tailwind || {};
+    globalThis.tailwind.config = {
+      theme: {
+        extend: {
+          colors: {
+            'rack-bg': '#0F131A',
+            'oled-surface': '#0A0E14',
+            'oled-surface-elevated': '#151B24',
+            'oled-on-surface': '#E6ECF5',
+            'oled-outline': '#283242',
+            'oled-green': '#62DF7D',
+            'oled-gold': '#FBBF24',
+            'oled-on-gold': '#3B2800',
+            'oled-amber': '#FF8C56',
+            'oled-blue': '#7DD3FC',
+            'oled-purple': '#C084FC',
+          }
+        }
+      }
+    };
+  </script>
+
+  <!-- Tone.js 15.1.22 Audio Engine & Icons -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/tone/15.1.22/Tone.js"></script>
+  <script src="https://unpkg.com/lucide@latest"></script>
+
+  <!-- Brushed Hardware Typography -->
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Archivo:wght@600;700&family=Recursive:wght@400;500;600&family=Spline+Sans+Mono:wght@500;600;700&display=swap" rel="stylesheet" />
+
+  <link rel="stylesheet" href="../shared/styles.css" />
+  <link rel="stylesheet" href="./css/jam-breakz.css" />
+</head>
+<body class="bg-rack-bg text-oled-on-surface p-2 sm:p-4 lg:p-5">
+
+  <!-- Toast Notification -->
+  <div id="toast" class="fixed bottom-4 right-4 z-50 pointer-events-none opacity-0 translate-y-2 transition-all duration-200">
+    <div class="oled-bezel px-4 py-2.5 rounded-lg border-oled-gold/50 flex items-center gap-2.5 shadow-2xl">
+      <span id="toast-dot" class="led on-amber"></span>
+      <span id="toast-text" class="font-mono-tech text-xs text-oled-on-surface">Ready</span>
+    </div>
+  </div>
+
+  <!-- Hardware Save Preset Modal -->
+  <div id="save-modal" class="fixed inset-0 z-50 hidden items-center justify-center bg-black/75 backdrop-blur-xs p-4">
+    <div class="brushed-gunmetal rounded-xl p-4 w-full max-w-sm space-y-3">
+      <div class="flex items-center justify-between">
+        <div class="flex items-center gap-2">
+          <span class="led on-amber"></span>
+          <h3 id="save-modal-title" class="font-mono-tech text-xs font-bold text-white uppercase">SAVE PRESET</h3>
+        </div>
+        <button id="save-modal-close" type="button" class="font-mono-tech text-xs text-oled-on-surface/70 hover:text-white cursor-pointer">✕</button>
+      </div>
+      <input id="save-modal-input" type="text" maxlength="32" placeholder="Enter preset name..." class="w-full hw-inset rounded-lg px-3 py-2 font-mono-tech text-xs text-oled-on-surface focus:outline-none focus:border-oled-gold" />
+      <div class="flex justify-end gap-2">
+        <button id="save-modal-cancel" type="button" class="hw-btn px-3 py-1.5 rounded-lg font-mono-tech text-[10px] font-bold cursor-pointer">CANCEL</button>
+        <button id="save-modal-confirm" type="button" class="hw-btn hw-btn-amber px-3.5 py-1.5 rounded-lg font-mono-tech text-[10px] font-bold cursor-pointer">SAVE</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Main Rack Container -->
+  <div class="max-w-7xl mx-auto space-y-3 sm:space-y-4">
+
+    <!-- 1. OLED TELEMETRY HEADER -->
+    <header class="rounded-xl oled-bezel p-3 sm:p-4 flex flex-col gap-3">
+      <div class="flex flex-wrap items-center justify-between gap-3">
+        <div class="flex items-center gap-2.5">
+          <span id="audio-led" class="led shrink-0"></span>
+          <span class="font-mono-tech text-xs uppercase tracking-wider text-oled-on-surface/80">SEQ STATUS</span>
+          <h1 class="font-mono-tech text-xs font-bold px-2 py-0.5 rounded bg-oled-surface-elevated border border-oled-outline text-oled-gold tracking-wider">
+            JAMBREAKZ
+          </h1>
+          <span id="jam-badge" class="hidden font-mono-tech text-[10px] font-bold px-2 py-0.5 rounded bg-amber-950 text-oled-gold border border-oled-gold">LIVE JAM</span>
+        </div>
+
+        <div class="flex items-center gap-2.5">
+          <a href="../" class="font-mono-tech text-[11px] text-oled-on-surface/70 hover:text-oled-gold transition-colors" title="Back to Apps">&larr; Apps</a>
+          <div id="audio-status-pill" class="flex items-center gap-2 px-2.5 py-1 rounded bg-oled-surface-elevated border border-oled-outline font-mono-tech text-[11px] text-oled-gold">
+            <span id="audio-status-text">STANDBY</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Master Oscilloscope inside OLED Frame -->
+      <div class="rounded-md bg-oled-surface-elevated border border-oled-outline p-1.5 h-14">
+        <canvas id="master-scope" class="w-full h-full rounded block"></canvas>
+      </div>
+
+      <!-- 16-Step OLED Progress Bar & Playhead Counter -->
+      <div class="flex items-center justify-between gap-3">
+        <div id="oled-step-bar" class="grid gap-1 flex-1" style="grid-template-columns: repeat(16, minmax(0, 1fr));" aria-label="16-step sequence progress">
+          <!-- Dynamically populated 16 OLED step segments -->
+        </div>
+        <span id="oled-step-counter" class="font-mono-tech text-[11px] tabular-nums text-oled-gold shrink-0 w-16 text-right">00 / 16</span>
+      </div>
+    </header>
+
+    <!-- 2. BRUSHED-GUNMETAL HARDWARE CHASSIS -->
+    <div class="brushed-gunmetal rounded-xl p-3 sm:p-4 space-y-3 sm:space-y-4">
+
+      <!-- Transport, Master Tempo/Swing & Presets -->
+      <section class="hw-panel rounded-lg p-3 flex flex-col xl:flex-row items-stretch xl:items-center justify-between gap-3">
+        <!-- Transport & Tempo/Swing -->
+        <div class="flex flex-wrap items-center gap-2.5">
+          <button id="btn-play" type="button" class="hw-btn hw-btn-amber px-5 py-2.5 rounded-lg font-mono-tech text-xs font-bold flex items-center gap-2 cursor-pointer">
+            <svg id="play-icon" class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="currentColor"><polygon points="6,4 20,12 6,20"></polygon></svg>
+            <span id="play-label">PLAY</span>
+          </button>
+
+          <!-- BPM Control -->
+          <div class="hw-inset rounded-lg px-2.5 py-1.5 flex items-center gap-2">
+            <span class="font-mono-tech text-[10px] text-oled-on-surface/70">BPM</span>
+            <button id="bpm-dec" type="button" class="hw-btn w-6 h-6 rounded text-xs font-bold flex items-center justify-center cursor-pointer">-</button>
+            <input id="bpm-input" type="number" min="70" max="200" value="136" class="w-12 bg-transparent text-center font-mono-tech text-sm font-bold text-oled-gold focus:outline-none tabular-nums" />
+            <button id="bpm-inc" type="button" class="hw-btn w-6 h-6 rounded text-xs font-bold flex items-center justify-center cursor-pointer">+</button>
+          </div>
+
+          <!-- Swing Control -->
+          <div class="hw-inset rounded-lg px-2.5 py-1.5 flex items-center gap-2 flex-1 min-w-[180px] max-w-[260px]">
+            <span class="font-mono-tech text-[10px] text-oled-on-surface/70">SWING</span>
+            <input id="swing-slider" type="range" min="0" max="50" value="14" class="hw-slider w-full" />
+            <span id="swing-val" class="font-mono-tech text-[11px] text-oled-gold w-8 text-right tabular-nums">14%</span>
+          </div>
+        </div>
+
+        <!-- Pattern & Kit Presets -->
+        <div class="flex flex-col sm:flex-row sm:flex-wrap items-stretch sm:items-center gap-2 w-full xl:w-auto min-w-0">
+          <!-- Breakbeat Pattern Selector -->
+          <div class="hw-inset rounded-lg px-2 py-1.5 flex items-center gap-1.5 w-full sm:w-auto min-w-0">
+            <span class="font-mono-tech text-[10px] text-oled-on-surface/70 hidden sm:inline shrink-0">BREAK</span>
+            <select id="preset-select" aria-label="Breakbeat Pattern Preset" class="flex-1 min-w-0 w-full truncate bg-oled-surface-elevated text-oled-on-surface font-mono-tech text-xs rounded px-1.5 py-0.5 border border-oled-outline focus:outline-none focus:border-oled-gold cursor-pointer">
+              <optgroup label="Classic &amp; Jungle">
+                <option value="amen">01: Amen Jungle (164)</option>
+                <option value="think">02: Think Funky (112)</option>
+                <option value="apache">03: Apache B-Boy (116)</option>
+                <option value="liquid">04: Liquid DnB Roller (174)</option>
+              </optgroup>
+              <optgroup label="UK Bass &amp; Club">
+                <option value="electro" selected>05: Electro Break (136)</option>
+                <option value="ukg">06: 2-Step Garage (132)</option>
+                <option value="footwork">07: Footwork Juke (160)</option>
+                <option value="bigbeat">08: Acid Big Beat (128)</option>
+              </optgroup>
+              <optgroup label="Crate, Dub &amp; Leftfield">
+                <option value="boombap">09: Boom Bap Chop (92)</option>
+                <option value="dubstep">10: Dubwise Halfstep (140)</option>
+                <option value="industrial">11: Broken Techno (144)</option>
+                <option value="idm">12: IDM Drill'n'Bass (170)</option>
+              </optgroup>
+              <optgroup id="user-patterns-group" label="User Saved Breaks"></optgroup>
+            </select>
+            <button id="btn-save-pattern" type="button" class="hw-btn shrink-0 px-2 py-0.5 rounded font-mono-tech text-[9px] font-bold text-oled-gold cursor-pointer" title="Save current sequence preset">SAVE</button>
+            <button id="btn-del-pattern" type="button" class="hw-btn shrink-0 px-2 py-0.5 rounded font-mono-tech text-[9px] font-bold text-oled-on-surface/70 hover:text-red-400 cursor-pointer hidden" title="Delete selected user sequence preset">DEL</button>
+          </div>
+
+          <!-- Analog Kit Preset Selector -->
+          <div class="hw-inset rounded-lg px-2 py-1.5 flex items-center gap-1.5 w-full sm:w-auto min-w-0">
+            <span class="font-mono-tech text-[10px] text-oled-on-surface/70 hidden sm:inline shrink-0">KIT</span>
+            <select id="kit-select" aria-label="Analog Drum Kit Preset" class="flex-1 min-w-0 w-full truncate bg-oled-surface-elevated text-oled-on-surface font-mono-tech text-xs rounded px-1.5 py-0.5 border border-oled-outline focus:outline-none focus:border-oled-blue cursor-pointer">
+              <optgroup label="Factory Kits">
+                <option value="classic" selected>Kit A: Analog Classic</option>
+                <option value="jungle94">Kit B: 94 Jungle Crunch</option>
+                <option value="electro808">Kit C: 808 Electro</option>
+                <option value="dustympc">Kit D: Dusty Crate 12-Bit</option>
+                <option value="industrial">Kit E: Industrial Glitch</option>
+                <option value="dubsystem">Kit F: Dubwise System</option>
+              </optgroup>
+              <optgroup id="user-kits-group" label="User Saved Kits"></optgroup>
+            </select>
+            <button id="btn-save-kit" type="button" class="hw-btn shrink-0 px-2 py-0.5 rounded font-mono-tech text-[9px] font-bold text-oled-blue cursor-pointer" title="Save current drum kit">SAVE</button>
+            <button id="btn-del-kit" type="button" class="hw-btn shrink-0 px-2 py-0.5 rounded font-mono-tech text-[9px] font-bold text-oled-on-surface/70 hover:text-red-400 cursor-pointer hidden" title="Delete selected user drum kit">DEL</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- PERSISTENT 6-TRACK SELECTOR STRIP -->
+      <section class="hw-panel rounded-lg p-3">
+        <div class="flex flex-wrap items-center justify-between gap-2 mb-2.5">
+          <div class="flex items-center gap-2">
+            <span class="led on-mint"></span>
+            <h2 class="font-display-hw text-xs sm:text-sm font-bold tracking-wider uppercase text-oled-on-surface">6-TRACK SAMPLE ENGINE</h2>
+          </div>
+          <span class="font-mono-tech text-[10px] text-oled-on-surface/70">SELECT TRACK TO SEQUENCE, SAMPLE, OR SHAPE FX</span>
+        </div>
+        <div id="tracks-grid" class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2">
+          <!-- Dynamically populated 6 track cards -->
+        </div>
+      </section>
+
+      <!-- MODULE TAB NAVIGATION BAR (Populated by App.ts) -->
+      <nav class="grid grid-cols-3 sm:grid-cols-6 gap-2" role="tablist" aria-label="Drum Machine Modules"></nav>
+
+      <!-- TABBED MODULE WORKSPACE -->
+      <main>
+
+        <!-- MODULE 01: 16-STEP BREAKBEAT SEQUENCER & P-LOCK EDITOR -->
+        <section id="panel-sequencer" title="SEQUENCER" class="module-panel hw-panel rounded-lg p-3 sm:p-4 flex flex-col justify-between gap-3">
+          <div>
+            <!-- Sequencer Mode & Tools Header -->
+            <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
+              <div class="flex items-center gap-2">
+                <div class="hw-inset p-1 rounded-lg flex items-center gap-1">
+                  <button id="mode-trig" type="button" class="px-2.5 py-1 rounded-md font-mono-tech text-[10px] font-bold bg-oled-gold text-oled-on-gold transition cursor-pointer">TRIGGER</button>
+                  <button id="mode-plock" type="button" class="px-2.5 py-1 rounded-md font-mono-tech text-[10px] font-bold text-oled-on-surface/70 hover:text-white transition cursor-pointer">P-LOCK / RATCHET</button>
+                </div>
+                <span id="seq-mode-hint" class="font-mono-tech text-[10px] text-oled-on-surface/70 hidden md:inline">Tap pads to toggle steps • Right-click any step to P-Lock</span>
+              </div>
+
+              <div class="flex flex-wrap items-center gap-1.5">
+                <button id="btn-fill" type="button" class="hw-btn px-3 py-1.5 rounded-lg font-mono-tech text-[10px] font-bold text-oled-blue flex items-center gap-1.5 cursor-pointer">
+                  <span id="fill-led" class="led"></span>
+                  HOLD FILL
+                </button>
+                <button id="btn-break-gen" type="button" class="hw-btn px-2.5 py-1.5 rounded-lg font-mono-tech text-[10px] font-bold text-oled-gold cursor-pointer" title="Generate breakbeat variation for current track">
+                  BREAK VAR
+                </button>
+                <button id="btn-clear-track" type="button" class="hw-btn px-2.5 py-1.5 rounded-lg font-mono-tech text-[10px] font-bold text-oled-on-surface/80 hover:text-red-400 cursor-pointer">
+                  CLEAR
+                </button>
+              </div>
+            </div>
+
+            <!-- 16-Step Pad Grid -->
+            <div id="step-grid" class="grid grid-cols-4 sm:grid-cols-8 lg:grid-cols-[repeat(16,minmax(0,1fr))] gap-1.5 sm:gap-2"></div>
+          </div>
+
+          <!-- STEP PARAMETER-LOCK & RATCHET INSPECTOR -->
+          <div class="oled-bezel rounded-lg p-3">
+            <div class="flex flex-wrap items-center justify-between gap-2 mb-2.5">
+              <div class="flex items-center gap-2">
+                <span class="led on-cyan"></span>
+                <span id="plock-title" class="font-mono-tech text-xs font-bold text-oled-blue">STEP 01 P-LOCK INSPECTOR</span>
+                <span id="plock-active-badge" class="font-mono-tech text-[9px] px-1.5 py-0.5 rounded bg-oled-surface-elevated text-oled-on-surface/70">OFF</span>
+              </div>
+              <button id="btn-reset-plock" type="button" class="font-mono-tech text-[10px] text-oled-on-surface/70 hover:text-oled-blue underline cursor-pointer">
+                Reset Step Locks
+              </button>
+            </div>
+
+            <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+              <div class="space-y-1">
+                <div class="flex justify-between font-mono-tech text-[10px]">
+                  <span class="text-oled-on-surface/70">VEL</span>
+                  <span id="pl-vel-val" class="text-oled-gold">100%</span>
+                </div>
+                <input id="pl-vel" type="range" min="15" max="100" value="100" class="hw-slider w-full" />
+              </div>
+
+              <div class="space-y-1">
+                <div class="flex justify-between font-mono-tech text-[10px]">
+                  <span class="text-oled-on-surface/70">RATCHET</span>
+                  <span id="pl-ratchet-val" class="text-oled-blue">1x</span>
+                </div>
+                <div class="grid grid-cols-4 gap-1" id="pl-ratchet-btns">
+                  <button data-r="1" type="button" class="r-btn hw-btn py-1 rounded font-mono-tech text-[10px] font-bold cursor-pointer">1x</button>
+                  <button data-r="2" type="button" class="r-btn hw-btn py-1 rounded font-mono-tech text-[10px] font-bold cursor-pointer">2x</button>
+                  <button data-r="3" type="button" class="r-btn hw-btn py-1 rounded font-mono-tech text-[10px] font-bold cursor-pointer">3x</button>
+                  <button data-r="4" type="button" class="r-btn hw-btn py-1 rounded font-mono-tech text-[10px] font-bold cursor-pointer">4x</button>
+                </div>
+              </div>
+
+              <div class="space-y-1">
+                <div class="flex justify-between font-mono-tech text-[10px]">
+                  <span class="text-oled-on-surface/70">PITCH LOCK</span>
+                  <span id="pl-pitch-val" class="text-oled-gold">0 st</span>
+                </div>
+                <input id="pl-pitch" type="range" min="-12" max="12" value="0" class="hw-slider w-full" />
+              </div>
+
+              <div class="space-y-1">
+                <div class="flex justify-between font-mono-tech text-[10px]">
+                  <span class="text-oled-on-surface/70">PROB</span>
+                  <span id="pl-prob-val" class="text-oled-green">100%</span>
+                </div>
+                <input id="pl-prob" type="range" min="10" max="100" step="5" value="100" class="hw-slider w-full" />
+              </div>
+
+              <div class="space-y-1">
+                <div class="flex justify-between font-mono-tech text-[10px]">
+                  <span class="text-oled-on-surface/70">MICRO</span>
+                  <span id="pl-micro-val" class="text-oled-gold">0 ms</span>
+                </div>
+                <input id="pl-micro" type="range" min="-35" max="35" value="0" class="hw-slider w-full" />
+              </div>
+
+              <div class="space-y-1 flex flex-col justify-between">
+                <span class="font-mono-tech text-[10px] text-oled-on-surface/70">STEP REV</span>
+                <button id="pl-rev" type="button" class="hw-btn w-full py-1 rounded font-mono-tech text-[10px] font-bold cursor-pointer">NORMAL</button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- MODULE 02: SINGLE ANALOG DRUM VOICE + SELF-SAMPLER -->
+        <section id="panel-voice" title="ANALOG VOICE" class="module-panel hidden hw-panel rounded-lg p-3 sm:p-4 flex flex-col justify-between gap-3">
+          <div class="flex flex-col lg:flex-row lg:items-center justify-between gap-3 border-b border-black/25 pb-3">
+            <div>
+              <h2 class="font-display-hw text-sm font-bold tracking-wider text-white flex items-center gap-2">
+                <span class="led on-red"></span>
+                ANALOG VOICE SYNTHESIZER
+                <span class="font-mono-tech text-[10px] px-2 py-0.5 rounded bg-oled-surface border border-oled-outline text-oled-amber">1-VOICE SYNTH</span>
+              </h2>
+              <p class="font-mono-tech text-[10px] text-oled-on-surface/75 mt-0.5">SCULPT DRUM SOUND → SAMPLE DIRECTLY INTO ANY TRACK ABOVE</p>
+            </div>
+
+            <div class="grid grid-cols-3 sm:grid-cols-6 gap-1.5" id="voice-recipes">
+              <button data-recipe="kick" type="button" class="hw-btn py-1.5 px-2 rounded-md font-mono-tech text-[10px] cursor-pointer">PUNCH KICK</button>
+              <button data-recipe="snare" type="button" class="hw-btn py-1.5 px-2 rounded-md font-mono-tech text-[10px] cursor-pointer">CRISP SNARE</button>
+              <button data-recipe="ghost" type="button" class="hw-btn py-1.5 px-2 rounded-md font-mono-tech text-[10px] cursor-pointer">GHOST RIM</button>
+              <button data-recipe="ch" type="button" class="hw-btn py-1.5 px-2 rounded-md font-mono-tech text-[10px] cursor-pointer">TIGHT HAT</button>
+              <button data-recipe="oh" type="button" class="hw-btn py-1.5 px-2 rounded-md font-mono-tech text-[10px] cursor-pointer">OPEN HAT</button>
+              <button data-recipe="perc" type="button" class="hw-btn py-1.5 px-2 rounded-md font-mono-tech text-[10px] cursor-pointer">FM TOM/PERC</button>
+              <button data-recipe="sub808" type="button" class="hw-btn py-1.5 px-2 rounded-md font-mono-tech text-[10px] text-oled-blue cursor-pointer">808 SUB BD</button>
+              <button data-recipe="junglesnare" type="button" class="hw-btn py-1.5 px-2 rounded-md font-mono-tech text-[10px] text-oled-blue cursor-pointer">JUNGLE SNAP</button>
+              <button data-recipe="clap" type="button" class="hw-btn py-1.5 px-2 rounded-md font-mono-tech text-[10px] text-oled-blue cursor-pointer">CRUNCH CLAP</button>
+              <button data-recipe="clang" type="button" class="hw-btn py-1.5 px-2 rounded-md font-mono-tech text-[10px] text-oled-blue cursor-pointer">METAL CLANG</button>
+              <button data-recipe="zap" type="button" class="hw-btn py-1.5 px-2 rounded-md font-mono-tech text-[10px] text-oled-blue cursor-pointer">DUB ZAP</button>
+              <button data-recipe="ride" type="button" class="hw-btn py-1.5 px-2 rounded-md font-mono-tech text-[10px] text-oled-blue cursor-pointer">CRISP RIDE</button>
+            </div>
+          </div>
+
+          <div class="grid grid-cols-1 lg:grid-cols-3 gap-3">
+            <div class="hw-inset rounded-lg p-3">
+              <div class="flex items-center justify-between mb-2.5">
+                <span class="font-mono-tech text-[10px] font-bold text-oled-gold">VCO + PITCH BEND</span>
+                <span id="vco-wave-readout" class="font-mono-tech text-[9px] text-oled-on-surface/60">SINE → SQR</span>
+              </div>
+              <div class="grid grid-cols-4 gap-2" id="knobs-vco"></div>
+            </div>
+
+            <div class="hw-inset rounded-lg p-3">
+              <div class="flex items-center justify-between mb-2.5">
+                <span class="font-mono-tech text-[10px] font-bold text-oled-gold">NOISE + IMPULSE CLICK</span>
+                <span class="font-mono-tech text-[9px] text-oled-on-surface/60">PINK / BLUE</span>
+              </div>
+              <div class="grid grid-cols-4 gap-2" id="knobs-noise"></div>
+            </div>
+
+            <div class="hw-inset rounded-lg p-3">
+              <div class="flex items-center justify-between mb-2.5">
+                <span class="font-mono-tech text-[10px] font-bold text-oled-gold">VCF + LFO MOD</span>
+                <div class="flex gap-1" id="filter-mode-group">
+                  <button data-fmode="lowpass" type="button" class="fmode-btn px-1.5 py-0.5 rounded font-mono-tech text-[9px] bg-oled-gold text-oled-on-gold font-bold cursor-pointer">LP</button>
+                  <button data-fmode="bandpass" type="button" class="fmode-btn px-1.5 py-0.5 rounded font-mono-tech text-[9px] bg-oled-surface-elevated text-oled-on-surface/70 cursor-pointer">BP</button>
+                  <button data-fmode="highpass" type="button" class="fmode-btn px-1.5 py-0.5 rounded font-mono-tech text-[9px] bg-oled-surface-elevated text-oled-on-surface/70 cursor-pointer">HP</button>
+                </div>
+              </div>
+              <div class="grid grid-cols-4 gap-2" id="knobs-filter"></div>
+            </div>
+          </div>
+
+          <div class="pt-2 border-t border-black/25 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-2.5">
+            <p class="font-mono-tech text-[10px] text-oled-on-surface/80">
+              Select a destination track (T1–T6) above, audition with <span class="text-white font-bold">TRIG VOICE</span>, then <span class="text-oled-amber font-bold">SAMPLE</span> to bounce it in!
+            </p>
+            <div class="grid grid-cols-2 gap-2.5 sm:w-80 shrink-0">
+              <button id="btn-trig-analog" type="button" class="hw-btn py-2.5 rounded-lg font-mono-tech text-xs font-bold flex items-center justify-center gap-2 cursor-pointer">
+                <span class="led on-amber"></span>
+                TRIG VOICE
+              </button>
+              <button id="btn-capture-sample" type="button" class="hw-btn hw-btn-red py-2.5 rounded-lg font-mono-tech text-xs font-bold flex items-center justify-center gap-2 cursor-pointer">
+                <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="12" r="7"></circle></svg>
+                <span id="capture-label">SAMPLE → T1</span>
+              </button>
+            </div>
+          </div>
+        </section>
+
+        <!-- MODULE 03: SELECTED TRACK SAMPLE ENGINE, INSERT FX & MASTER BUS -->
+        <section id="panel-fx" title="TRACK FX" class="module-panel hidden hw-panel rounded-lg p-3 sm:p-4 space-y-4">
+          <div>
+            <div class="flex flex-wrap items-center justify-between gap-2 border-b border-black/25 pb-2.5 mb-3">
+              <div class="flex items-center gap-2.5">
+                <span id="selected-track-badge" class="px-2 py-0.5 rounded bg-oled-gold text-oled-on-gold font-mono-tech text-xs font-bold">T1: KICK</span>
+                <span class="font-mono-tech text-[10px] text-oled-on-surface/80">SAMPLE PLAYBACK &amp; INSERT FX</span>
+              </div>
+
+              <div class="flex items-center gap-2">
+                <div class="hw-inset rounded-md px-2 py-1 flex items-center gap-1.5">
+                  <span class="font-mono-tech text-[10px] text-oled-on-surface/70">STEPS</span>
+                  <button id="len-dec" type="button" class="hw-btn w-5 h-5 rounded text-[10px] font-bold flex items-center justify-center cursor-pointer">-</button>
+                  <span id="track-len-val" class="font-mono-tech text-xs font-bold text-oled-gold w-5 text-center">16</span>
+                  <button id="len-inc" type="button" class="hw-btn w-5 h-5 rounded text-[10px] font-bold flex items-center justify-center cursor-pointer">+</button>
+                </div>
+
+                <button id="btn-track-reverse" type="button" class="hw-btn px-2.5 py-1 rounded-md font-mono-tech text-[10px] font-bold flex items-center gap-1.5 cursor-pointer">
+                  <span id="rev-led" class="led"></span>
+                  REV
+                </button>
+
+                <button id="btn-audition-track" type="button" class="hw-btn px-2.5 py-1 rounded-md font-mono-tech text-[10px] font-bold text-oled-gold cursor-pointer">
+                  HIT
+                </button>
+              </div>
+            </div>
+
+            <div class="hw-inset rounded-lg p-3">
+              <div class="grid grid-cols-4 sm:grid-cols-7 gap-2" id="knobs-track"></div>
+            </div>
+          </div>
+
+          <div id="master-bus" class="pt-3 border-t border-black/25">
+            <div class="flex items-center gap-2 mb-2.5">
+              <span class="led on-cyan"></span>
+              <h3 class="font-mono-tech text-xs font-bold text-oled-blue">MASTER BUS &amp; GLOBAL SENDS</h3>
+            </div>
+            <div class="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+              <div class="hw-inset rounded-lg px-3 py-2.5 flex items-center justify-between gap-2">
+                <span class="font-mono-tech text-[10px] text-oled-on-surface/75">DUB DELAY FB</span>
+                <input id="master-delay-fb" type="range" min="0" max="85" value="38" class="hw-slider w-28" />
+                <span id="master-delay-val" class="w-[34px] font-mono-tech text-[10px] text-oled-gold text-right">38%</span>
+              </div>
+              <div class="hw-inset rounded-lg px-3 py-2.5 flex items-center justify-between gap-2">
+                <span class="font-mono-tech text-[10px] text-oled-on-surface/75">ROOM VERB</span>
+                <input id="master-reverb-mix" type="range" min="0" max="100" value="30" class="hw-slider w-28" />
+                <span id="master-reverb-val" class="w-[34px] font-mono-tech text-[10px] text-oled-gold text-right">30%</span>
+              </div>
+              <div class="hw-inset rounded-lg px-3 py-2.5 flex items-center justify-between gap-2">
+                <span class="font-mono-tech text-[10px] text-oled-on-surface/75">BUS PUNCH</span>
+                <input id="master-punch" type="range" min="0" max="100" value="45" class="hw-slider w-28" />
+                <span id="master-punch-val" class="w-[34px] font-mono-tech text-[10px] text-oled-gold text-right">45%</span>
+              </div>
+              <div class="hw-inset rounded-lg px-3 py-2.5 flex items-center justify-between gap-2">
+                <span class="font-mono-tech text-[10px] text-oled-on-surface/75">BUS COMP KNEE</span>
+                <input id="master-comp-knee" type="range" min="0" max="40" value="4" class="hw-slider w-28" />
+                <span id="master-comp-knee-val" class="w-[34px] font-mono-tech text-[10px] text-oled-gold text-right">4</span>
+              </div>
+              <div class="hw-inset rounded-lg px-3 py-2.5 flex items-center justify-between gap-2">
+                <span class="font-mono-tech text-[10px] text-oled-on-surface/75">BUS COMP RATIO</span>
+                <input id="master-comp-ratio" type="range" min="1" max="20" value="4" class="hw-slider w-28" />
+                <span id="master-comp-ratio-val" class="w-[34px] font-mono-tech text-[10px] text-oled-gold text-right">4</span>
+              </div>
+              <div class="hw-inset rounded-lg px-3 py-2.5 flex items-center justify-between gap-2">
+                <span class="font-mono-tech text-[10px] text-oled-on-surface/75">BUS COMP ATTACK</span>
+                <input id="master-comp-attack" type="range" min="0.001" max="1" step="0.004" value="0.004" class="hw-slider w-28" />
+                <span id="master-comp-attack-val" class="w-[34px] font-mono-tech text-[10px] text-oled-gold text-right">0.004</span>
+              </div>
+              <div class="hw-inset rounded-lg px-3 py-2.5 flex items-center justify-between gap-2">
+                <span class="font-mono-tech text-[10px] text-oled-on-surface/75">BUS COMP RELEASE</span>
+                <input id="master-comp-release" type="range" min="0" max="1" step="0.02" value="0.14" class="hw-slider w-28" />
+                <span id="master-comp-release-val" class="w-[34px] font-mono-tech text-[10px] text-oled-gold text-right">0.14</span>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- MODULE 04: PERFORMANCE FILLS -->
+        <section id="panel-fills" title="FILLS" class="module-panel hidden hw-panel rounded-lg p-3 sm:p-4 space-y-3">
+          <div class="flex flex-wrap items-center justify-between gap-2 border-b border-black/25 pb-2.5">
+            <div class="flex items-center gap-2">
+              <span class="led on-cyan"></span>
+              <h2 class="font-display-hw text-sm font-bold tracking-wider text-white">LIVE FILL &amp; TRANSITION ENGINE</h2>
+            </div>
+            <span class="font-mono-tech text-[10px] text-oled-on-surface/75">MASTER FILTER • ALL-CHANNEL ROLLS • 8-BEAT EXPANDING REVERB</span>
+          </div>
+
+          <div class="grid grid-cols-1 lg:grid-cols-3 gap-3">
+            <!-- 1. MASTER MIX FILTER -->
+            <div class="hw-inset rounded-lg p-3 flex flex-col justify-between gap-3">
+              <div class="space-y-3">
+                <div class="flex items-center justify-between">
+                  <span class="font-mono-tech text-[10px] font-bold text-oled-gold">1 // MASTER MIX FILTER</span>
+                  <button id="btn-fill-filter" type="button" class="hw-btn px-2.5 py-1 rounded-md font-mono-tech text-[10px] font-bold flex items-center gap-1.5 cursor-pointer">
+                    <span id="fill-filter-led" class="led"></span>
+                    BYPASS
+                  </button>
+                </div>
+
+                <div class="flex items-center justify-between">
+                  <span class="font-mono-tech text-[10px] text-oled-on-surface/70">MODE</span>
+                  <div class="flex gap-1" id="fill-filter-mode-group">
+                    <button data-ffmode="lowpass" type="button" class="ffmode-btn px-2 py-0.5 rounded font-mono-tech text-[10px] bg-oled-gold text-oled-on-gold font-bold cursor-pointer">LP</button>
+                    <button data-ffmode="bandpass" type="button" class="ffmode-btn px-2 py-0.5 rounded font-mono-tech text-[10px] bg-oled-surface-elevated text-oled-on-surface/70 cursor-pointer">BP</button>
+                    <button data-ffmode="highpass" type="button" class="ffmode-btn px-2 py-0.5 rounded font-mono-tech text-[10px] bg-oled-surface-elevated text-oled-on-surface/70 cursor-pointer">HP</button>
+                  </div>
+                </div>
+
+                <div class="space-y-1">
+                  <div class="flex justify-between font-mono-tech text-[10px]">
+                    <span class="text-oled-on-surface/70">CUTOFF</span>
+                    <span id="fill-filter-cutoff-val" class="text-oled-gold">2.4 kHz</span>
+                  </div>
+                  <input id="fill-filter-cutoff" type="range" min="0" max="1000" value="670" class="hw-slider w-full" />
+                </div>
+
+                <div class="space-y-1">
+                  <div class="flex justify-between font-mono-tech text-[10px]">
+                    <span class="text-oled-on-surface/70">RESONANCE Q</span>
+                    <span id="fill-filter-q-val" class="text-oled-gold">2.5</span>
+                  </div>
+                  <input id="fill-filter-q" type="range" min="0.5" max="14" step="0.1" value="2.5" class="hw-slider w-full" />
+                </div>
+
+                <div id="fill-filter-auto-indicator" class="space-y-1.5 hidden">
+                  <div class="flex justify-between font-mono-tech text-[9px] text-oled-on-surface/70">
+                    <span>AUTO SWEEP</span>
+                    <span id="fill-filter-step-val">0 / 8 STEPS</span>
+                  </div>
+                  <div class="grid grid-cols-8 gap-1.5">
+                    <div class="flex flex-col items-center gap-1"><span class="led fill-filter-step-led"></span><span class="font-mono-tech text-[8px] text-oled-on-surface/60">1</span></div>
+                    <div class="flex flex-col items-center gap-1"><span class="led fill-filter-step-led"></span><span class="font-mono-tech text-[8px] text-oled-on-surface/60">2</span></div>
+                    <div class="flex flex-col items-center gap-1"><span class="led fill-filter-step-led"></span><span class="font-mono-tech text-[8px] text-oled-on-surface/60">3</span></div>
+                    <div class="flex flex-col items-center gap-1"><span class="led fill-filter-step-led"></span><span class="font-mono-tech text-[8px] text-oled-on-surface/60">4</span></div>
+                    <div class="flex flex-col items-center gap-1"><span class="led fill-filter-step-led"></span><span class="font-mono-tech text-[8px] text-oled-on-surface/60">5</span></div>
+                    <div class="flex flex-col items-center gap-1"><span class="led fill-filter-step-led"></span><span class="font-mono-tech text-[8px] text-oled-on-surface/60">6</span></div>
+                    <div class="flex flex-col items-center gap-1"><span class="led fill-filter-step-led"></span><span class="font-mono-tech text-[8px] text-oled-on-surface/60">7</span></div>
+                    <div class="flex flex-col items-center gap-1"><span class="led fill-filter-step-led"></span><span class="font-mono-tech text-[8px] text-oled-on-surface/60">8</span></div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="grid grid-cols-2 gap-2">
+                <button id="btn-fill-filter-auto4" type="button" class="hw-btn w-full py-2 rounded-lg font-mono-tech text-xs font-bold text-oled-gold flex items-center justify-center gap-1.5 cursor-pointer">
+                  <span id="fill-filter-auto-led" class="led"></span>
+                  AUTO 4
+                </button>
+                <button id="btn-fill-filter-auto8" type="button" class="hw-btn w-full py-2 rounded-lg font-mono-tech text-xs font-bold text-oled-gold flex items-center justify-center gap-1.5 cursor-pointer">
+                  AUTO 8
+                </button>
+              </div>
+            </div>
+
+            <!-- 2. ALL-CHANNEL ROLLS -->
+            <div class="hw-inset rounded-lg p-3 flex flex-col justify-between gap-3">
+              <div class="flex items-center justify-between">
+                <span class="font-mono-tech text-[10px] font-bold text-oled-blue">2 // ALL-CHANNEL ROLLS</span>
+                <span id="all-roll-status" class="font-mono-tech text-[9px] px-1.5 py-0.5 rounded bg-oled-surface-elevated text-oled-on-surface/70">IDLE</span>
+              </div>
+
+              <div class="space-y-1.5">
+                <span class="font-mono-tech text-[10px] text-oled-on-surface/70">ROLL DIVISION (ALL AUDIBLE TRACKS)</span>
+                <div class="grid grid-cols-4 gap-1.5" id="all-roll-rate-group">
+                  <button data-roll="1" type="button" class="roll-rate-btn hw-btn py-1.5 rounded font-mono-tech text-[10px] font-bold cursor-pointer">1/16</button>
+                  <button data-roll="2" type="button" class="roll-rate-btn hw-btn hw-btn-amber py-1.5 rounded font-mono-tech text-[10px] font-bold cursor-pointer">1/32</button>
+                  <button data-roll="3" type="button" class="roll-rate-btn hw-btn py-1.5 rounded font-mono-tech text-[10px] font-bold cursor-pointer">TRIP</button>
+                  <button data-roll="4" type="button" class="roll-rate-btn hw-btn py-1.5 rounded font-mono-tech text-[10px] font-bold cursor-pointer">1/64</button>
+                </div>
+              </div>
+
+              <div class="grid grid-cols-2 gap-2">
+                <button id="btn-all-roll-hold" type="button" class="hw-btn py-2.5 rounded-lg font-mono-tech text-xs font-bold text-oled-blue flex items-center justify-center gap-2 cursor-pointer">
+                  <span id="all-roll-hold-led" class="led"></span>
+                  HOLD ROLL
+                </button>
+                <button id="btn-all-roll-latch" type="button" class="hw-btn py-2.5 rounded-lg font-mono-tech text-xs font-bold flex items-center justify-center gap-2 cursor-pointer">
+                  <span id="all-roll-latch-led" class="led"></span>
+                  LATCH
+                </button>
+              </div>
+            </div>
+
+            <!-- 3. 8-BEAT EXPANDING MASTER REVERB -->
+            <div class="hw-inset rounded-lg p-3 flex flex-col justify-between gap-3">
+              <div class="flex items-center justify-between">
+                <span class="font-mono-tech text-[10px] font-bold text-oled-purple">3 // 8-BEAT MASTER REVERB</span>
+                <span id="fill-verb-room-val" class="font-mono-tech text-[10px] text-oled-gold">0.5s ROOM</span>
+              </div>
+
+              <div class="space-y-1.5">
+                <div class="flex justify-between font-mono-tech text-[9px] text-oled-on-surface/70">
+                  <span>BEAT PROGRESS</span>
+                  <span id="fill-verb-beat-val">0 / 8 BEATS</span>
+                </div>
+                <div class="grid grid-cols-8 gap-1.5" id="fill-verb-leds">
+                  <div class="flex flex-col items-center gap-1"><span class="led fill-beat-led"></span><span class="font-mono-tech text-[8px] text-oled-on-surface/60">1</span></div>
+                  <div class="flex flex-col items-center gap-1"><span class="led fill-beat-led"></span><span class="font-mono-tech text-[8px] text-oled-on-surface/60">2</span></div>
+                  <div class="flex flex-col items-center gap-1"><span class="led fill-beat-led"></span><span class="font-mono-tech text-[8px] text-oled-on-surface/60">3</span></div>
+                  <div class="flex flex-col items-center gap-1"><span class="led fill-beat-led"></span><span class="font-mono-tech text-[8px] text-oled-on-surface/60">4</span></div>
+                  <div class="flex flex-col items-center gap-1"><span class="led fill-beat-led"></span><span class="font-mono-tech text-[8px] text-oled-on-surface/60">5</span></div>
+                  <div class="flex flex-col items-center gap-1"><span class="led fill-beat-led"></span><span class="font-mono-tech text-[8px] text-oled-on-surface/60">6</span></div>
+                  <div class="flex flex-col items-center gap-1"><span class="led fill-beat-led"></span><span class="font-mono-tech text-[8px] text-oled-on-surface/60">7</span></div>
+                  <div class="flex flex-col items-center gap-1"><span class="led fill-beat-led"></span><span class="font-mono-tech text-[8px] text-oled-on-surface/60">8</span></div>
+                </div>
+              </div>
+
+              <div class="space-y-1">
+                <div class="flex justify-between font-mono-tech text-[10px]">
+                  <span class="text-oled-on-surface/70">MAX WET DEPTH</span>
+                  <span id="fill-verb-wet-val" class="text-oled-gold">75%</span>
+                </div>
+                <input id="fill-verb-wet" type="range" min="15" max="100" value="75" class="hw-slider w-full" />
+              </div>
+
+              <div class="grid grid-cols-3 gap-2">
+                <button id="btn-fill-verb-start" type="button" class="col-span-2 hw-btn hw-btn-amber py-2 rounded-lg font-mono-tech text-xs font-bold flex items-center justify-center gap-2 cursor-pointer">
+                  <span id="fill-verb-led" class="led"></span>
+                  8-BEAT BUILD
+                </button>
+                <button id="btn-fill-verb-reset" type="button" class="hw-btn py-2 rounded-lg font-mono-tech text-[10px] font-bold cursor-pointer">
+                  RESET
+                </button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- MODULE 05: JAM -->
+        <section id="panel-jam" title="JAM" class="module-panel hidden hw-panel rounded-lg p-3 sm:p-4 flex flex-col justify-between gap-3">
+          <div class="flex flex-col lg:flex-row lg:items-center justify-between gap-3 border-b border-black/25 pb-3">
+            <div>
+              <h2 class="font-display-hw text-sm font-bold tracking-wider text-white flex items-center gap-2">
+                <span class="led on-mint"></span>
+                JAM SESSION
+              </h2>
+              <p class="font-mono-tech text-[10px] text-oled-on-surface/75 mt-0.5">START A NEW JAM SESSION OR JOIN AN EXISTING ONE</p>
+            </div>
+          </div>
+          <div id="jam-tab-root"></div>
+        </section>
+
+        <!-- MODULE 06: MIDI -->
+        <section id="panel-midi" title="MIDI" class="module-panel hidden hw-panel rounded-lg p-3 sm:p-4 flex flex-col justify-between gap-3">
+          <div class="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+            <div>
+              <h2 class="font-display-hw text-sm font-bold tracking-wider text-white flex items-center gap-2">
+                <span class="led on-cyan"></span>
+                MIDI INPUT
+              </h2>
+              <p class="font-mono-tech text-[10px] text-oled-on-surface/75 mt-0.5">SELECT EXTERNAL MIDI CONTROLLER</p>
+            </div>
+
+            <div class="oled-bezel flex items-center gap-2 px-3 py-2 rounded-lg">
+              <span id="midi-dot" class="w-2 h-2 rounded-full bg-oled-outline"></span>
+              <span class="text-[10px] font-mono-tech uppercase text-oled-on-surface/70">MIDI:</span>
+              <select id="midi-input-select" class="bg-oled-surface-elevated text-oled-green font-mono-tech text-xs px-2 py-1 rounded border border-oled-outline outline-none">
+                <option value="">No MIDI Device</option>
+              </select>
+            </div>
+          </div>
+        </section>
+
+      </main>
+    </div>
+
+    <!-- 3. FOOTER -->
+    <footer class="pt-1 pb-3 text-center">
+      <p class="font-mono-tech text-[11px] text-oled-on-surface/60">
+        Breakbeat Sample &amp; Drum Synthesizer • Built with Tone.js, JamConnect-Rust WebRTC &amp; Web MIDI API
+      </p>
+    </footer>
+  </div>
+
+  <!-- ES MODULE ENTRY POINT -->
+  <script type="module" src="../dist/apps/jamBREAKZ/main.js"></script>
+</body>
+</html>
