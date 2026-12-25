@@ -9,6 +9,7 @@ import {
 } from '../apps/shared/clock-scheduler.ts';
 import { ParameterCcBridge } from '../apps/shared/param-cc-bridge.ts';
 import { formatLatencyCompMs } from '../apps/shared/jam-tab.ts';
+import { isPatternTargetCompatible } from '../apps/shared/jamconnect-app.ts';
 import type { AudioGraphParameters } from '../apps/shared/types.ts';
 import {
   JamConnectController,
@@ -301,3 +302,32 @@ test('JAM tab latency formatting clamps to -200..+200 ms and peer roster stays X
   assert.ok(nameNode, 'Hostile displayName must appear verbatim as textContent');
   assert.ok(created.every((n) => n.innerHTMLCalls === 0));
 });
+
+test('isPatternTargetCompatible prevents cross-app unicast SchemaMismatch while allowing broadcast and same-schema sync', () => {
+  const peers = [
+    { peerId: 0, patternSchema: 'jam303.full.v1' },
+    { peerId: 1, patternSchema: 'jam303.full.v1' },
+    { peerId: 2, patternSchema: 'jam909.full.v1' },
+    { peerId: 3, patternSchema: 'jam-fm.full.v1' },
+    { peerId: 4, patternSchema: null },
+  ];
+
+  // Compatible same-schema peer
+  assert.equal(isPatternTargetCompatible('jam303.full.v1', { peer: 1 }, peers), true);
+
+  // Incompatible cross-app / null-schema / unknown peers
+  assert.equal(isPatternTargetCompatible('jam303.full.v1', { peer: 2 }, peers), false);
+  assert.equal(isPatternTargetCompatible('jam303.full.v1', { peer: 3 }, peers), false);
+  assert.equal(isPatternTargetCompatible('jam303.full.v1', { peer: 4 }, peers), false);
+  assert.equal(isPatternTargetCompatible('jam303.full.v1', { peer: 99 }, peers), false);
+
+  // 'host' checks peer 0's patternSchema
+  assert.equal(isPatternTargetCompatible('jam303.full.v1', 'host', peers), true);
+  assert.equal(isPatternTargetCompatible('jam909.full.v1', 'host', peers), false);
+
+  // 'broadcast' allowed whenever localSchema is set (core silently filters)
+  assert.equal(isPatternTargetCompatible('jam303.full.v1', 'broadcast', peers), true);
+  assert.equal(isPatternTargetCompatible(null, 'broadcast', peers), false);
+  assert.equal(isPatternTargetCompatible(undefined, { peer: 1 }, peers), false);
+});
+

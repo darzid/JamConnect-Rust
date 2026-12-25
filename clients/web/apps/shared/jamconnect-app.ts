@@ -6,6 +6,7 @@ import {
   type AudioRoutingState,
   type JamConnectorLike,
   type ModalViewState,
+  type PeerInfo,
   type TargetPeer,
 } from './sdk.ts';
 import type { AudioGraphBase } from './audiograph-base.ts';
@@ -33,6 +34,25 @@ export interface ParameterControlsRegistry {
   knobs: Record<string, Knob>;
   switches: Record<string, Switch>;
   toggles: Record<string, Toggle>;
+}
+
+/**
+ * Returns whether a pattern payload with `localSchema` can be sent to `target`
+ * without triggering a `SchemaMismatch` protocol error in `jamconnector-core`.
+ *
+ * Broadcasts are always safe when `localSchema` is set because the Host router
+ * silently filters broadcasts to peers with matching `pattern_schema`.
+ */
+export function isPatternTargetCompatible(
+  localSchema: string | null | undefined,
+  target: TargetPeer,
+  peers: ReadonlyArray<Pick<PeerInfo, 'peerId' | 'patternSchema'>>,
+): boolean {
+  if (!localSchema) return false;
+  if (target === 'broadcast') return true;
+  const targetPeerId = target === 'host' ? 0 : target.peer;
+  const dest = peers.find((p) => p.peerId === targetPeerId);
+  return dest?.patternSchema === localSchema;
 }
 
 /**
@@ -324,8 +344,12 @@ export class JamConnectApp {
   onAppEvent(event: AppEvent): void {
     switch (event.type) {
       case 'peerJoined':
-        if (this.controller.getState().role === 'host') {
-          this.broadcastCurrentPattern({ peer: event.peer.peerId });
+        if (
+          this.controller.getState().role === 'host' &&
+          this.profile.patternCodec &&
+          event.peer.patternSchema === this.profile.patternCodec.schemaVersion
+        ) {
+          this.broadcastCurrentPattern({ peer: event.peer.peerId }, event.peer);
         }
         break;
       case 'patternReceived':
@@ -499,10 +523,18 @@ export class JamConnectApp {
   /**
    * Encode and broadcast the current sequencer pattern + swing via `sendPattern`.
    */
-  broadcastCurrentPattern(target: TargetPeer = 'broadcast'): void {
+  broadcastCurrentPattern(target: TargetPeer = 'broadcast', knownPeer?: PeerInfo): void {
     if (this.isApplyingRemoteUpdate || !this.isConnected || !this.hasSendPatternPermission) return;
     const codec = this.profile.patternCodec;
     if (!codec || !this._sequencer) return;
+    const statePeers = this.controller.getState().peers;
+    const peers =
+      knownPeer && !statePeers.some((p) => p.peerId === knownPeer.peerId)
+        ? [...statePeers, knownPeer]
+        : statePeers;
+    if (!isPatternTargetCompatible(codec.schemaVersion, target, peers)) {
+      return;
+    }
     const bytes = codec.encode({
       patterns: this._sequencer.instrumentPatterns,
       swingPct: this._swingPct,
