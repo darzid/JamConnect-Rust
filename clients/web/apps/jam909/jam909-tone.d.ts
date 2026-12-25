@@ -13,6 +13,11 @@ interface ToneSignalLike {
   setValueAtTime?(value: number, time: number): void;
 }
 
+interface ToneFlexParamLike {
+  value: number | string;
+  setValueAtTime?(value: number, time: number): void;
+}
+
 interface ToneEnvelopeNode {
   attack: number;
   decay: number;
@@ -37,7 +42,10 @@ interface ToneSynthLike extends ToneDisposableNode {
 }
 
 interface ToneFMSynthLike extends ToneSynthLike {
+  harmonicity: ToneFlexParamLike;
+  modulationIndex: ToneFlexParamLike;
   modulationEnvelope: ToneEnvelopeNode;
+  portamento: number;
 }
 
 interface ToneNoiseSynthLike extends ToneDisposableNode {
@@ -58,6 +66,8 @@ interface ToneNoiseSynthLike extends ToneDisposableNode {
 interface ToneFilterNode extends ToneDisposableNode {
   frequency: ToneSignalLike;
   Q: ToneSignalLike;
+  type: string;
+  rolloff: number;
 }
 
 interface ToneChannelNode extends ToneDisposableNode {
