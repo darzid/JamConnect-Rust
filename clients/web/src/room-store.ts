@@ -625,6 +625,10 @@ export class RoomStore {
     return rooms;
   }
 
+  getLocalClientId(): string {
+    return getOrCreateLocalClientId(this._storage);
+  }
+
   getRoom(id: string): SavedJamRoom | null {
     if (!id) return null;
     return this._readAll().find((r) => r.id === id) ?? null;

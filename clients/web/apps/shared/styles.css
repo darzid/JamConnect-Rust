@@ -530,4 +530,9 @@ main { margin-top: 0pt; }
   padding: 4px 6px;
   font-size: 11px;
 }
+.jc-room-role-select {
+  width: auto;
+  flex: 0 0 auto;
+  min-width: 96px;
+}
 
