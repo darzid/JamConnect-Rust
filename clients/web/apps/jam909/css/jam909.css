@@ -192,12 +192,16 @@ html, body {
 /* Dense Grid for Expandable/Minimizable Drum Channel Strips */
 #rotary-knobs {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   grid-auto-flow: dense;
   gap: 8px;
 }
 
-.device-knobs { grid-row: span 1; }
+#rotary-knobs canvas {
+  max-width: 100%;
+}
+
+.device-knobs { grid-row: span 1; min-width: 0; width: 100%; }
 
 #BD-knobs.expanded { grid-row: span 6; }
 #SD-knobs.expanded { grid-row: span 6; }
@@ -214,6 +218,8 @@ html, body {
 #RC-knobs.expanded { grid-row: span 5; }
 #reverb-knobs.expanded { grid-row: span 3; }
 #distortion-knobs.expanded { grid-row: span 2; }
+#compressor-knobs.expanded { grid-row: span 6; }
+#limiter-knobs.expanded { grid-row: span 3; }
 
 /* Sample Re-render Indicator */
 button.rendering {

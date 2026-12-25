@@ -25,15 +25,6 @@ export class VisualizerBase {
       throw new Error(`No canvas element found with id "${canvasElementId}"`);
     }
 
-    const rect: DOMRect = canvas.getBoundingClientRect();
-    const width = rect.width || canvas.clientWidth || 300;
-    const height = rect.height || canvas.clientHeight || 48;
-    const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
-    canvas.style.width = `${width}px`;
-    canvas.style.height = `${height}px`;
-    canvas.width = Math.max(1, Math.round(width * dpr));
-    canvas.height = Math.max(1, Math.round(height * dpr));
-
     const ctx = canvas.getContext('2d');
     if (!ctx) {
       throw new Error(`Could not obtain 2D context for canvas "${canvasElementId}"`);
@@ -41,6 +32,26 @@ export class VisualizerBase {
     this.canvas = canvas;
     this.ctx = ctx;
     this._bgColor = options.bgColor || '#091209';
+    this.syncCanvasSize();
+  }
+
+  syncCanvasSize(): boolean {
+    const rect: DOMRect = this.canvas.getBoundingClientRect();
+    const width = rect.width || this.canvas.clientWidth;
+    const height = rect.height || this.canvas.clientHeight;
+    if (width <= 0 || height <= 0) {
+      return false;
+    }
+    const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
+    const targetWidth = Math.max(1, Math.round(width * dpr));
+    const targetHeight = Math.max(1, Math.round(height * dpr));
+    if (this.canvas.width !== targetWidth) {
+      this.canvas.width = targetWidth;
+    }
+    if (this.canvas.height !== targetHeight) {
+      this.canvas.height = targetHeight;
+    }
+    return true;
   }
 
   start(): void {
@@ -56,8 +67,10 @@ export class VisualizerBase {
   }
 
   drawVisualizer(): void {
-    this.clearCanvas();
-    this.draw();
+    if (this.syncCanvasSize()) {
+      this.clearCanvas();
+      this.draw();
+    }
     this._rafId = requestAnimationFrame(() => this.drawVisualizer());
   }
 
