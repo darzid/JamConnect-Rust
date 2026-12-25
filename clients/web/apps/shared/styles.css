@@ -424,3 +424,110 @@ main { margin-top: 0pt; }
   accent-color: #38bdf8;
   cursor: pointer;
 }
+
+/* Saved Rooms (Serverless Jam Hibernation, #81) */
+.jc-room-notice {
+  padding: 5px 9px;
+  border-radius: 6px;
+  background: rgba(16, 185, 129, 0.14);
+  border: 1px solid #10b981;
+  color: #a7f3d0;
+  font-size: 11px;
+}
+.jc-room-notice[hidden] { display: none !important; }
+.jc-rooms-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.jc-rooms-select-all {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: #cbd5e1;
+  cursor: pointer;
+  margin-right: auto;
+}
+.jc-rooms-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.jc-rooms-empty {
+  font-size: 11px;
+  color: #64748b;
+  font-style: italic;
+}
+.jc-room-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border-radius: 6px;
+  background: #131c2e;
+  border: 1px solid #243248;
+  min-width: 0;
+}
+.jc-room-row.active {
+  border-color: #10b981;
+  box-shadow: inset 2px 0 0 #10b981;
+}
+.jc-room-main {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+}
+.jc-room-main input[type="checkbox"] {
+  margin-top: 3px;
+  flex-shrink: 0;
+}
+.jc-room-info {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.jc-room-title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+.jc-room-name {
+  font-weight: 700;
+  font-size: 12px;
+  color: #f8fafc;
+  word-break: break-word;
+}
+.jc-room-meta {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 10px;
+  color: #94a3b8;
+  word-break: break-word;
+}
+.jc-room-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.jc-room-actions .jc-btn {
+  padding: 4px 8px;
+  font-size: 11px;
+}
+.jc-room-rename-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+.jc-room-rename-row .jc-input {
+  flex: 1 1 120px;
+  padding: 4px 6px;
+  font-size: 11px;
+}
+

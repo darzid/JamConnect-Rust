@@ -2,7 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-12-25
-- **Related Issues:** `#64`, `#65`, `#66`, `#67`, `#74`, `#75`, `#76`
+- **Related Issues:** `#64`, `#65`, `#66`, `#67`, `#74`, `#75`, `#76`, `#81`
 
 ## Context
 The original `darzid/JamConnectDemoApps` repository hosts **Jam303**, **Jam909**, and **JamFM** (inheriting legacy `JamConnectApp`), plus standalone Tone.js apps **JamBREAKZ** and **JamBASS**, all built on legacy PeerJS, runtime SystemJS + TS4 transpilation, `qrcodejs`, `html5-qrcode`, `eruda`, and `Tone.Transport`-driven sync. Migrating each app independently would duplicate `JamConnector` session wiring, QR/text-blob pairing, latency compensation, parameter control consent, and Audio Mixer UI across five codebases.
@@ -43,7 +43,12 @@ The original `darzid/JamConnectDemoApps` repository hosts **Jam303**, **Jam909**
    - **JamBREAKZ (`#75`):** `appType: "jam-breakz"`, `patternSchema: "jam-breakz.full.v1"` (6 tracks × length/muted/solo/recipe + 16 P-Lock steps + `swingPct`).
    - **JamBASS (`#76`):** `appType: "jam-bass"`, `patternSchema: "jam-bass.full.v1"` (`rootKey`, `octave`, `kickEnabled`, `swingPct`, 16 steps × `active`/`accent`/`semitone`/`gate`).
 
+7. **Serverless Jam Hibernation (`#81`, `clients/web/src/room-store.ts`):**
+   - Adds a zero-server `localStorage`-backed `RoomStore` and versioned `jamconnect.rooms.v1` JSON export/import bundle (2 MiB ceiling, strict sanitization, prototype-pollution key rejection, `textContent`-only rendering).
+   - Hibernates room metadata, persistent local `clientId`, audio latency compensation, Host peer permission bitmasks & Mixer assignment, Audio Mixer Console strips (master + local + per-peer fader/mute/solo/`#62` delay), and per-app musical snapshots across Jam303, Jam909, JamFM, JamBREAKZ, and JamBASS.
+   - Reopening a room restores local state immediately and initiates fresh serverless Host/Guest signaling; as returning peers reconnect (matched by `displayName::appType`, with `displayName` fallback), the Host automatically restores their saved permissions, Mixer assignment, and channel strips. Partial-session updates preserve offline peers and their mixer strips.
+
 ## Consequences
-- Adding or updating sync, consent, mixer, or pairing behavior updates all five migrated apps from a single shared module.
+- Adding or updating sync, consent, mixer, hibernation, or pairing behavior updates all five migrated apps from a single shared module.
 - All five apps interoperate seamlessly with each other, `/demo/` studio instruments, Remote CC Controller, and Music Visualizer.
-- Zero external bundler or `node_modules` dependencies are introduced into `clients/web/`.
+- Zero external bundler, relay server, or `node_modules` dependencies are introduced into `clients/web/`.
