@@ -95,6 +95,8 @@
     .app-card.emerald:hover { border-color: var(--emerald); }
     .app-card.amber:hover { border-color: var(--amber); }
     .app-card.cyan:hover { border-color: var(--cyan); }
+    .app-card.violet:hover { border-color: #a78bfa; }
+    .app-card.rose:hover { border-color: #fb7185; }
     .tag {
       align-self: flex-start;
       padding: 2px 9px;
@@ -108,6 +110,8 @@
     .emerald .tag { background: rgba(16, 185, 129, 0.14); color: #6ee7b7; border: 1px solid var(--emerald); }
     .amber .tag { background: rgba(245, 158, 11, 0.14); color: #fcd34d; border: 1px solid var(--amber); }
     .cyan .tag { background: rgba(56, 189, 248, 0.14); color: #7dd3fc; border: 1px solid var(--cyan); }
+    .violet .tag { background: rgba(167, 139, 250, 0.14); color: #c4b5fd; border: 1px solid #a78bfa; }
+    .rose .tag { background: rgba(251, 113, 133, 0.14); color: #fda4af; border: 1px solid #fb7185; }
     .app-card h2 {
       margin: 0;
       font-size: 1.35rem;
@@ -126,6 +130,8 @@
     .emerald .launch { color: #6ee7b7; }
     .amber .launch { color: #fcd34d; }
     .cyan .launch { color: #7dd3fc; }
+    .violet .launch { color: #c4b5fd; }
+    .rose .launch { color: #fda4af; }
     footer {
       margin-top: 40px;
       padding-top: 16px;
@@ -180,6 +186,20 @@
         <h2>JamFM</h2>
         <p>FM synthesizer with ADSR, mod envelope, filter LFO, distortion, chorus, delay, reverb, 16-step sequencer with per-step duration, and piano step-record.</p>
         <span class="launch">Launch JamFM &rarr;</span>
+      </a>
+
+      <a class="app-card violet" href="./jamBREAKZ/">
+        <span class="tag">jam-breakz</span>
+        <h2>JamBREAKZ</h2>
+        <p>6-track breakbeat synthesizer and drum sampler with per-step P-Locks, fills, dub delay, reverb, wave shaper, compressor, oscilloscope, and JamSessionBridge sync.</p>
+        <span class="launch">Launch JamBREAKZ &rarr;</span>
+      </a>
+
+      <a class="app-card rose" href="./jamBASS/">
+        <span class="tag">jam-bass</span>
+        <h2>JamBASS</h2>
+        <p>Psytrance rolling bassline &amp; kick synthesizer with dynamic sidechain EQ, dual-trace oscilloscope, phase meter, stereo WAV export, presets, and JamSessionBridge sync.</p>
+        <span class="launch">Launch JamBASS &rarr;</span>
       </a>
     </main>
 
