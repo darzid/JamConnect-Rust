@@ -3,6 +3,38 @@ import { PATTERN_STEPS, beatToTransportPosition } from './pattern.mjs';
 export const VISUALIZER_BANDS = 16;
 export const MAX_VISUALIZER_BURSTS = 48;
 
+export const VISUALIZER_TARGETS = Object.freeze([
+  'brightness',
+  'symmetry',
+  'trailDecay',
+  'hueShift',
+  'beatColor',
+  'beatGlow',
+]);
+
+export const VISUALIZER_TARGET_LABELS = Object.freeze({
+  brightness: 'Brightness',
+  symmetry: 'Symmetry',
+  trailDecay: 'Trail Decay',
+  hueShift: 'Hue Shift',
+  beatColor: 'Beat Indicator Color',
+  beatGlow: 'Beat Indicator Glow',
+});
+
+const VISUALIZER_TARGET_SET = new Set(VISUALIZER_TARGETS);
+
+function isValidPeerId(peerId) {
+  return Number.isInteger(peerId) && peerId >= 0;
+}
+
+function isValidCc(cc) {
+  return Number.isInteger(cc) && cc >= 0 && cc <= 127;
+}
+
+function mappingKey(peerId, cc) {
+  return `${peerId}:${cc}`;
+}
+
 /**
  * Pure audiovisual state & Canvas 2D renderer for `app_type: "visualizer"`.
  * Driven by quantized JamConnect clock readings (`beat`, `phase`, `bpm`, `quantum`, `isPlaying`)
@@ -27,11 +59,17 @@ export class MusicVisualizerEngine {
     this.bursts = [];
     // CC-driven visual styling state (0..1)
     this.ccState = {
-      brightness: 0.55, // CC 74
-      symmetry: 0.5, // CC 71
-      trailDecay: 0.45, // CC 75
-      hueShift: 0.0, // CC 73 / CC 76 / fallback
+      brightness: 0.55, // legacy CC 74
+      symmetry: 0.5, // legacy CC 71
+      trailDecay: 0.45, // legacy CC 75
+      hueShift: 0.0, // legacy CC 73 / CC 76 / fallback
+      beatColor: 0.45, // independent central beat indicator hue (0..1 -> 0..360 deg)
+      beatGlow: 0.25, // central beat indicator glow intensity/radius (0..1)
     };
+    // Per-user MIDI CC -> visual target mappings keyed by `${peerId}:${cc}`
+    this.paramMappings = new Map();
+    // Suppress legacy CC fallback once explicit per-user mapping mode is active
+    this.explicitMappingMode = false;
   }
 
   /**
@@ -129,11 +167,143 @@ export class MusicVisualizerEngine {
   }
 
   /**
-   * Modulate visual parameters from incoming MIDI CC messages.
+   * Assign or update a per-user MIDI CC -> visual target mapping.
+   * Entering a valid mapping enables `explicitMappingMode` so unmapped CCs do not fall back globally.
    */
-  onMidiCC({ cc, value, is14bit = false }) {
+  setParameterMapping(peerId, cc, target, enabled = true) {
+    if (!isValidPeerId(peerId) || !isValidCc(cc) || !VISUALIZER_TARGET_SET.has(target)) {
+      return false;
+    }
+    this.explicitMappingMode = true;
+    this.paramMappings.set(mappingKey(peerId, cc), {
+      peerId,
+      cc,
+      target,
+      enabled: Boolean(enabled),
+    });
+    return true;
+  }
+
+  /**
+   * Enable or disable an existing mapping without discarding its chosen target.
+   */
+  setParameterEnabled(peerId, cc, enabled) {
+    if (!isValidPeerId(peerId) || !isValidCc(cc)) {
+      return false;
+    }
+    const entry = this.paramMappings.get(mappingKey(peerId, cc));
+    if (!entry) {
+      return false;
+    }
+    entry.enabled = Boolean(enabled);
+    return true;
+  }
+
+  /**
+   * Remove a per-user MIDI CC mapping if present.
+   */
+  removeParameterMapping(peerId, cc) {
+    if (!isValidPeerId(peerId) || !isValidCc(cc)) {
+      return false;
+    }
+    return this.paramMappings.delete(mappingKey(peerId, cc));
+  }
+
+  /**
+   * Return a shallow copy of the mapping for `(peerId, cc)`, or `null` if absent.
+   */
+  getParameterMapping(peerId, cc) {
+    if (!isValidPeerId(peerId) || !isValidCc(cc)) {
+      return null;
+    }
+    const entry = this.paramMappings.get(mappingKey(peerId, cc));
+    return entry ? { ...entry } : null;
+  }
+
+  /**
+   * Return shallow copies of all configured per-user mappings.
+   */
+  getParameterMappings() {
+    return Array.from(this.paramMappings.values(), (entry) => ({ ...entry }));
+  }
+
+  /**
+   * Clear all per-user mappings and restore legacy fallback CC routing.
+   */
+  clearParameterMappings() {
+    this.paramMappings.clear();
+    this.explicitMappingMode = false;
+  }
+
+  /**
+   * Explicitly toggle whether unmapped CCs are suppressed instead of using legacy fallback routing.
+   */
+  setExplicitMappingMode(enabled) {
+    this.explicitMappingMode = Boolean(enabled);
+  }
+
+  /**
+   * Remove mappings whose `(peerId, cc)` is no longer advertised by any peer in `peers`.
+   * Handles peer disconnects and live `appType` switches that change `supportedCc`.
+   */
+  pruneMappingsForRoster(peers) {
+    const allowedKeys = new Set();
+    if (Array.isArray(peers)) {
+      for (const peer of peers) {
+        if (!peer || !isValidPeerId(peer.peerId)) {
+          continue;
+        }
+        const rawSpecs = Array.isArray(peer.supportedCc)
+          ? peer.supportedCc
+          : Array.isArray(peer.supported_cc)
+            ? peer.supported_cc
+            : [];
+        for (const spec of rawSpecs) {
+          if (!spec || typeof spec !== 'object' || !isValidCc(spec.cc)) {
+            continue;
+          }
+          allowedKeys.add(mappingKey(peer.peerId, spec.cc));
+        }
+      }
+    }
+    let removed = 0;
+    for (const key of this.paramMappings.keys()) {
+      if (!allowedKeys.has(key)) {
+        this.paramMappings.delete(key);
+        removed += 1;
+      }
+    }
+    return removed;
+  }
+
+  /**
+   * Modulate visual parameters from incoming MIDI CC messages.
+   * When explicit per-user mappings are active, only enabled `(sender, cc)` entries apply.
+   */
+  onMidiCC({ sender, cc, value, is14bit = false } = {}) {
     const maxVal = is14bit ? 16383 : 127;
-    const norm = Math.max(0, Math.min(1, value / maxVal));
+    const raw = Number.isFinite(value) ? value : 0;
+    const norm = Math.max(0, Math.min(1, raw / maxVal));
+
+    if (sender !== undefined && sender !== null) {
+      const entry =
+        isValidPeerId(sender) && isValidCc(cc)
+          ? this.paramMappings.get(mappingKey(sender, cc))
+          : undefined;
+      if (entry) {
+        if (!entry.enabled) {
+          return null;
+        }
+        this.ccState[entry.target] = norm;
+        return { sender, cc, param: entry.target, norm, mapped: true };
+      }
+      if (this.explicitMappingMode) {
+        return null;
+      }
+    } else if (this.explicitMappingMode) {
+      return null;
+    }
+
     if (cc === 74) {
       this.ccState.brightness = norm;
       return { param: 'brightness', norm };
@@ -175,7 +345,35 @@ export class MusicVisualizerEngine {
     }
   }
 
+  /**
+   * Compute derived hue and glow metrics for the central beat indicator independently of `hueShift`.
+   */
+  _computeBeatIndicator() {
+    const rawHue = Math.round((this.ccState.beatColor * 360 + this.downbeatPulse * 45) % 360);
+    const beatHue = ((rawHue % 360) + 360) % 360;
+    const glowStrength = this.ccState.beatGlow * (0.4 + this.beatPulse * 0.6);
+    const beatGlowRadiusFactor =
+      0.55 + this.beatPulse * 0.45 + this.downbeatPulse * 0.25 + glowStrength * 0.45;
+    const beatGlowBlur = Math.round(glowStrength * 48);
+    const haloAlpha = 0.12 + this.beatPulse * (0.2 + this.ccState.brightness * 0.35);
+    const glowAlpha = Math.min(0.95, 0.08 + glowStrength * (0.45 + this.beatPulse * 0.35));
+    const coreRadiusFactor = 0.14 + this.beatPulse * 0.06 + this.downbeatPulse * 0.03;
+    const coreAlpha = Math.min(1, 0.38 + this.beatPulse * 0.42 + glowStrength * 0.2);
+
+    return {
+      beatHue,
+      glowStrength,
+      beatGlowRadiusFactor,
+      beatGlowBlur,
+      haloAlpha,
+      glowAlpha,
+      coreRadiusFactor,
+      coreAlpha,
+    };
+  }
+
   getFrameState() {
+    const beat = this._computeBeatIndicator();
     return {
       isPlaying: this.isPlaying,
       beat: this.beat,
@@ -188,6 +386,10 @@ export class MusicVisualizerEngine {
       burstCount: this.bursts.length,
       bands: Array.from(this.bands),
       ccState: { ...this.ccState },
+      beatHue: beat.beatHue,
+      beatGlowIntensity: beat.glowStrength,
+      beatGlowRadius: beat.beatGlowRadiusFactor,
+      mappingCount: this.paramMappings.size,
     };
   }
 
@@ -205,22 +407,68 @@ export class MusicVisualizerEngine {
     const ringRadius = minDim * 0.31;
     const hueOffset = this.ccState.hueShift * 360;
 
-    // Translucent trail fade controlled by CC 75
+    // Translucent trail fade controlled by trailDecay
     const fadeAlpha = 0.16 + (1 - this.ccState.trailDecay) * 0.32;
     ctx.fillStyle = `rgba(2, 6, 23, ${fadeAlpha.toFixed(3)})`;
     ctx.fillRect(0, 0, width, height);
 
-    // Central beat halo
-    const haloRadius = ringRadius * (0.55 + this.beatPulse * 0.45 + this.downbeatPulse * 0.25);
-    const haloHue = Math.round((165 + hueOffset + this.downbeatPulse * 45) % 360);
-    const haloAlpha = 0.12 + this.beatPulse * (0.2 + this.ccState.brightness * 0.35);
-    const grad = ctx.createRadialGradient(cx, cy, 4, cx, cy, haloRadius);
-    grad.addColorStop(0, `hsla(${haloHue}, 90%, 62%, ${haloAlpha.toFixed(3)})`);
+    // Central beat halo + outer multi-stop radial glow (independent of hueShift)
+    const {
+      beatHue,
+      glowStrength,
+      beatGlowRadiusFactor,
+      beatGlowBlur,
+      haloAlpha,
+      glowAlpha,
+      coreRadiusFactor,
+      coreAlpha,
+    } = this._computeBeatIndicator();
+    const haloRadius = Math.max(2, ringRadius * beatGlowRadiusFactor);
+    const innerHaloRadius = Math.min(4, haloRadius * 0.25);
+    const grad = ctx.createRadialGradient(cx, cy, innerHaloRadius, cx, cy, haloRadius);
+    grad.addColorStop(
+      0,
+      `hsla(${beatHue}, 92%, ${62 + Math.round(glowStrength * 14)}%, ${Math.max(haloAlpha, glowAlpha).toFixed(3)})`,
+    );
+    grad.addColorStop(
+      0.42,
+      `hsla(${beatHue}, 90%, 58%, ${(haloAlpha * 0.55 + glowAlpha * 0.45).toFixed(3)})`,
+    );
     grad.addColorStop(1, 'rgba(2, 6, 23, 0)');
     ctx.fillStyle = grad;
     ctx.beginPath();
     ctx.arc(cx, cy, haloRadius, 0, Math.PI * 2);
     ctx.fill();
+
+    // Central glowing beat indicator core (save/restore guarded for minimal mock contexts)
+    const coreRadius = Math.max(1, ringRadius * coreRadiusFactor);
+    const hasSaveRestore =
+      typeof ctx.save === 'function' && typeof ctx.restore === 'function';
+    if (hasSaveRestore) {
+      ctx.save();
+    }
+    ctx.shadowColor = `hsla(${beatHue}, 95%, 64%, ${glowAlpha.toFixed(3)})`;
+    ctx.shadowBlur = beatGlowBlur;
+    const coreGrad = ctx.createRadialGradient(cx, cy, 0, cx, cy, coreRadius);
+    coreGrad.addColorStop(
+      0,
+      `hsla(${beatHue}, 96%, ${68 + Math.round(glowStrength * 18)}%, ${coreAlpha.toFixed(3)})`,
+    );
+    coreGrad.addColorStop(
+      0.6,
+      `hsla(${beatHue}, 92%, 56%, ${(coreAlpha * 0.65).toFixed(3)})`,
+    );
+    coreGrad.addColorStop(1, `hsla(${beatHue}, 90%, 45%, 0)`);
+    ctx.fillStyle = coreGrad;
+    ctx.beginPath();
+    ctx.arc(cx, cy, coreRadius, 0, Math.PI * 2);
+    ctx.fill();
+    if (hasSaveRestore) {
+      ctx.restore();
+    } else {
+      ctx.shadowBlur = 0;
+      ctx.shadowColor = 'rgba(0, 0, 0, 0)';
+    }
 
     // 16-step quantized phase ring + reactive radial spectrum bars
     const symmetryHarmonics = 1 + Math.round(this.ccState.symmetry * 3);
