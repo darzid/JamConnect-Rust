@@ -2,6 +2,7 @@ import {
   JamSessionBridge,
   type JamSessionPermissions,
 } from '../shared/jam-session-bridge.ts';
+import type { SavedAppSnapshot } from '../shared/sdk.ts';
 import type { PatternPayloadState, RemoteMidiNoteInput } from '../shared/types.ts';
 import {
   BREAK_PATTERNS,
@@ -170,6 +171,8 @@ export class App {
         applyRemotePatternState: (patternState) => this._applyRemotePatternState(patternState),
         applyRemoteParameter: (parameterId, value) => this._applyRemoteParameter(parameterId, value),
         onRemoteMidiNote: (input) => this._handleRemoteMidiNote(input),
+        captureAppSnapshot: () => this.captureAppSnapshot(),
+        restoreAppSnapshot: (snapshot) => this.restoreAppSnapshot(snapshot),
       },
     });
 
@@ -1077,6 +1080,96 @@ export class App {
         this.drawAllTrackWaveforms();
       }
       this.notifyPatternChanged();
+    }
+  }
+
+  captureAppSnapshot(): SavedAppSnapshot {
+    const pattern = this.serializeCurrentPattern('Room');
+    const kit = this.serializeCurrentKit('Room');
+    return {
+      appType: 'jam-breakz',
+      bpm: this.state.bpm,
+      swingPct: Math.round(this.state.swing * 100),
+      state: {
+        pattern: JSON.parse(JSON.stringify(pattern)) as Record<string, unknown>,
+        kit: JSON.parse(JSON.stringify(kit)) as Record<string, unknown>,
+        recipes: this.tracks.map((tr) => tr.recipe),
+        muted: this.tracks.map((tr) => tr.muted),
+        solo: this.tracks.map((tr) => tr.solo),
+        activeKit: this.state.activeKit,
+        selectedTrack: this.state.selectedTrack,
+      },
+    };
+  }
+
+  async restoreAppSnapshot(snapshot: SavedAppSnapshot): Promise<void> {
+    const s = snapshot.state;
+    const rawPattern = s?.pattern;
+    if (rawPattern && typeof rawPattern === 'object' && !Array.isArray(rawPattern)) {
+      this.applyPatternData(rawPattern as JamBreakzPatternConfig);
+    }
+
+    const rawKit = s?.kit;
+    if (rawKit && typeof rawKit === 'object' && !Array.isArray(rawKit)) {
+      const kit = rawKit as JamBreakzKitPreset;
+      if (kit.master) {
+        this.state.masterDelayFb = kit.master.delayFb ?? this.state.masterDelayFb;
+        this.state.masterReverbMix = kit.master.reverbMix ?? this.state.masterReverbMix;
+        this.state.masterPunch = kit.master.punch ?? this.state.masterPunch;
+        this.state.masterCompKnee = kit.master.compKnee ?? this.state.masterCompKnee;
+        this.state.masterCompRatio = kit.master.compRatio ?? this.state.masterCompRatio;
+        this.state.masterCompAttack = kit.master.compAttack ?? this.state.masterCompAttack;
+        this.state.masterCompRelease = kit.master.compRelease ?? this.state.masterCompRelease;
+      }
+      this.tracks.forEach((tr, idx) => {
+        if (Array.isArray(s?.recipes) && isRecipeName(s.recipes[idx])) {
+          tr.recipe = s.recipes[idx];
+        }
+        if (Array.isArray(s?.muted)) tr.muted = Boolean(s.muted[idx]);
+        if (Array.isArray(s?.solo)) tr.solo = Boolean(s.solo[idx]);
+        if (kit.voiceParams?.[idx]) {
+          tr.voiceParams = { ...kit.voiceParams[idx] };
+        }
+        const fx = kit.fx?.[idx];
+        if (fx) {
+          tr.pitch = fx.pitch;
+          tr.decay = fx.decay;
+          tr.reverse = Boolean(fx.reverse);
+          tr.drive = fx.drive;
+          tr.crush = fx.crush;
+          tr.delaySend = fx.delaySend;
+          tr.reverbSend = fx.reverbSend;
+          tr.volume = fx.volume;
+        }
+      });
+      this.audio.applyKitAudioParams(kit);
+    }
+
+    if (typeof s?.activeKit === 'string') {
+      this.state.activeKit = s.activeKit;
+    }
+    if (typeof s?.selectedTrack === 'number' && Number.isFinite(s.selectedTrack)) {
+      this.state.selectedTrack = Math.max(0, Math.min(this.tracks.length - 1, Math.trunc(s.selectedTrack)));
+    }
+
+    if (typeof snapshot.bpm === 'number' && Number.isFinite(snapshot.bpm)) {
+      this._handleBpmChanged(snapshot.bpm);
+    }
+
+    const selTr = this.tracks[this.state.selectedTrack];
+    const selVoice = selTr.voiceParams || VOICE_RECIPES[selTr.recipe];
+    if (selVoice) {
+      Object.assign(this.analogVoiceParams, selVoice);
+      this.modules.voice.sync();
+    }
+    this.renderTrackCards();
+    this.modules.sequencer.sync();
+    this.modules.fx.sync();
+    this.modules.fx.syncMasterBusUI();
+
+    if (this.state.audioReady) {
+      await this.audio.bakeAllTrackBuffers();
+      this.drawAllTrackWaveforms();
     }
   }
 

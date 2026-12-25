@@ -4,6 +4,7 @@ import {
   type JamSessionPermissions,
   type MasterAudioTap,
 } from '../shared/jam-session-bridge.ts';
+import type { SavedAppSnapshot } from '../shared/sdk.ts';
 import type { PatternPayloadState, RemoteMidiNoteInput } from '../shared/types.ts';
 import {
   DynamicEQBand,
@@ -3485,6 +3486,77 @@ const bridge = new JamSessionBridge({
     applyRemotePatternState: (payload) => applyRemotePattern(payload),
     applyRemoteParameter: (paramId, value) => applyRemoteParam(paramId, value),
     onRemoteMidiNote: (input) => handleRemoteMidiNote(input),
+    captureAppSnapshot: (): SavedAppSnapshot => ({
+      appType: 'jam-bass',
+      bpm: state.bpm,
+      swingPct: state.swingPct,
+      state: {
+        rootKey: state.rootKey,
+        octave: state.octave,
+        kickEnabled: state.kickEnabled,
+        kickVol: state.kickVol,
+        kickPunch: state.kickPunch,
+        kickDecay: state.kickDecay,
+        steps: cloneSteps(state.steps),
+        synth: cloneSynthParams(state.synth),
+        activeSeqId: state.activeSeqId,
+        activeVoiceId: state.activeVoiceId,
+      },
+    }),
+    restoreAppSnapshot: (snapshot: SavedAppSnapshot): void => {
+      const s = snapshot.state;
+      if (typeof snapshot.bpm === 'number' && Number.isFinite(snapshot.bpm)) {
+        applyBpmToUiAndAudio(snapshot.bpm);
+      }
+      if (typeof snapshot.swingPct === 'number' && Number.isFinite(snapshot.swingPct)) {
+        state.swingPct = Math.max(0, Math.min(100, Math.round(snapshot.swingPct)));
+      }
+      if (typeof s?.rootKey === 'string' && JAMBASS_NOTES.includes(s.rootKey as JamBassRootKey)) {
+        state.rootKey = s.rootKey as JamBassRootKey;
+        setInputValue('select-key', state.rootKey);
+      }
+      if (
+        typeof s?.octave === 'number' &&
+        Number.isFinite(s.octave) &&
+        s.octave >= JAMBASS_MIN_OCTAVE &&
+        s.octave <= JAMBASS_MAX_OCTAVE
+      ) {
+        state.octave = Math.round(s.octave);
+        syncOctaveUI();
+      }
+      if (typeof s?.kickEnabled === 'boolean') state.kickEnabled = s.kickEnabled;
+      if (typeof s?.kickVol === 'number' && Number.isFinite(s.kickVol)) {
+        state.kickVol = Math.max(-36, Math.min(6, s.kickVol));
+      }
+      if (typeof s?.kickPunch === 'number' && Number.isFinite(s.kickPunch)) {
+        state.kickPunch = Math.max(0, Math.min(100, s.kickPunch));
+      }
+      if (typeof s?.kickDecay === 'number' && Number.isFinite(s.kickDecay)) {
+        state.kickDecay = Math.max(10, Math.min(200, s.kickDecay));
+      }
+      if (Array.isArray(s?.steps) && s.steps.length === 16) {
+        state.steps = cloneSteps(s.steps as JamBassStep[]);
+      }
+      if (s?.synth && typeof s.synth === 'object' && !Array.isArray(s.synth)) {
+        const merged: SynthParams = {
+          ...state.synth,
+          ...(s.synth as Partial<SynthParams>),
+        };
+        const cloned = cloneSynthParams(merged);
+        Object.assign(state.synth, cloned);
+        sidechainEQ.loadConfig(state.synth.sidechainEQ, false);
+      }
+      if (typeof s?.activeSeqId === 'string') state.activeSeqId = s.activeSeqId;
+      if (typeof s?.activeVoiceId === 'string') state.activeVoiceId = s.activeVoiceId;
+
+      syncKickUI();
+      syncSynthUIToState();
+      renderSequenceSelector();
+      renderVoiceSelector();
+      renderSequencerGrid();
+      updateHeaderHUD();
+      syncAudioEngineToState();
+    },
   },
 });
 

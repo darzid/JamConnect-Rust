@@ -233,6 +233,14 @@ export class JamConnectController {
     this.connector.setPeerPermissions(peerId, next);
   }
 
+  setPeerPermissions(peerId: number, permissions: number): void {
+    if (!this.connector || this.state.role !== 'host') {
+      return;
+    }
+    const masked = (Number.isFinite(permissions) ? Math.trunc(permissions) : 0) & Permissions.ALL;
+    this.connector.setPeerPermissions(peerId, masked);
+  }
+
   kickPeer(peerId: number, reason = 'Removed by Host'): void {
     if (!this.connector || this.state.role !== 'host') {
       return;

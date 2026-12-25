@@ -7,6 +7,7 @@ import {
   type JamConnectorLike,
   type ModalViewState,
   type PeerInfo,
+  type SavedAppSnapshot,
   type TargetPeer,
 } from './sdk.ts';
 import {
@@ -182,6 +183,8 @@ export interface JamSessionBridgeCallbacks {
   applyRemotePatternState(state: PatternPayloadState): void;
   applyRemoteParameter(parameterId: string, value: unknown): void;
   onRemoteMidiNote?(input: RemoteMidiNoteInput): void;
+  captureAppSnapshot?(): SavedAppSnapshot;
+  restoreAppSnapshot?(snapshot: SavedAppSnapshot): Promise<void> | void;
 }
 
 export interface JamSessionBridgeOptions {
@@ -282,6 +285,45 @@ export class JamSessionBridge {
           const sourceNode = tap.getMixerSourceNode();
           if (!ctx || !sourceNode) return null;
           return { ctx, sourceNode, label: `${this.jamTab.getDisplayName()} (Local)` };
+        },
+        getCurrentBpm: () => this.bpm,
+        captureAppSnapshot: () => {
+          if (this._callbacks.captureAppSnapshot) {
+            return this._callbacks.captureAppSnapshot();
+          }
+          const pat = this._callbacks.getCurrentPatternState();
+          return {
+            appType: this.appType,
+            bpm: this.bpm,
+            swingPct: pat.swingPct,
+            state: { pattern: pat },
+          };
+        },
+        restoreAppSnapshot: async (snapshot) => {
+          this._isApplyingRemoteUpdate = true;
+          try {
+            if (typeof snapshot.bpm === 'number' && Number.isFinite(snapshot.bpm)) {
+              const clamped = clampBpm(snapshot.bpm);
+              this._offlineBpm = clamped;
+              this._mirrorBpm(clamped);
+            }
+            if (this._callbacks.restoreAppSnapshot) {
+              await this._callbacks.restoreAppSnapshot(snapshot);
+            } else if (
+              snapshot.state?.pattern &&
+              typeof snapshot.state.pattern === 'object'
+            ) {
+              this._callbacks.applyRemotePatternState(
+                snapshot.state.pattern as PatternPayloadState,
+              );
+            }
+          } finally {
+            this._isApplyingRemoteUpdate = false;
+          }
+          if (this.isConnected && this.hasTempoPermission && typeof snapshot.bpm === 'number') {
+            this.controller.setBpm(clampBpm(snapshot.bpm));
+          }
+          this.notifyPatternChanged();
         },
       },
     });

@@ -7,6 +7,7 @@ import {
   type JamConnectorLike,
   type ModalViewState,
   type PeerInfo,
+  type SavedAppSnapshot,
   type TargetPeer,
 } from './sdk.ts';
 import type { AudioGraphBase } from './audiograph-base.ts';
@@ -174,6 +175,9 @@ export class JamConnectApp {
           if (!ctx || !sourceNode) return null;
           return { ctx, sourceNode, label: `${this.jamTab.getDisplayName()} (Local)` };
         },
+        getCurrentBpm: () => (this.isConnected ? this._connector!.getClockReading().bpm : this._offlineBpm),
+        captureAppSnapshot: () => this.captureAppSnapshot(),
+        restoreAppSnapshot: (snapshot) => this.restoreAppSnapshot(snapshot),
       },
     });
 
@@ -540,6 +544,99 @@ export class JamConnectApp {
       swingPct: this._swingPct,
     });
     this._connector?.sendPattern(target, this.appName, codec.schemaVersion, bytes);
+  }
+
+  /**
+   * Captures full local instrument state for serverless Jam Hibernation (#81).
+   */
+  captureAppSnapshot(): SavedAppSnapshot {
+    const rawPatterns = this._sequencer?.instrumentPatterns ?? {};
+    const rawParams = this.audioGraph.getParameterValues();
+    const volume = this.volumeSlider ? Number(this.volumeSlider.value) : Math.round(this.audioGraph.volume * 100);
+    return {
+      appType: this.appName,
+      bpm: this.isConnected ? this._connector!.getClockReading().bpm : this._offlineBpm,
+      swingPct: this._swingPct,
+      volume: Number.isFinite(volume) ? Math.max(0, Math.min(100, volume)) : 100,
+      state: {
+        patterns: JSON.parse(JSON.stringify(rawPatterns)) as Record<string, unknown>,
+        parameters: JSON.parse(JSON.stringify(rawParams)) as Record<string, unknown>,
+        presetName: this._sequencer?.presetSelect?.value ?? null,
+      },
+    };
+  }
+
+  /**
+   * Restores a hibernated snapshot without echoing parameter CC updates back to
+   * the session; broadcasts the restored pattern once if connected and permitted.
+   */
+  restoreAppSnapshot(snapshot: SavedAppSnapshot): void {
+    this.isApplyingRemoteUpdate = true;
+    if (this._sequencer) {
+      this._sequencer.isApplyingRemoteUpdate = true;
+    }
+    try {
+      if (typeof snapshot.volume === 'number' && Number.isFinite(snapshot.volume)) {
+        if (this.volumeSlider) this.volumeSlider.value = String(Math.round(snapshot.volume));
+        this.updateVolume(snapshot.volume);
+      }
+      if (typeof snapshot.bpm === 'number' && Number.isFinite(snapshot.bpm)) {
+        this._offlineBpm = Math.max(30, Math.min(300, Math.round(snapshot.bpm)));
+        this._mirrorBpmToUiAndTone(this._offlineBpm);
+      }
+      if (typeof snapshot.swingPct === 'number' && Number.isFinite(snapshot.swingPct)) {
+        this.updateSwing(snapshot.swingPct);
+      }
+
+      const rawParams = snapshot.state?.parameters;
+      if (rawParams && typeof rawParams === 'object' && !Array.isArray(rawParams)) {
+        for (const [deviceName, deviceParams] of Object.entries(
+          rawParams as Record<string, unknown>,
+        )) {
+          if (!deviceParams || typeof deviceParams !== 'object' || Array.isArray(deviceParams)) {
+            continue;
+          }
+          for (const [paramName, value] of Object.entries(
+            deviceParams as Record<string, unknown>,
+          )) {
+            this.applyDeviceParameterChange(`${deviceName}.${paramName}`, value);
+          }
+        }
+      }
+
+      const rawPatterns = snapshot.state?.patterns;
+      if (
+        this._sequencer &&
+        rawPatterns &&
+        typeof rawPatterns === 'object' &&
+        !Array.isArray(rawPatterns)
+      ) {
+        this._sequencer.instrumentPatterns = JSON.parse(
+          JSON.stringify(rawPatterns),
+        ) as InstrumentPatterns;
+        this._sequencer.refresh();
+      }
+
+      const presetName = snapshot.state?.presetName;
+      if (this._sequencer?.presetSelect && typeof presetName === 'string' && presetName) {
+        const hasOpt = Array.from(this._sequencer.presetSelect.options).some(
+          (o) => o.value === presetName,
+        );
+        if (hasOpt) {
+          this._sequencer.presetSelect.value = presetName;
+        }
+      }
+    } finally {
+      if (this._sequencer) {
+        this._sequencer.isApplyingRemoteUpdate = false;
+      }
+      this.isApplyingRemoteUpdate = false;
+    }
+
+    if (this.isConnected && this.hasTempoPermission && typeof snapshot.bpm === 'number') {
+      this.controller.setBpm(this._offlineBpm);
+    }
+    this.broadcastCurrentPattern();
   }
 
   /**

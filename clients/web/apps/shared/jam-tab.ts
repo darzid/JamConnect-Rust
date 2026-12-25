@@ -6,13 +6,25 @@ import {
   MAX_CHANNEL_DELAY_MS,
   MIN_AUDIO_LATENCY_COMP_MS,
   MIN_CHANNEL_DELAY_MS,
+  RoomStore,
   VU_SEGMENT_COUNT,
+  buildRoomsExportFilename,
   clampAudioLatencyCompMs,
+  createEmptyMixerState,
+  createRoomId,
+  findSavedMixerChannel,
+  findSavedPeer,
   formatDelayMs,
+  getOrCreateLocalClientId,
+  mergeSavedMixerState,
+  mergeSavedPeers,
   renderPeerRosterSafe,
+  sanitizeRoomText,
   vuSegmentState,
   type ModalViewState,
   type PeerInfo,
+  type SavedAppSnapshot,
+  type SavedJamRoom,
   type TargetPeer,
 } from './sdk.ts';
 
@@ -27,6 +39,9 @@ export interface JamTabCallbacks {
   onRespondParamControl(requesterPeerId: number, accepted: boolean): void;
   onRevokeParamControl(peerId: number): void;
   getAudioMixerSource(): { ctx: AudioContext; sourceNode: AudioNode; label: string } | null;
+  getCurrentBpm?(): number;
+  captureAppSnapshot?(): SavedAppSnapshot;
+  restoreAppSnapshot?(snapshot: SavedAppSnapshot): Promise<void> | void;
 }
 
 interface MixerStripRefs {
@@ -56,9 +71,11 @@ export function formatLatencyCompMs(compMs: number): string {
  */
 export class JamTabController {
   readonly controller: JamConnectController;
+  readonly roomStore: RoomStore;
   mixer: AudioMixerEngine;
 
   private _root: HTMLElement | null;
+  private _doc: Document | null = null;
   private _appType: string;
   private _defaultDisplayName: string;
   private _callbacks: JamTabCallbacks;
@@ -72,6 +89,12 @@ export class JamTabController {
   private _lastQrPayload = '';
   private _lastControllerError: string | null = null;
   private _displayNameDebounce: ReturnType<typeof setTimeout> | null = null;
+  private _selectedRoomIds = new Set<string>();
+  private _editingRoomId: string | null = null;
+  private _hydratedPeerIds = new Set<number>();
+  private _appliedMixerMasterRoomId: string | null = null;
+  private _pendingReopenAssignLocalMixer = false;
+  private _lastRoomsSignature = '';
 
   // DOM refs
   private _statusDot: HTMLElement | null = null;
@@ -88,6 +111,16 @@ export class JamTabController {
   private _syncRttEl: HTMLElement | null = null;
   private _syncJitterEl: HTMLElement | null = null;
   private _syncOffsetEl: HTMLElement | null = null;
+  private _roomsSection: HTMLElement | null = null;
+  private _activeRoomBadge: HTMLElement | null = null;
+  private _roomNameInput: HTMLInputElement | null = null;
+  private _updateRoomBtn: HTMLButtonElement | null = null;
+  private _roomsSelectAll: HTMLInputElement | null = null;
+  private _exportSelectedBtn: HTMLButtonElement | null = null;
+  private _exportAllBtn: HTMLButtonElement | null = null;
+  private _roomsFileInput: HTMLInputElement | null = null;
+  private _roomNoticeBox: HTMLElement | null = null;
+  private _roomsListEl: HTMLElement | null = null;
   private _signalingSection: HTMLElement | null = null;
   private _createInviteBtn: HTMLButtonElement | null = null;
   private _qrPanel: HTMLElement | null = null;
@@ -119,16 +152,20 @@ export class JamTabController {
     controller: JamConnectController;
     callbacks: JamTabCallbacks;
     doc?: Document;
+    roomStore?: RoomStore;
   }) {
     this._root = options.container;
     this._appType = options.appType;
     this._defaultDisplayName = options.defaultDisplayName;
     this.controller = options.controller;
+    this.roomStore = options.roomStore ?? new RoomStore();
     this._callbacks = options.callbacks;
     this.mixer = new AudioMixerEngine();
 
     if (this._root) {
-      this._buildDom(options.doc ?? document);
+      this._doc = options.doc ?? document;
+      this._buildDom(this._doc);
+      this._renderRoomsList(true);
       this._unsubscribe = this.controller.subscribe((state) => this.render(state));
     }
   }
@@ -180,7 +217,23 @@ export class JamTabController {
       this._syncLocalMixerStrip();
       const peer = this.controller.getState().peers.find((p) => p.peerId === event.peerId);
       const label = peer ? peer.displayName : `Peer #${event.peerId}`;
-      this.mixer.addRemoteStream(event.peerId, event.stream, { label });
+      const channelEntry = this.mixer.addRemoteStream(event.peerId, event.stream, {
+        label,
+        appType: peer?.appType,
+      });
+      const activeRoom = this._getActiveRoom();
+      if (activeRoom && channelEntry) {
+        const savedChannel = findSavedMixerChannel(
+          activeRoom,
+          peer ?? { displayName: label, appType: 'unknown' },
+        );
+        if (savedChannel) {
+          this.mixer.setChannelFader(channelEntry.id, savedChannel.faderNorm);
+          this.mixer.setChannelDelayMs(channelEntry.id, savedChannel.delayMs);
+          this.mixer.setChannelMute(channelEntry.id, savedChannel.muted);
+          this.mixer.setChannelSolo(channelEntry.id, savedChannel.solo);
+        }
+      }
       this._rebuildMixerStrips(true);
     } else {
       this.mixer.removeRemoteStream(event.peerId);
@@ -191,6 +244,7 @@ export class JamTabController {
   resetAudioMixer(): void {
     this._localMixerAttached = false;
     this._mixerContextAttached = false;
+    this._appliedMixerMasterRoomId = null;
     this._lastMixerSignature = '';
     this._stopMixerLoop();
     this.mixer.destroy();
@@ -330,6 +384,142 @@ export class JamTabController {
     teleGrid.append(rttWrap, jitterWrap, offsetWrap);
     this._syncSection.appendChild(teleGrid);
     wrap.appendChild(this._syncSection);
+
+    // Saved Rooms Section (Serverless Jam Hibernation, #81)
+    this._roomsSection = el('div', 'jc-section');
+    this._roomsSection.dataset.jcRoomsPanel = 'true';
+    const roomsHeader = el('div', 'jc-row');
+    roomsHeader.style.justifyContent = 'space-between';
+    roomsHeader.appendChild(el('span', 'jc-label', 'Saved Rooms (Hibernate)'));
+    this._activeRoomBadge = el('span', 'jc-badge', 'None');
+    this._activeRoomBadge.dataset.jcActiveRoomBadge = 'true';
+    this._activeRoomBadge.hidden = true;
+    roomsHeader.appendChild(this._activeRoomBadge);
+
+    const saveRow = el('div', 'jc-row');
+    this._roomNameInput = el('input', 'jc-input');
+    this._roomNameInput.type = 'text';
+    this._roomNameInput.maxLength = 64;
+    this._roomNameInput.placeholder = 'Room name (e.g. Monday Acid Jam)';
+    this._roomNameInput.dataset.jcRoomName = 'true';
+    this._roomNameInput.setAttribute('aria-label', 'Room Name');
+    this._roomNameInput.style.flex = '1 1 150px';
+
+    const saveBtn = el('button', 'jc-btn jc-btn-primary', 'Hibernate');
+    saveBtn.type = 'button';
+    saveBtn.dataset.jcAction = 'save-room';
+    saveBtn.addEventListener('click', () => {
+      this.showError(null);
+      try {
+        const saved = this.hibernateCurrentRoom();
+        this._showRoomNotice(`Saved room "${saved.name}" to localStorage.`);
+      } catch (err) {
+        this.showError(String(err));
+      }
+    });
+
+    this._updateRoomBtn = el('button', 'jc-btn jc-btn-amber', 'Update Active');
+    this._updateRoomBtn.type = 'button';
+    this._updateRoomBtn.dataset.jcAction = 'update-room';
+    this._updateRoomBtn.hidden = true;
+    this._updateRoomBtn.addEventListener('click', () => {
+      const activeId = this.roomStore.getActiveRoomId();
+      if (!activeId) return;
+      this.showError(null);
+      try {
+        const saved = this.hibernateCurrentRoom(undefined, activeId);
+        this._showRoomNotice(`Updated room "${saved.name}".`);
+      } catch (err) {
+        this.showError(String(err));
+      }
+    });
+    saveRow.append(this._roomNameInput, saveBtn, this._updateRoomBtn);
+
+    const roomsToolbar = el('div', 'jc-rooms-toolbar');
+    const selectAllLabel = el('label', 'jc-rooms-select-all');
+    this._roomsSelectAll = el('input');
+    this._roomsSelectAll.type = 'checkbox';
+    this._roomsSelectAll.dataset.jcRoomsSelectAll = 'true';
+    this._roomsSelectAll.addEventListener('change', () => {
+      const checked = Boolean(this._roomsSelectAll?.checked);
+      this._selectedRoomIds.clear();
+      if (checked) {
+        for (const room of this.roomStore.listRooms()) {
+          this._selectedRoomIds.add(room.id);
+        }
+      }
+      this._renderRoomsList(true);
+    });
+    selectAllLabel.append(this._roomsSelectAll, doc.createTextNode('Select All'));
+
+    this._exportSelectedBtn = el('button', 'jc-btn jc-btn-secondary', 'Export Selected');
+    this._exportSelectedBtn.type = 'button';
+    this._exportSelectedBtn.dataset.jcAction = 'export-selected-rooms';
+    this._exportSelectedBtn.addEventListener('click', () => {
+      this.showError(null);
+      const count = this.exportSelectedRooms();
+      if (count > 0) {
+        this._showRoomNotice(`Exported ${count} selected ${count === 1 ? 'room' : 'rooms'}.`);
+      }
+    });
+
+    this._exportAllBtn = el('button', 'jc-btn jc-btn-secondary', 'Export All');
+    this._exportAllBtn.type = 'button';
+    this._exportAllBtn.dataset.jcAction = 'export-all-rooms';
+    this._exportAllBtn.addEventListener('click', () => {
+      this.showError(null);
+      const count = this.exportAllRooms();
+      if (count > 0) {
+        this._showRoomNotice(`Exported ${count} ${count === 1 ? 'room' : 'rooms'}.`);
+      }
+    });
+
+    const importBtn = el('button', 'jc-btn jc-btn-secondary', 'Import JSON');
+    importBtn.type = 'button';
+    importBtn.dataset.jcAction = 'import-rooms';
+    importBtn.addEventListener('click', () => {
+      this._roomsFileInput?.click();
+    });
+
+    this._roomsFileInput = el('input');
+    this._roomsFileInput.type = 'file';
+    this._roomsFileInput.accept = '.json,application/json';
+    this._roomsFileInput.hidden = true;
+    this._roomsFileInput.dataset.jcRoomsFileInput = 'true';
+    this._roomsFileInput.addEventListener('change', () => {
+      const file = this._roomsFileInput?.files?.[0];
+      if (this._roomsFileInput) this._roomsFileInput.value = '';
+      if (!file) return;
+      void file.text().then((text) => {
+        this.importRoomsFromText(text);
+      }).catch((err) => {
+        this.showError(`Failed to read room file: ${String(err)}`);
+      });
+    });
+
+    roomsToolbar.append(
+      selectAllLabel,
+      this._exportSelectedBtn,
+      this._exportAllBtn,
+      importBtn,
+      this._roomsFileInput,
+    );
+
+    this._roomNoticeBox = el('div', 'jc-room-notice');
+    this._roomNoticeBox.dataset.jcRoomNotice = 'true';
+    this._roomNoticeBox.hidden = true;
+
+    this._roomsListEl = el('div', 'jc-rooms-list');
+    this._roomsListEl.dataset.jcRoomList = 'true';
+
+    this._roomsSection.append(
+      roomsHeader,
+      saveRow,
+      roomsToolbar,
+      this._roomNoticeBox,
+      this._roomsListEl,
+    );
+    wrap.appendChild(this._roomsSection);
 
     // Signaling Section
     this._signalingSection = el('div', 'jc-section');
@@ -623,11 +813,487 @@ export class JamTabController {
 
     this._renderParamControls(state);
     this._renderRoster(state);
+    this._hydrateReturningPeers(state);
     this._renderMixerVisibility(state);
+    this._renderRoomsList(false);
+  }
+
+  // -------------------------------------------------------------------------
+  // Serverless Jam Hibernation (Saved Rooms, #81)
+  // -------------------------------------------------------------------------
+
+  private _getActiveRoom(): SavedJamRoom | null {
+    const id = this.roomStore.getActiveRoomId();
+    return id ? this.roomStore.getRoom(id) : null;
+  }
+
+  private _showRoomNotice(message: string | null): void {
+    if (!this._roomNoticeBox) return;
+    if (!message) {
+      this._roomNoticeBox.hidden = true;
+      this._roomNoticeBox.textContent = '';
+    } else {
+      this._roomNoticeBox.hidden = false;
+      this._roomNoticeBox.textContent = message;
+    }
+  }
+
+  setRoomNameInput(name: string): void {
+    if (this._roomNameInput) {
+      this._roomNameInput.value = name;
+    }
+  }
+
+  hibernateCurrentRoom(
+    nameOverride?: string,
+    updateExistingId: string | null = null,
+  ): SavedJamRoom {
+    const state = this.controller.getState();
+    const existing = updateExistingId ? this.roomStore.getRoom(updateExistingId) : null;
+    const nowIso = new Date().toISOString();
+    const rawName = nameOverride ?? this._roomNameInput?.value ?? existing?.name ?? '';
+    const dateLabel = nowIso.slice(0, 10);
+    const name = sanitizeRoomText(rawName, 64, `${this._defaultDisplayName} Jam ${dateLabel}`);
+
+    const snapshot = this._callbacks.captureAppSnapshot?.() ?? {
+      appType: this._appType,
+      bpm: this._callbacks.getCurrentBpm?.() ?? 120,
+      swingPct: 0,
+      state: {},
+    };
+
+    const role: 'host' | 'guest' =
+      state.role === 'host'
+        ? 'host'
+        : state.role === 'guest'
+          ? 'guest'
+          : (existing?.role ?? 'host');
+
+    const peers = mergeSavedPeers(
+      existing?.peers ?? [],
+      state.peers,
+      state.assignedPeerId,
+      state.audioRouting.enabled ? (state.audioRouting.mixerPeerId ?? null) : null,
+      nowIso,
+    );
+
+    const mixer = this.controller.isLocalMixer
+      ? mergeSavedMixerState(
+          existing?.mixer,
+          this.mixer.getMasterState(),
+          this.mixer.getChannelStates(),
+          state.peers,
+        )
+      : (existing?.mixer ?? createEmptyMixerState());
+
+    const appSnapshots: Record<string, SavedAppSnapshot> = {
+      ...(existing?.appSnapshots ?? {}),
+      [this._appType]: snapshot,
+    };
+
+    const room: SavedJamRoom = {
+      id: existing?.id ?? createRoomId(),
+      name,
+      createdAt: existing?.createdAt ?? nowIso,
+      updatedAt: nowIso,
+      role,
+      localDisplayName: this.getDisplayName(),
+      localClientId: getOrCreateLocalClientId(),
+      appType: this._appType,
+      bpm: snapshot.bpm,
+      audioLatencyCompMs: clampAudioLatencyCompMs(state.audioLatencyCompMs),
+      mixerAssignedToLocal:
+        state.role !== 'idle'
+          ? this.controller.isLocalMixer
+          : (existing?.mixerAssignedToLocal ?? false),
+      peers,
+      mixer,
+      appSnapshots,
+    };
+
+    const saved = this.roomStore.saveRoom(room);
+    this.roomStore.setActiveRoomId(saved.id);
+    if (this._roomNameInput) this._roomNameInput.value = saved.name;
+    this._renderRoomsList(true);
+    return saved;
+  }
+
+  async loadRoomState(roomId: string): Promise<SavedJamRoom | null> {
+    const room = this.roomStore.getRoom(roomId);
+    if (!room) {
+      this.showError('Saved room not found.');
+      return null;
+    }
+
+    this.roomStore.setActiveRoomId(room.id);
+    this._hydratedPeerIds.clear();
+    this._appliedMixerMasterRoomId = null;
+
+    if (this._displayNameInput && room.localDisplayName) {
+      this._displayNameInput.value = room.localDisplayName;
+      this._callbacks.onDisplayNameChanged(room.localDisplayName);
+    }
+    if (this._roomNameInput) {
+      this._roomNameInput.value = room.name;
+    }
+
+    this._callbacks.onLatencyCompChanged(clampAudioLatencyCompMs(room.audioLatencyCompMs));
+
+    const snapshot = room.appSnapshots[this._appType];
+    if (snapshot && this._callbacks.restoreAppSnapshot) {
+      await this._callbacks.restoreAppSnapshot(snapshot);
+    }
+
+    if (this.controller.isLocalMixer) {
+      this._applySavedMixerMasterAndLocal(room);
+      this._rebuildMixerStrips(true);
+    }
+
+    this._renderRoomsList(true);
+    this._showRoomNotice(`Loaded room "${room.name}"${snapshot ? '' : ' (settings & peers only)'}.`);
+    return room;
+  }
+
+  async reopenRoom(roomId: string): Promise<SavedJamRoom | null> {
+    this.showError(null);
+    const room = await this.loadRoomState(roomId);
+    if (!room) return null;
+
+    const state = this.controller.getState();
+    if (state.role === 'idle') {
+      if (room.role === 'host') {
+        this._pendingReopenAssignLocalMixer = room.mixerAssignedToLocal;
+        await this._callbacks.onStartHost(this.getDisplayName());
+      } else {
+        this._pendingReopenAssignLocalMixer = false;
+        await this._callbacks.onStartGuest(this.getDisplayName());
+      }
+      this._showRoomNotice(
+        room.role === 'host'
+          ? `Reopened "${room.name}" as Host. Share the fresh JC1 invite — returning peers restore automatically.`
+          : `Reopened "${room.name}" as Guest. Scan or paste the Host's fresh JC1 invite.`,
+      );
+    }
+    return room;
+  }
+
+  exportSelectedRooms(): number {
+    const ids = Array.from(this._selectedRoomIds);
+    if (ids.length === 0) {
+      this.showError('Select at least one room to export.');
+      return 0;
+    }
+    return this._downloadExportBundle(ids);
+  }
+
+  exportAllRooms(): number {
+    const all = this.roomStore.listRooms();
+    if (all.length === 0) {
+      this.showError('No saved rooms to export.');
+      return 0;
+    }
+    return this._downloadExportBundle(undefined);
+  }
+
+  private _downloadExportBundle(roomIds?: ReadonlyArray<string>): number {
+    const bundle = this.roomStore.exportRooms(roomIds);
+    if (bundle.rooms.length === 0) {
+      this.showError('No matching rooms to export.');
+      return 0;
+    }
+    const json = JSON.stringify(bundle, null, 2);
+    const filename = buildRoomsExportFilename(bundle.rooms);
+    if (
+      this._doc &&
+      typeof Blob !== 'undefined' &&
+      typeof URL !== 'undefined' &&
+      typeof URL.createObjectURL === 'function'
+    ) {
+      const blob = new Blob([json], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = this._doc.createElement('a');
+      a.href = url;
+      a.download = filename;
+      a.click();
+      setTimeout(() => {
+        try {
+          URL.revokeObjectURL(url);
+        } catch {
+          // Ignore revoke errors.
+        }
+      }, 1000);
+    }
+    return bundle.rooms.length;
+  }
+
+  importRoomsFromText(jsonText: string): number {
+    this.showError(null);
+    try {
+      const result = this.roomStore.importBundleJson(jsonText);
+      const parts = [
+        `Imported ${result.imported.length} ${result.imported.length === 1 ? 'room' : 'rooms'}`,
+        `(${result.created} new, ${result.updated} updated${result.skipped > 0 ? `, ${result.skipped} skipped` : ''}).`,
+      ];
+      this._showRoomNotice(parts.join(' '));
+      this._renderRoomsList(true);
+      return result.imported.length;
+    } catch (err) {
+      this.showError(String(err));
+      return 0;
+    }
+  }
+
+  private _hydrateReturningPeers(state: ModalViewState): void {
+    if (state.role === 'idle') {
+      this._hydratedPeerIds.clear();
+      this._pendingReopenAssignLocalMixer = false;
+      return;
+    }
+
+    if (
+      state.role === 'host' &&
+      state.connected &&
+      this._pendingReopenAssignLocalMixer &&
+      state.assignedPeerId !== null
+    ) {
+      this._pendingReopenAssignLocalMixer = false;
+      if (state.audioRouting.mixerPeerId !== state.assignedPeerId) {
+        this._callbacks.onAssignMixer(state.assignedPeerId);
+      }
+    }
+
+    const activePeerIds = new Set(state.peers.map((p) => p.peerId));
+    for (const id of Array.from(this._hydratedPeerIds)) {
+      if (!activePeerIds.has(id)) {
+        this._hydratedPeerIds.delete(id);
+      }
+    }
+
+    if (state.role !== 'host') return;
+    const activeRoom = this._getActiveRoom();
+    if (!activeRoom) return;
+
+    for (const peer of state.peers) {
+      if (peer.peerId === state.assignedPeerId) continue;
+      if (this._hydratedPeerIds.has(peer.peerId)) continue;
+      this._hydratedPeerIds.add(peer.peerId);
+
+      const saved = findSavedPeer(activeRoom, peer);
+      if (!saved) continue;
+
+      if (peer.permissions !== saved.permissions) {
+        this.controller.setPeerPermissions(peer.peerId, saved.permissions);
+      }
+      if (saved.isMixer && state.audioRouting.mixerPeerId !== peer.peerId) {
+        this._callbacks.onAssignMixer(peer.peerId);
+      }
+    }
+  }
+
+  private _applySavedMixerMasterAndLocal(room: SavedJamRoom): void {
+    this.mixer.setMasterFader(room.mixer.masterFaderNorm);
+    this.mixer.setMasterMute(room.mixer.masterMuted);
+    if (this._mixerMasterFader) {
+      this._mixerMasterFader.value = String(room.mixer.masterFaderNorm);
+    }
+    this._mixerMasterMuteBtn?.classList.toggle('active-mute', room.mixer.masterMuted);
+    if (this._mixerMasterDb) {
+      this._mixerMasterDb.textContent = this.mixer.getMasterState().dbText;
+    }
+    if (room.mixer.localChannel) {
+      this.mixer.setChannelFader('local', room.mixer.localChannel.faderNorm);
+      this.mixer.setChannelDelayMs('local', room.mixer.localChannel.delayMs);
+      this.mixer.setChannelMute('local', room.mixer.localChannel.muted);
+      this.mixer.setChannelSolo('local', room.mixer.localChannel.solo);
+    }
+    this._appliedMixerMasterRoomId = room.id;
+  }
+
+  private _renderRoomsList(force: boolean): void {
+    if (!this._roomsListEl || !this._doc) return;
+    const rooms = this.roomStore.listRooms();
+    const activeId = this.roomStore.getActiveRoomId();
+
+    const validIds = new Set(rooms.map((r) => r.id));
+    for (const id of Array.from(this._selectedRoomIds)) {
+      if (!validIds.has(id)) this._selectedRoomIds.delete(id);
+    }
+
+    const signature =
+      `${activeId ?? ''}|${this._editingRoomId ?? ''}|` +
+      `${Array.from(this._selectedRoomIds).sort().join(',')}|` +
+      rooms.map((r) => `${r.id}:${r.name}:${r.updatedAt}:${r.bpm}:${r.peers.length}`).join(';');
+    if (!force && signature === this._lastRoomsSignature) return;
+    this._lastRoomsSignature = signature;
+
+    const activeRoom = activeId ? rooms.find((r) => r.id === activeId) : undefined;
+    if (this._activeRoomBadge) {
+      this._activeRoomBadge.hidden = !activeRoom;
+      this._activeRoomBadge.textContent = activeRoom ? `Active: ${activeRoom.name}` : 'None';
+    }
+    if (this._updateRoomBtn) {
+      this._updateRoomBtn.hidden = !activeRoom;
+    }
+    if (this._exportSelectedBtn) {
+      this._exportSelectedBtn.disabled = this._selectedRoomIds.size === 0;
+    }
+    if (this._exportAllBtn) {
+      this._exportAllBtn.disabled = rooms.length === 0;
+    }
+    if (this._roomsSelectAll) {
+      this._roomsSelectAll.disabled = rooms.length === 0;
+      this._roomsSelectAll.checked =
+        rooms.length > 0 && rooms.every((r) => this._selectedRoomIds.has(r.id));
+    }
+
+    const doc = this._doc;
+    if (rooms.length === 0) {
+      const empty = doc.createElement('div');
+      empty.className = 'jc-rooms-empty';
+      empty.textContent = 'No hibernated rooms yet. Save your current jam to pick up later or export.';
+      this._roomsListEl.replaceChildren(empty);
+      return;
+    }
+
+    const rows: HTMLElement[] = [];
+    for (const room of rooms) {
+      const isActive = room.id === activeId;
+      const row = doc.createElement('div');
+      row.className = isActive ? 'jc-room-row active' : 'jc-room-row';
+      row.dataset.jcRoomRow = room.id;
+
+      if (this._editingRoomId === room.id) {
+        const renameRow = doc.createElement('div');
+        renameRow.className = 'jc-room-rename-row';
+        const input = doc.createElement('input');
+        input.type = 'text';
+        input.className = 'jc-input';
+        input.maxLength = 64;
+        input.value = room.name;
+        input.dataset.jcRoomRenameInput = room.id;
+        const saveBtn = doc.createElement('button');
+        saveBtn.type = 'button';
+        saveBtn.className = 'jc-btn jc-btn-primary';
+        saveBtn.textContent = 'Save';
+        saveBtn.addEventListener('click', () => {
+          const updated = this.roomStore.renameRoom(room.id, input.value);
+          this._editingRoomId = null;
+          if (updated) {
+            this._showRoomNotice(`Renamed room to "${updated.name}".`);
+          }
+          this._renderRoomsList(true);
+        });
+        const cancelBtn = doc.createElement('button');
+        cancelBtn.type = 'button';
+        cancelBtn.className = 'jc-btn jc-btn-secondary';
+        cancelBtn.textContent = 'Cancel';
+        cancelBtn.addEventListener('click', () => {
+          this._editingRoomId = null;
+          this._renderRoomsList(true);
+        });
+        renameRow.append(input, saveBtn, cancelBtn);
+        row.appendChild(renameRow);
+        rows.push(row);
+        continue;
+      }
+
+      const main = doc.createElement('div');
+      main.className = 'jc-room-main';
+
+      const cb = doc.createElement('input');
+      cb.type = 'checkbox';
+      cb.checked = this._selectedRoomIds.has(room.id);
+      cb.dataset.jcRoomSelect = room.id;
+      cb.setAttribute('aria-label', `Select ${room.name}`);
+      cb.addEventListener('change', () => {
+        if (cb.checked) this._selectedRoomIds.add(room.id);
+        else this._selectedRoomIds.delete(room.id);
+        this._renderRoomsList(true);
+      });
+
+      const info = doc.createElement('div');
+      info.className = 'jc-room-info';
+
+      const titleRow = doc.createElement('div');
+      titleRow.className = 'jc-room-title-row';
+      const nameEl = doc.createElement('span');
+      nameEl.className = 'jc-room-name';
+      nameEl.textContent = room.name;
+      const roleBadge = doc.createElement('span');
+      roleBadge.className = room.role === 'host' ? 'jc-badge jc-badge-ok' : 'jc-badge';
+      roleBadge.textContent = room.role.toUpperCase();
+      titleRow.append(nameEl, roleBadge);
+      if (isActive) {
+        const activeTag = doc.createElement('span');
+        activeTag.className = 'jc-badge jc-badge-mixer';
+        activeTag.textContent = 'Active';
+        titleRow.appendChild(activeTag);
+      }
+
+      const apps = Object.keys(room.appSnapshots);
+      const appsText = apps.length > 0 ? apps.join(', ') : room.appType;
+      const peerText = `${room.peers.length} ${room.peers.length === 1 ? 'peer' : 'peers'}`;
+      const metaEl = doc.createElement('div');
+      metaEl.className = 'jc-room-meta';
+      metaEl.textContent = `${room.bpm} BPM · ${appsText} · ${peerText} · ${room.updatedAt.slice(0, 10)}`;
+
+      info.append(titleRow, metaEl);
+      main.append(cb, info);
+
+      const actions = doc.createElement('div');
+      actions.className = 'jc-room-actions';
+
+      const reopenBtn = doc.createElement('button');
+      reopenBtn.type = 'button';
+      reopenBtn.className = 'jc-btn jc-btn-primary';
+      reopenBtn.textContent = 'Reopen';
+      reopenBtn.dataset.jcRoomReopen = room.id;
+      reopenBtn.addEventListener('click', () => void this.reopenRoom(room.id));
+
+      const loadBtn = doc.createElement('button');
+      loadBtn.type = 'button';
+      loadBtn.className = 'jc-btn jc-btn-secondary';
+      loadBtn.textContent = 'Load';
+      loadBtn.dataset.jcRoomLoad = room.id;
+      loadBtn.addEventListener('click', () => {
+        this.showError(null);
+        void this.loadRoomState(room.id);
+      });
+
+      const renameBtn = doc.createElement('button');
+      renameBtn.type = 'button';
+      renameBtn.className = 'jc-btn jc-btn-secondary';
+      renameBtn.textContent = 'Rename';
+      renameBtn.dataset.jcRoomRename = room.id;
+      renameBtn.addEventListener('click', () => {
+        this._editingRoomId = room.id;
+        this._renderRoomsList(true);
+      });
+
+      const deleteBtn = doc.createElement('button');
+      deleteBtn.type = 'button';
+      deleteBtn.className = 'jc-btn jc-btn-danger';
+      deleteBtn.textContent = 'Delete';
+      deleteBtn.dataset.jcRoomDelete = room.id;
+      deleteBtn.addEventListener('click', () => {
+        this.roomStore.deleteRoom(room.id);
+        this._selectedRoomIds.delete(room.id);
+        if (this._editingRoomId === room.id) this._editingRoomId = null;
+        this._showRoomNotice(`Deleted room "${room.name}".`);
+        this._renderRoomsList(true);
+      });
+
+      actions.append(reopenBtn, loadBtn, renameBtn, deleteBtn);
+      row.append(main, actions);
+      rows.push(row);
+    }
+
+    this._roomsListEl.replaceChildren(...rows);
   }
 
   private _renderParamControls(state: ModalViewState): void {
     if (!this._paramSection || !this._paramList) return;
+    const doc = this._doc ?? document;
     const pc = state.paramControl;
     const total =
       pc.incomingRequests.length +
@@ -648,20 +1314,20 @@ export class JamTabController {
     };
 
     for (const requesterId of pc.incomingRequests) {
-      const row = document.createElement('div');
+      const row = doc.createElement('div');
       row.className = 'jc-param-row';
-      const txt = document.createElement('span');
+      const txt = doc.createElement('span');
       txt.textContent = `${peerLabel(requesterId)} wants to control your parameters`;
-      const actions = document.createElement('div');
+      const actions = doc.createElement('div');
       actions.className = 'jc-peer-actions';
-      const accept = document.createElement('button');
+      const accept = doc.createElement('button');
       accept.type = 'button';
       accept.className = 'jc-btn jc-btn-primary';
       accept.textContent = 'Accept';
       accept.addEventListener('click', () =>
         this._callbacks.onRespondParamControl(requesterId, true),
       );
-      const decline = document.createElement('button');
+      const decline = doc.createElement('button');
       decline.type = 'button';
       decline.className = 'jc-btn jc-btn-danger';
       decline.textContent = 'Decline';
@@ -674,11 +1340,11 @@ export class JamTabController {
     }
 
     for (const targetId of pc.outgoingPending) {
-      const row = document.createElement('div');
+      const row = doc.createElement('div');
       row.className = 'jc-param-row';
-      const txt = document.createElement('span');
+      const txt = doc.createElement('span');
       txt.textContent = `Awaiting approval from ${peerLabel(targetId)}...`;
-      const cancel = document.createElement('button');
+      const cancel = doc.createElement('button');
       cancel.type = 'button';
       cancel.className = 'jc-btn jc-btn-secondary';
       cancel.textContent = 'Cancel';
@@ -688,11 +1354,11 @@ export class JamTabController {
     }
 
     for (const requesterId of pc.activeGrantsAsTarget) {
-      const row = document.createElement('div');
+      const row = doc.createElement('div');
       row.className = 'jc-param-row';
-      const txt = document.createElement('span');
+      const txt = doc.createElement('span');
       txt.textContent = `${peerLabel(requesterId)} can control your parameters`;
-      const revoke = document.createElement('button');
+      const revoke = doc.createElement('button');
       revoke.type = 'button';
       revoke.className = 'jc-btn jc-btn-danger';
       revoke.textContent = 'Revoke';
@@ -702,11 +1368,11 @@ export class JamTabController {
     }
 
     for (const targetId of pc.activeGrantsAsRequester) {
-      const row = document.createElement('div');
+      const row = doc.createElement('div');
       row.className = 'jc-param-row';
-      const txt = document.createElement('span');
+      const txt = doc.createElement('span');
       txt.textContent = `Controlling ${peerLabel(targetId)}`;
-      const release = document.createElement('button');
+      const release = doc.createElement('button');
       release.type = 'button';
       release.className = 'jc-btn jc-btn-secondary';
       release.textContent = 'Release';
@@ -729,8 +1395,9 @@ export class JamTabController {
     this._rosterSection.hidden = false;
     this._peerCountBadge.textContent = `${state.peers.length} ${state.peers.length === 1 ? 'peer' : 'peers'}`;
 
+    const doc = this._doc ?? document;
     renderPeerRosterSafe(
-      document,
+      doc,
       this._rosterContainer,
       state.peers,
       state.role === 'host',
@@ -744,14 +1411,14 @@ export class JamTabController {
     );
 
     // Append Request/Revoke Control buttons for same-app remote peers
-    const peerRows = this._rosterContainer.querySelectorAll<HTMLElement>('.jc-peer-row');
+    const peerRows = this._rosterContainer.querySelectorAll?.<HTMLElement>('.jc-peer-row') ?? [];
     state.peers.forEach((peer: PeerInfo, idx: number) => {
       if (peer.peerId === state.assignedPeerId || peer.appType !== this._appType) return;
       const row = peerRows[idx];
-      const actions = row?.querySelector('.jc-peer-actions');
+      const actions = row?.querySelector?.('.jc-peer-actions');
       if (!actions) return;
 
-      const btn = document.createElement('button');
+      const btn = doc.createElement('button');
       btn.type = 'button';
       const isGranted = state.paramControl.activeGrantsAsRequester.includes(peer.peerId);
       const isPending = state.paramControl.outgoingPending.includes(peer.peerId);
@@ -780,6 +1447,10 @@ export class JamTabController {
     if (!this._localMixerAttached) {
       this.mixer.setLocalSource(src.sourceNode, { label: src.label });
       this._localMixerAttached = true;
+    }
+    const activeRoom = this._getActiveRoom();
+    if (activeRoom && this._appliedMixerMasterRoomId !== activeRoom.id) {
+      this._applySavedMixerMasterAndLocal(activeRoom);
     }
   }
 
