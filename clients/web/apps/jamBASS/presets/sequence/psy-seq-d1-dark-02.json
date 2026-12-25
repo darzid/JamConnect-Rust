@@ -1,0 +1,106 @@
+{
+  "type": "psy-bass-sequence",
+  "version": 1,
+  "name": "D1 Dark 02",
+  "bpm": 148,
+  "rootKey": "D",
+  "octave": 1,
+  "steps": [
+    {
+      "active": false,
+      "accent": false,
+      "semitone": 0,
+      "gate": 0.68
+    },
+    {
+      "active": false,
+      "accent": false,
+      "semitone": 0,
+      "gate": 0.68
+    },
+    {
+      "active": true,
+      "accent": true,
+      "semitone": 0,
+      "gate": 0.3
+    },
+    {
+      "active": true,
+      "accent": false,
+      "semitone": 0,
+      "gate": 0.35
+    },
+    {
+      "active": false,
+      "accent": false,
+      "semitone": 0,
+      "gate": 0.68
+    },
+    {
+      "active": false,
+      "accent": false,
+      "semitone": 0,
+      "gate": 0.68
+    },
+    {
+      "active": true,
+      "accent": true,
+      "semitone": 3,
+      "gate": 1
+    },
+    {
+      "active": true,
+      "accent": false,
+      "semitone": 2,
+      "gate": 1
+    },
+    {
+      "active": false,
+      "accent": false,
+      "semitone": 0,
+      "gate": 0.68
+    },
+    {
+      "active": false,
+      "accent": false,
+      "semitone": 0,
+      "gate": 0.68
+    },
+    {
+      "active": true,
+      "accent": true,
+      "semitone": 0,
+      "gate": 0.35
+    },
+    {
+      "active": true,
+      "accent": false,
+      "semitone": 9,
+      "gate": 0.35
+    },
+    {
+      "active": false,
+      "accent": false,
+      "semitone": 0,
+      "gate": 0.68
+    },
+    {
+      "active": false,
+      "accent": false,
+      "semitone": 0,
+      "gate": 0.68
+    },
+    {
+      "active": true,
+      "accent": true,
+      "semitone": 3,
+      "gate": 0.7
+    },
+    {
+      "active": true,
+      "accent": false,
+      "semitone": 0,
+      "gate": 0.35
+    }
+  ]
+}
