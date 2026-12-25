@@ -20,6 +20,7 @@ export {
   type JamConnectorWasmModule,
   type MidiEvent,
   type PeerInfo,
+  type PeerProfileUpdate,
   type QrFrameDecoder,
   type QuantizeGrid,
   type RemoteAudioEvent,

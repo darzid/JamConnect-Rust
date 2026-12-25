@@ -4,7 +4,7 @@
 use crate::clock::{ScheduledMidiEvent, SyncQuality};
 use crate::protocol::{
     AudioRoutingState, AudioSignal, AudioSignalKind, MidiCC, MidiNote, PatternChange, PeerId,
-    PeerInfo, Permissions, ProtocolError, QuantizeGrid, TransportState,
+    PeerInfo, PeerProfileUpdate, Permissions, ProtocolError, QuantizeGrid, TransportState,
 };
 use core::future::Future;
 
@@ -47,6 +47,8 @@ pub enum LocalCommand {
     SendMidiCC(MidiCC),
     /// Send a schema-tagged pattern payload to `target`.
     SendPattern(PatternChange),
+    /// Update this peer's display name, app type, supported CC manifest, and pattern schema live.
+    UpdatePeerProfile(PeerProfileUpdate),
     /// Set local audio latency compensation (clamped to `-200 ms..=+200 ms`).
     SetAudioLatencyComp { comp_us: i64 },
     /// Host-only: enable/disable on-demand `jam-audio` streaming and designate the Mixer peer.

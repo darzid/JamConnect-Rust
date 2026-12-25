@@ -45,6 +45,8 @@ let lastTriggeredTotalStep = -1;
 let activeStepIndex = -1;
 let qrStream = null;
 let qrScanRaf = null;
+let displayNameDebounceTimer = null;
+let lastSentProfileSignature = null;
 
 // DOM elements
 const $ = (id) => document.getElementById(id);
@@ -250,6 +252,59 @@ function peerLabelById(peerId) {
     return $('display-name-input').value.trim() || 'Host';
   }
   return `Peer #${peerId}`;
+}
+
+function buildLocalProfilePayload() {
+  const profile = currentProfile();
+  const rawName = $('display-name-input')?.value ?? '';
+  return {
+    displayName: rawName.trim(),
+    appType: profile.appType,
+    supportedCc: profile.supportedCc ?? [],
+    patternSchema: profile.patternSchema ?? null,
+  };
+}
+
+function clearDisplayNameDebounce() {
+  if (displayNameDebounceTimer !== null) {
+    clearTimeout(displayNameDebounceTimer);
+    displayNameDebounceTimer = null;
+  }
+}
+
+function syncLocalProfileToSession(force = false) {
+  if (!connector || role === 'idle') {
+    return;
+  }
+  if (typeof connector.updatePeerProfile !== 'function') {
+    return;
+  }
+  const payload = buildLocalProfilePayload();
+  const signature = JSON.stringify(payload);
+  if (!force && signature === lastSentProfileSignature) {
+    return;
+  }
+  try {
+    connector.updatePeerProfile(payload);
+    lastSentProfileSignature = signature;
+  } catch (err) {
+    showError(String(err));
+  }
+}
+
+function refreshStatusTextFromRoster() {
+  if (!connector || assignedPeerId === null) {
+    return;
+  }
+  const self = peers.find((p) => p.peerId === assignedPeerId);
+  if (!self) {
+    return;
+  }
+  if (role === 'host') {
+    statusText.textContent = `Hosting as "${self.displayName}" (${self.appType})`;
+  } else if (role === 'guest') {
+    statusText.textContent = `Connected as Guest #${assignedPeerId} — "${self.displayName}" (${self.appType})`;
+  }
 }
 
 function renderHostAudioControls() {
@@ -475,7 +530,8 @@ function syncMixerRoleAndSources() {
     mixerEngine.adoptAudioContext(synth.ensureContext());
     if (currentProfile().mode === 'instrument') {
       const bus = synth.getLocalMonitorBus();
-      const localName = `${$('display-name-input').value.trim() || 'Self'} (You)`;
+      const selfPeer = peers.find((p) => p.peerId === assignedPeerId);
+      const localName = `${selfPeer?.displayName || $('display-name-input').value.trim() || 'Jammer'} (You)`;
       mixerEngine.setLocalSource(bus, {
         peerId: assignedPeerId,
         label: localName,
@@ -1007,6 +1063,8 @@ function handleAppEvent(event) {
       appendLog(`Peer #${event.peerId} left (${event.reason.type})`);
       break;
     case 'hostDisconnected':
+      clearDisplayNameDebounce();
+      lastSentProfileSignature = null;
       assignedPeerId = null;
       localPermissions = DEMO_PERMISSIONS.NONE;
       audioRouting = { enabled: false, mixerPeerId: null };
@@ -1033,6 +1091,7 @@ function handleAppEvent(event) {
     case 'rosterUpdated':
       peers = event.peers;
       remoteController.updateRoster(peers, assignedPeerId);
+      refreshStatusTextFromRoster();
       renderHostAudioControls();
       renderRoster();
       renderRemoteControllerPanel();
@@ -1188,6 +1247,8 @@ function handleRemoteAudioEvent(event) {
 
 function disconnectSession() {
   stopQrScanner();
+  clearDisplayNameDebounce();
+  lastSentProfileSignature = null;
   synth.setStreamingActive(false);
   synth.setRoutedThroughMixer(false);
   mixerEngine.destroy();
@@ -1272,6 +1333,7 @@ function startHost() {
       },
     ];
     remoteController.updateRoster(peers, assignedPeerId);
+    lastSentProfileSignature = JSON.stringify(buildLocalProfilePayload());
     statusDot.className = 'status-dot online';
     statusText.textContent = `Hosting as "${displayName}" (${profile.appType})`;
     syncBadge.textContent = 'Clock Authority';
@@ -1310,6 +1372,7 @@ function startGuest() {
     connector.setEventCallback(handleAppEvent);
     connector.setRemoteAudioCallback?.(handleRemoteAudioEvent);
     role = 'guest';
+    lastSentProfileSignature = JSON.stringify(buildLocalProfilePayload());
     statusDot.className = 'status-dot pending';
     statusText.textContent = `Guest "${displayName}" ready — paste or scan Host JC1: invite`;
     syncBadge.textContent = 'Sync: waiting';
@@ -1401,6 +1464,24 @@ function clockLoop(nowMs) {
 }
 
 // Bind UI events
+const displayNameInput = $('display-name-input');
+if (displayNameInput) {
+  displayNameInput.addEventListener('input', () => {
+    clearDisplayNameDebounce();
+    if (!connector || role === 'idle') {
+      return;
+    }
+    displayNameDebounceTimer = setTimeout(() => {
+      displayNameDebounceTimer = null;
+      syncLocalProfileToSession();
+    }, 200);
+  });
+  displayNameInput.addEventListener('change', () => {
+    clearDisplayNameDebounce();
+    syncLocalProfileToSession();
+  });
+}
+
 $('app-profile-select').addEventListener('change', (ev) => {
   appProfileKey = ev.target.value;
   const profile = currentProfile();
@@ -1428,9 +1509,8 @@ $('app-profile-select').addEventListener('change', (ev) => {
   void syncOutboundAudioStream();
   updateControlsUI();
   if (connector) {
-    appendLog(
-      `Switched local mode to ${profile.label} (${profile.appType}). Restart Host/Guest to advertise the new appType in PeerHello.`,
-    );
+    syncLocalProfileToSession();
+    appendLog(`Switched mode to ${profile.label} (${profile.appType}) and updated session profile.`);
   }
 });
 

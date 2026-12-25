@@ -22,6 +22,7 @@ import {
   type AudioRoutingState,
   type JamConnectorLike,
   type PeerInfo,
+  type PeerProfileUpdate,
   type RemoteAudioEvent,
 } from '../src/index.ts';
 
@@ -134,6 +135,9 @@ class MockConnector implements JamConnectorLike {
   }
   sendPattern(...args: unknown[]) {
     this.calls.push({ method: 'sendPattern', args });
+  }
+  updatePeerProfile(profile: PeerProfileUpdate) {
+    this.calls.push({ method: 'updatePeerProfile', args: [profile] });
   }
   setPeerPermissions(peerId: number, permissionsBits: number) {
     this.calls.push({ method: 'setPeerPermissions', args: [peerId, permissionsBits] });
@@ -897,4 +901,195 @@ test('renderPeerRosterSafe renders CAN_STREAM_AUDIO, MIXER badge, and Host Assig
   assert.equal(h2.container.children[0].textContent.includes('MIXER'), false);
   assert.ok(h2.container.children[1].textContent.includes('MIXER'));
   assert.ok(h2.container.children[1].textContent.includes('YOU'));
+});
+
+test('JamConnectController.updatePeerProfile forwards updates for Host and Guest and refreshes roster state', () => {
+  const hostCtrl = new JamConnectController();
+  const hostMock = new MockConnector();
+  hostCtrl.attachConnector('host', hostMock);
+
+  const hostProfile: PeerProfileUpdate = {
+    displayName: 'SynthHost',
+    appType: 'jam-fm',
+    supportedCc: [
+      { cc: 74, name: 'FM Index', min: 0, max: 127, is_14bit: false },
+      { cc: 76, name: 'Mod Detune', min: 0, max: 16383, is_14bit: true },
+    ],
+    patternSchema: 'jam-fm.pattern.v1',
+  };
+  hostCtrl.updatePeerProfile(hostProfile);
+  assert.deepEqual(hostMock.calls.at(-1), {
+    method: 'updatePeerProfile',
+    args: [hostProfile],
+  });
+
+  const guestCtrl = new JamConnectController();
+  const guestMock = new MockConnector();
+  guestCtrl.attachConnector('guest', guestMock);
+
+  const guestProfile: PeerProfileUpdate = {
+    displayName: 'AcidGuest',
+    appType: 'jam303',
+    supportedCc: [{ cc: 74, name: 'Cutoff', min: 0, max: 127, is_14bit: false }],
+    patternSchema: 'jam303.pattern.v1',
+  };
+  guestCtrl.updatePeerProfile(guestProfile);
+  assert.deepEqual(guestMock.calls.at(-1), {
+    method: 'updatePeerProfile',
+    args: [guestProfile],
+  });
+
+  guestMock.emit({
+    type: 'rosterUpdated',
+    peers: [
+      {
+        peerId: 0,
+        displayName: 'SynthHost',
+        appType: 'jam-fm',
+        permissions: Permissions.ALL,
+        rttUs: 0,
+        patternSchema: 'jam-fm.pattern.v1',
+        supportedCc: hostProfile.supportedCc ?? [],
+      },
+      {
+        peerId: 1,
+        displayName: 'AcidGuest',
+        appType: 'jam303',
+        permissions: Permissions.DEFAULT_GUEST,
+        rttUs: 6_000,
+        patternSchema: 'jam303.pattern.v1',
+        supportedCc: guestProfile.supportedCc ?? [],
+      },
+    ],
+  });
+
+  const state = guestCtrl.getState();
+  assert.equal(state.peers[0].displayName, 'SynthHost');
+  assert.equal(state.peers[0].appType, 'jam-fm');
+  assert.equal(state.peers[0].supportedCc.length, 2);
+  assert.equal(state.peers[0].supportedCc[1].is_14bit, true);
+  assert.equal(state.peers[1].displayName, 'AcidGuest');
+  assert.equal(state.peers[1].patternSchema, 'jam303.pattern.v1');
+
+  // Switch Guest to controller with cleared manifest and confirm old CCs disappear.
+  const ctrlProfile: PeerProfileUpdate = {
+    displayName: 'Jammer',
+    appType: 'controller',
+    supportedCc: [],
+    patternSchema: null,
+  };
+  guestCtrl.updatePeerProfile(ctrlProfile);
+  guestMock.emit({
+    type: 'rosterUpdated',
+    peers: [
+      state.peers[0],
+      {
+        ...state.peers[1],
+        displayName: 'Jammer',
+        appType: 'controller',
+        supportedCc: [],
+        patternSchema: null,
+      },
+    ],
+  });
+  assert.equal(guestCtrl.getState().peers[1].supportedCc.length, 0);
+  assert.equal(guestCtrl.getState().peers[1].patternSchema, null);
+});
+
+test('JamConnectController.updatePeerProfile is a safe no-op when connector omits it', () => {
+  const ctrl = new JamConnectController();
+  const base = new MockConnector();
+  const minimal = base as JamConnectorLike;
+  minimal.updatePeerProfile = undefined;
+  ctrl.attachConnector('guest', minimal);
+
+  ctrl.updatePeerProfile({
+    displayName: 'NoOp',
+    appType: 'jam303',
+    supportedCc: [],
+    patternSchema: null,
+  });
+  assert.equal(base.calls.length, 0);
+});
+
+test('JamConnectController.updatePeerProfile is ignored while role is idle (before attach and after disconnect)', () => {
+  const ctrl = new JamConnectController();
+  const profile: PeerProfileUpdate = {
+    displayName: 'IdleEdit',
+    appType: 'jam909',
+    supportedCc: [],
+    patternSchema: null,
+  };
+  ctrl.updatePeerProfile(profile);
+
+  const mock = new MockConnector();
+  ctrl.attachConnector('guest', mock);
+  ctrl.disconnect();
+  assert.equal(ctrl.getState().role, 'idle');
+
+  const callsBefore = mock.calls.length;
+  ctrl.updatePeerProfile(profile);
+  assert.equal(mock.calls.length, callsBefore);
+});
+
+test('renderPeerRosterSafe handles live-updated hostile displayName, appType, and CC names as plain text', () => {
+  class FakeNode {
+    tagName: string;
+    className = '';
+    type = '';
+    checked = false;
+    children: FakeNode[] = [];
+    htmlWrites: string[] = [];
+    private _text = '';
+    constructor(tag: string) {
+      this.tagName = tag.toUpperCase();
+    }
+    get textContent(): string {
+      return this._text + this.children.map((c) => c.textContent).join('');
+    }
+    set textContent(v: string) {
+      this._text = String(v);
+      this.children = [];
+    }
+    set innerHTML(v: string) {
+      this.htmlWrites.push(v);
+    }
+    appendChild(child: FakeNode): FakeNode {
+      this.children.push(child);
+      return child;
+    }
+    replaceChildren(...nodes: unknown[]): void {
+      this._text = '';
+      this.children = nodes as FakeNode[];
+    }
+    addEventListener(): void {}
+  }
+
+  const created: FakeNode[] = [];
+  const doc = {
+    createElement(tag: string) {
+      const node = new FakeNode(tag);
+      created.push(node);
+      return node as unknown as HTMLElement;
+    },
+  };
+  const container = new FakeNode('div');
+  const hostileName = '<b>Renamed<script>xss()</script></b>';
+  const hostileApp = '<svg onload=evil()>';
+  const peers: PeerInfo[] = [
+    {
+      peerId: 2,
+      displayName: hostileName,
+      appType: hostileApp,
+      permissions: Permissions.DEFAULT_GUEST,
+      rttUs: 4_000,
+      patternSchema: null,
+      supportedCc: [{ cc: 74, name: '<img src=x onerror=alert(2)>', min: 0, max: 127, is_14bit: false }],
+    },
+  ];
+
+  renderPeerRosterSafe(doc, container, peers, true, () => {}, () => {});
+  assert.equal(container.htmlWrites.length, 0);
+  assert.ok(created.every((n) => n.htmlWrites.length === 0));
+  assert.ok(container.textContent.includes(`${hostileName} [${hostileApp}] (4 ms)`));
 });

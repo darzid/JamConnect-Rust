@@ -8,6 +8,7 @@ import {
   type InvitePayload,
   type JamConnectorLike,
   type PeerInfo,
+  type PeerProfileUpdate,
   type QrFrameDecoder,
   type SyncQuality,
   type TransportState,
@@ -211,6 +212,13 @@ export class JamConnectController {
       return;
     }
     this.connector.kickPeer(peerId, reason);
+  }
+
+  updatePeerProfile(profile: PeerProfileUpdate): void {
+    if (!this.connector || this.state.role === 'idle') {
+      return;
+    }
+    this.connector.updatePeerProfile?.(profile);
   }
 
   setAudioLatencyCompMs(compMs: number): number {

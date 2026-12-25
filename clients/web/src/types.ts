@@ -61,6 +61,13 @@ export interface GuestConfig {
   iceGatherTimeoutMs?: number;
 }
 
+export interface PeerProfileUpdate {
+  displayName: string;
+  appType: string;
+  supportedCc?: CcParameterSpec[];
+  patternSchema?: string | null;
+}
+
 export interface InvitePayload {
   peerId: number;
   payload: string;
@@ -226,6 +233,7 @@ export interface JamConnectorLike {
     payload: Uint8Array,
     applyAtBeat?: number,
   ): void;
+  updatePeerProfile?(profile: PeerProfileUpdate): void;
   setAudioRouting(enabled: boolean, mixerPeerId?: number | null): void;
   getAudioRouting(): AudioRoutingState;
   startAudioStream(stream: MediaStream, targetPeerId?: number): Promise<void>;

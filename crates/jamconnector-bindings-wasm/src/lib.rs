@@ -6,9 +6,9 @@ use jamconnector_core::{
     AppEvent, AudioRoutingState, AudioSignal, AudioSignalKind, CcParameterSpec, ClockReader,
     ClockReading, ClockSnapshot, CoreInput, CoreOutput, DisconnectReason, GuestConfig, GuestCore,
     HOST_PEER_ID, HostConfig, HostCore, JamCore, LocalCommand, MidiCC, MidiNote, PatternChange,
-    PeerConfig, PeerId, PeerInfo, Permissions, ProtocolError, QuantizeGrid, ScheduledMidiEvent,
-    ScheduledMidiPayload, ServerlessQrSignaling, SignalingProvider, SyncQuality, TargetPeer,
-    TransportState, WebRtcTransport, clock_channel,
+    PeerConfig, PeerId, PeerInfo, PeerProfileUpdate, Permissions, ProtocolError, QuantizeGrid,
+    ScheduledMidiEvent, ScheduledMidiPayload, ServerlessQrSignaling, SignalingProvider,
+    SyncQuality, TargetPeer, TransportState, WebRtcTransport, clock_channel,
 };
 use jamconnector_transport_wasm::{
     DEFAULT_ICE_GATHER_TIMEOUT_MS, WasmAudioEvent, WasmTransportConfig, WasmTransportEvent,
@@ -156,6 +156,29 @@ pub struct JsGuestConfig {
     pub ice_servers: Vec<String>,
     #[serde(default = "default_ice_timeout_ms")]
     pub ice_gather_timeout_ms: u32,
+}
+
+/// JS-facing live peer profile update DTO.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct JsPeerProfileUpdate {
+    pub display_name: String,
+    pub app_type: String,
+    #[serde(default)]
+    pub supported_cc: Option<Vec<CcParameterSpec>>,
+    #[serde(default)]
+    pub pattern_schema: Option<String>,
+}
+
+impl From<JsPeerProfileUpdate> for PeerProfileUpdate {
+    fn from(p: JsPeerProfileUpdate) -> Self {
+        Self {
+            display_name: p.display_name,
+            app_type: p.app_type,
+            supported_cc: p.supported_cc.unwrap_or_default(),
+            pattern_schema: p.pattern_schema,
+        }
+    }
 }
 
 /// JS-facing target peer selector (`"broadcast"`, `"host"`, or `{ peer: number }`).
@@ -1152,6 +1175,21 @@ impl WasmJamConnector {
         Ok(())
     }
 
+    /// Update this peer's display name, app type, supported CC manifest, and pattern schema live.
+    #[wasm_bindgen(js_name = updatePeerProfile)]
+    pub fn update_peer_profile(&self, profile: JsValue) -> Result<(), JsValue> {
+        // `serde-wasm-bindgen` reads only known struct fields via `Reflect::get`, so
+        // `#[serde(deny_unknown_fields)]` alone does not catch extra JS keys like `supported_cc`.
+        reject_unknown_js_fields(
+            &profile,
+            &["displayName", "appType", "supportedCc", "patternSchema"],
+        )?;
+        let update: JsPeerProfileUpdate = serde_wasm_bindgen::from_value(profile)
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        self.dispatch_command(LocalCommand::UpdatePeerProfile(update.into()));
+        Ok(())
+    }
+
     /// Host-only: enable/disable `jam-audio` streaming and designate the Mixer peer (`0` = Host, `>0` = Guest).
     #[wasm_bindgen(js_name = setAudioRouting)]
     pub fn set_audio_routing(&self, enabled: bool, mixer_peer_id: Option<PeerId>) {
@@ -1335,6 +1373,28 @@ fn default_ice_servers() -> Vec<String> {
 
 const fn default_ice_timeout_ms() -> u32 {
     DEFAULT_ICE_GATHER_TIMEOUT_MS
+}
+
+fn reject_unknown_js_fields(value: &JsValue, allowed: &[&str]) -> Result<(), JsValue> {
+    if !value.is_object() || value.is_null() || js_sys::Array::is_array(value) {
+        return Ok(());
+    }
+    let obj = js_sys::Object::from(value.clone());
+    for key in js_sys::Object::keys(&obj).iter() {
+        if let Some(name) = key.as_string()
+            && !allowed.contains(&name.as_str())
+        {
+            let expected = allowed
+                .iter()
+                .map(|field| format!("`{field}`"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(JsValue::from_str(&format!(
+                "unknown field `{name}`, expected one of {expected}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2061,6 +2121,579 @@ a=candidate:1 1 udp 2122260223 192.168.1.99 61234 typ host\r\n";
         assert!(
             all_keys.iter().all(|k| !k.contains('_')),
             "found non-camelCase serialized key containing `_`: {all_keys:?}"
+        );
+    }
+
+    #[test]
+    fn js_peer_profile_update_uses_camel_case_outer_keys_and_preserves_cc_is_14bit() {
+        use serde::ser::{
+            Error as _, SerializeMap, SerializeSeq, SerializeStruct, SerializeStructVariant,
+            SerializeTuple, SerializeTupleStruct, SerializeTupleVariant, Serializer,
+        };
+        use std::fmt;
+
+        #[derive(Debug)]
+        struct TopKeyErr(String);
+        impl fmt::Display for TopKeyErr {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(&self.0)
+            }
+        }
+        impl std::error::Error for TopKeyErr {}
+        impl serde::ser::Error for TopKeyErr {
+            fn custom<M: fmt::Display>(msg: M) -> Self {
+                Self(msg.to_string())
+            }
+        }
+
+        struct NoopSer;
+        impl Serializer for NoopSer {
+            type Ok = ();
+            type Error = TopKeyErr;
+            type SerializeSeq = Self;
+            type SerializeTuple = Self;
+            type SerializeTupleStruct = Self;
+            type SerializeTupleVariant = Self;
+            type SerializeMap = Self;
+            type SerializeStruct = Self;
+            type SerializeStructVariant = Self;
+            fn serialize_bool(self, _: bool) -> Result<(), TopKeyErr> {
+                Ok(())
+            }
+            fn serialize_i8(self, _: i8) -> Result<(), TopKeyErr> {
+                Ok(())
+            }
+            fn serialize_i16(self, _: i16) -> Result<(), TopKeyErr> {
+                Ok(())
+            }
+            fn serialize_i32(self, _: i32) -> Result<(), TopKeyErr> {
+                Ok(())
+            }
+            fn serialize_i64(self, _: i64) -> Result<(), TopKeyErr> {
+                Ok(())
+            }
+            fn serialize_u8(self, _: u8) -> Result<(), TopKeyErr> {
+                Ok(())
+            }
+            fn serialize_u16(self, _: u16) -> Result<(), TopKeyErr> {
+                Ok(())
+            }
+            fn serialize_u32(self, _: u32) -> Result<(), TopKeyErr> {
+                Ok(())
+            }
+            fn serialize_u64(self, _: u64) -> Result<(), TopKeyErr> {
+                Ok(())
+            }
+            fn serialize_f32(self, _: f32) -> Result<(), TopKeyErr> {
+                Ok(())
+            }
+            fn serialize_f64(self, _: f64) -> Result<(), TopKeyErr> {
+                Ok(())
+            }
+            fn serialize_char(self, _: char) -> Result<(), TopKeyErr> {
+                Ok(())
+            }
+            fn serialize_str(self, _: &str) -> Result<(), TopKeyErr> {
+                Ok(())
+            }
+            fn serialize_bytes(self, _: &[u8]) -> Result<(), TopKeyErr> {
+                Ok(())
+            }
+            fn serialize_none(self) -> Result<(), TopKeyErr> {
+                Ok(())
+            }
+            fn serialize_some<T: ?Sized + Serialize>(self, v: &T) -> Result<(), TopKeyErr> {
+                v.serialize(self)
+            }
+            fn serialize_unit(self) -> Result<(), TopKeyErr> {
+                Ok(())
+            }
+            fn serialize_unit_struct(self, _: &'static str) -> Result<(), TopKeyErr> {
+                Ok(())
+            }
+            fn serialize_unit_variant(
+                self,
+                _: &'static str,
+                _: u32,
+                _: &'static str,
+            ) -> Result<(), TopKeyErr> {
+                Ok(())
+            }
+            fn serialize_newtype_struct<T: ?Sized + Serialize>(
+                self,
+                _: &'static str,
+                v: &T,
+            ) -> Result<(), TopKeyErr> {
+                v.serialize(self)
+            }
+            fn serialize_newtype_variant<T: ?Sized + Serialize>(
+                self,
+                _: &'static str,
+                _: u32,
+                _: &'static str,
+                v: &T,
+            ) -> Result<(), TopKeyErr> {
+                v.serialize(self)
+            }
+            fn serialize_seq(self, _: Option<usize>) -> Result<Self, TopKeyErr> {
+                Ok(self)
+            }
+            fn serialize_tuple(self, _: usize) -> Result<Self, TopKeyErr> {
+                Ok(self)
+            }
+            fn serialize_tuple_struct(self, _: &'static str, _: usize) -> Result<Self, TopKeyErr> {
+                Ok(self)
+            }
+            fn serialize_tuple_variant(
+                self,
+                _: &'static str,
+                _: u32,
+                _: &'static str,
+                _: usize,
+            ) -> Result<Self, TopKeyErr> {
+                Ok(self)
+            }
+            fn serialize_map(self, _: Option<usize>) -> Result<Self, TopKeyErr> {
+                Ok(self)
+            }
+            fn serialize_struct(self, _: &'static str, _: usize) -> Result<Self, TopKeyErr> {
+                Ok(self)
+            }
+            fn serialize_struct_variant(
+                self,
+                _: &'static str,
+                _: u32,
+                _: &'static str,
+                _: usize,
+            ) -> Result<Self, TopKeyErr> {
+                Ok(self)
+            }
+        }
+        impl SerializeSeq for NoopSer {
+            type Ok = ();
+            type Error = TopKeyErr;
+            fn serialize_element<T: ?Sized + Serialize>(&mut self, v: &T) -> Result<(), TopKeyErr> {
+                v.serialize(NoopSer)
+            }
+            fn end(self) -> Result<(), TopKeyErr> {
+                Ok(())
+            }
+        }
+        impl SerializeTuple for NoopSer {
+            type Ok = ();
+            type Error = TopKeyErr;
+            fn serialize_element<T: ?Sized + Serialize>(&mut self, v: &T) -> Result<(), TopKeyErr> {
+                v.serialize(NoopSer)
+            }
+            fn end(self) -> Result<(), TopKeyErr> {
+                Ok(())
+            }
+        }
+        impl SerializeTupleStruct for NoopSer {
+            type Ok = ();
+            type Error = TopKeyErr;
+            fn serialize_field<T: ?Sized + Serialize>(&mut self, v: &T) -> Result<(), TopKeyErr> {
+                v.serialize(NoopSer)
+            }
+            fn end(self) -> Result<(), TopKeyErr> {
+                Ok(())
+            }
+        }
+        impl SerializeTupleVariant for NoopSer {
+            type Ok = ();
+            type Error = TopKeyErr;
+            fn serialize_field<T: ?Sized + Serialize>(&mut self, v: &T) -> Result<(), TopKeyErr> {
+                v.serialize(NoopSer)
+            }
+            fn end(self) -> Result<(), TopKeyErr> {
+                Ok(())
+            }
+        }
+        impl SerializeMap for NoopSer {
+            type Ok = ();
+            type Error = TopKeyErr;
+            fn serialize_key<T: ?Sized + Serialize>(&mut self, v: &T) -> Result<(), TopKeyErr> {
+                v.serialize(NoopSer)
+            }
+            fn serialize_value<T: ?Sized + Serialize>(&mut self, v: &T) -> Result<(), TopKeyErr> {
+                v.serialize(NoopSer)
+            }
+            fn end(self) -> Result<(), TopKeyErr> {
+                Ok(())
+            }
+        }
+        impl SerializeStruct for NoopSer {
+            type Ok = ();
+            type Error = TopKeyErr;
+            fn serialize_field<T: ?Sized + Serialize>(
+                &mut self,
+                _: &'static str,
+                v: &T,
+            ) -> Result<(), TopKeyErr> {
+                v.serialize(NoopSer)
+            }
+            fn end(self) -> Result<(), TopKeyErr> {
+                Ok(())
+            }
+        }
+        impl SerializeStructVariant for NoopSer {
+            type Ok = ();
+            type Error = TopKeyErr;
+            fn serialize_field<T: ?Sized + Serialize>(
+                &mut self,
+                _: &'static str,
+                v: &T,
+            ) -> Result<(), TopKeyErr> {
+                v.serialize(NoopSer)
+            }
+            fn end(self) -> Result<(), TopKeyErr> {
+                Ok(())
+            }
+        }
+
+        struct TopLevelKeys(Vec<&'static str>);
+        impl SerializeStruct for &mut TopLevelKeys {
+            type Ok = ();
+            type Error = TopKeyErr;
+            fn serialize_field<T: ?Sized + Serialize>(
+                &mut self,
+                key: &'static str,
+                value: &T,
+            ) -> Result<(), TopKeyErr> {
+                self.0.push(key);
+                value.serialize(NoopSer)
+            }
+            fn end(self) -> Result<(), TopKeyErr> {
+                Ok(())
+            }
+        }
+        impl Serializer for &mut TopLevelKeys {
+            type Ok = ();
+            type Error = TopKeyErr;
+            type SerializeSeq = serde::ser::Impossible<(), TopKeyErr>;
+            type SerializeTuple = serde::ser::Impossible<(), TopKeyErr>;
+            type SerializeTupleStruct = serde::ser::Impossible<(), TopKeyErr>;
+            type SerializeTupleVariant = serde::ser::Impossible<(), TopKeyErr>;
+            type SerializeMap = serde::ser::Impossible<(), TopKeyErr>;
+            type SerializeStruct = Self;
+            type SerializeStructVariant = serde::ser::Impossible<(), TopKeyErr>;
+            fn serialize_struct(
+                self,
+                _: &'static str,
+                _: usize,
+            ) -> Result<Self::SerializeStruct, TopKeyErr> {
+                Ok(self)
+            }
+            fn serialize_bool(self, _: bool) -> Result<(), TopKeyErr> {
+                Err(TopKeyErr::custom("expected struct"))
+            }
+            fn serialize_i8(self, _: i8) -> Result<(), TopKeyErr> {
+                Err(TopKeyErr::custom("expected struct"))
+            }
+            fn serialize_i16(self, _: i16) -> Result<(), TopKeyErr> {
+                Err(TopKeyErr::custom("expected struct"))
+            }
+            fn serialize_i32(self, _: i32) -> Result<(), TopKeyErr> {
+                Err(TopKeyErr::custom("expected struct"))
+            }
+            fn serialize_i64(self, _: i64) -> Result<(), TopKeyErr> {
+                Err(TopKeyErr::custom("expected struct"))
+            }
+            fn serialize_u8(self, _: u8) -> Result<(), TopKeyErr> {
+                Err(TopKeyErr::custom("expected struct"))
+            }
+            fn serialize_u16(self, _: u16) -> Result<(), TopKeyErr> {
+                Err(TopKeyErr::custom("expected struct"))
+            }
+            fn serialize_u32(self, _: u32) -> Result<(), TopKeyErr> {
+                Err(TopKeyErr::custom("expected struct"))
+            }
+            fn serialize_u64(self, _: u64) -> Result<(), TopKeyErr> {
+                Err(TopKeyErr::custom("expected struct"))
+            }
+            fn serialize_f32(self, _: f32) -> Result<(), TopKeyErr> {
+                Err(TopKeyErr::custom("expected struct"))
+            }
+            fn serialize_f64(self, _: f64) -> Result<(), TopKeyErr> {
+                Err(TopKeyErr::custom("expected struct"))
+            }
+            fn serialize_char(self, _: char) -> Result<(), TopKeyErr> {
+                Err(TopKeyErr::custom("expected struct"))
+            }
+            fn serialize_str(self, _: &str) -> Result<(), TopKeyErr> {
+                Err(TopKeyErr::custom("expected struct"))
+            }
+            fn serialize_bytes(self, _: &[u8]) -> Result<(), TopKeyErr> {
+                Err(TopKeyErr::custom("expected struct"))
+            }
+            fn serialize_none(self) -> Result<(), TopKeyErr> {
+                Err(TopKeyErr::custom("expected struct"))
+            }
+            fn serialize_some<T: ?Sized + Serialize>(self, _: &T) -> Result<(), TopKeyErr> {
+                Err(TopKeyErr::custom("expected struct"))
+            }
+            fn serialize_unit(self) -> Result<(), TopKeyErr> {
+                Err(TopKeyErr::custom("expected struct"))
+            }
+            fn serialize_unit_struct(self, _: &'static str) -> Result<(), TopKeyErr> {
+                Err(TopKeyErr::custom("expected struct"))
+            }
+            fn serialize_unit_variant(
+                self,
+                _: &'static str,
+                _: u32,
+                _: &'static str,
+            ) -> Result<(), TopKeyErr> {
+                Err(TopKeyErr::custom("expected struct"))
+            }
+            fn serialize_newtype_struct<T: ?Sized + Serialize>(
+                self,
+                _: &'static str,
+                _: &T,
+            ) -> Result<(), TopKeyErr> {
+                Err(TopKeyErr::custom("expected struct"))
+            }
+            fn serialize_newtype_variant<T: ?Sized + Serialize>(
+                self,
+                _: &'static str,
+                _: u32,
+                _: &'static str,
+                _: &T,
+            ) -> Result<(), TopKeyErr> {
+                Err(TopKeyErr::custom("expected struct"))
+            }
+            fn serialize_seq(self, _: Option<usize>) -> Result<Self::SerializeSeq, TopKeyErr> {
+                Err(TopKeyErr::custom("expected struct"))
+            }
+            fn serialize_tuple(self, _: usize) -> Result<Self::SerializeTuple, TopKeyErr> {
+                Err(TopKeyErr::custom("expected struct"))
+            }
+            fn serialize_tuple_struct(
+                self,
+                _: &'static str,
+                _: usize,
+            ) -> Result<Self::SerializeTupleStruct, TopKeyErr> {
+                Err(TopKeyErr::custom("expected struct"))
+            }
+            fn serialize_tuple_variant(
+                self,
+                _: &'static str,
+                _: u32,
+                _: &'static str,
+                _: usize,
+            ) -> Result<Self::SerializeTupleVariant, TopKeyErr> {
+                Err(TopKeyErr::custom("expected struct"))
+            }
+            fn serialize_map(self, _: Option<usize>) -> Result<Self::SerializeMap, TopKeyErr> {
+                Err(TopKeyErr::custom("expected struct"))
+            }
+            fn serialize_struct_variant(
+                self,
+                _: &'static str,
+                _: u32,
+                _: &'static str,
+                _: usize,
+            ) -> Result<Self::SerializeStructVariant, TopKeyErr> {
+                Err(TopKeyErr::custom("expected struct"))
+            }
+        }
+
+        let update = JsPeerProfileUpdate {
+            display_name: "SynthLead".to_string(),
+            app_type: "jam-fm".to_string(),
+            supported_cc: Some(vec![CcParameterSpec {
+                cc: 76,
+                name: "Mod Detune".to_string(),
+                min: 0,
+                max: 16_383,
+                is_14bit: true,
+            }]),
+            pattern_schema: Some("jam-fm.pattern.v1".to_string()),
+        };
+
+        let mut top_keys = TopLevelKeys(Vec::new());
+        update
+            .serialize(&mut top_keys)
+            .expect("serialize JsPeerProfileUpdate top-level keys");
+        assert_eq!(
+            top_keys.0,
+            vec!["displayName", "appType", "supportedCc", "patternSchema"]
+        );
+        assert!(
+            top_keys.0.iter().all(|k| !k.contains('_')),
+            "outer JsPeerProfileUpdate keys must be camelCase: {:?}",
+            top_keys.0
+        );
+
+        // Nested CcParameterSpec intentionally keeps `is_14bit` snake_case for compatibility
+        // with existing TS/demo contracts (`clients/web/src/types.ts` and `pattern.mjs`).
+        let nested_keys = collect_serialized_keys(
+            &update.supported_cc.as_ref().expect("supported_cc present")[0],
+        );
+        assert_eq!(nested_keys, vec!["cc", "name", "min", "max", "is_14bit"]);
+
+        let core_update: PeerProfileUpdate = update.into();
+        assert_eq!(core_update.display_name, "SynthLead");
+        assert_eq!(core_update.app_type, "jam-fm");
+        assert_eq!(core_update.supported_cc.len(), 1);
+        assert_eq!(core_update.supported_cc[0].cc, 76);
+        assert!(core_update.supported_cc[0].is_14bit);
+        assert_eq!(
+            core_update.pattern_schema.as_deref(),
+            Some("jam-fm.pattern.v1")
+        );
+    }
+
+    #[test]
+    fn js_peer_profile_update_defaults_none_supported_cc_and_rejects_unknown_fields() {
+        use serde::de::{
+            self, DeserializeSeed, Deserializer, IntoDeserializer, MapAccess, Visitor,
+        };
+        use std::fmt;
+
+        #[derive(Clone)]
+        enum TestVal {
+            Str(&'static str),
+            None,
+            EmptySeq,
+        }
+
+        #[derive(Debug)]
+        struct DeErr(String);
+        impl fmt::Display for DeErr {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(&self.0)
+            }
+        }
+        impl std::error::Error for DeErr {}
+        impl de::Error for DeErr {
+            fn custom<M: fmt::Display>(msg: M) -> Self {
+                Self(msg.to_string())
+            }
+        }
+
+        struct TestValDe(TestVal);
+        impl<'de> Deserializer<'de> for TestValDe {
+            type Error = DeErr;
+            fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeErr> {
+                match self.0 {
+                    TestVal::Str(s) => visitor.visit_str(s),
+                    TestVal::None => visitor.visit_none(),
+                    TestVal::EmptySeq => visitor.visit_seq(EmptySeqAccess),
+                }
+            }
+            fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeErr> {
+                match self.0 {
+                    TestVal::None => visitor.visit_none(),
+                    other => visitor.visit_some(TestValDe(other)),
+                }
+            }
+            serde::forward_to_deserialize_any! {
+                bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+                bytes byte_buf unit unit_struct newtype_struct seq tuple tuple_struct
+                map struct enum identifier ignored_any
+            }
+        }
+
+        struct EmptySeqAccess;
+        impl<'de> de::SeqAccess<'de> for EmptySeqAccess {
+            type Error = DeErr;
+            fn next_element_seed<T: DeserializeSeed<'de>>(
+                &mut self,
+                _: T,
+            ) -> Result<Option<T::Value>, DeErr> {
+                Ok(None)
+            }
+        }
+
+        struct TestMapDe<'a>(&'a [(&'static str, TestVal)], usize);
+        impl<'de> MapAccess<'de> for TestMapDe<'_> {
+            type Error = DeErr;
+            fn next_key_seed<K: DeserializeSeed<'de>>(
+                &mut self,
+                seed: K,
+            ) -> Result<Option<K::Value>, DeErr> {
+                let Some((k, _)) = self.0.get(self.1) else {
+                    return Ok(None);
+                };
+                seed.deserialize((*k).into_deserializer()).map(Some)
+            }
+            fn next_value_seed<V: DeserializeSeed<'de>>(
+                &mut self,
+                seed: V,
+            ) -> Result<V::Value, DeErr> {
+                let val = self.0[self.1].1.clone();
+                self.1 += 1;
+                seed.deserialize(TestValDe(val))
+            }
+        }
+        impl<'de> Deserializer<'de> for TestMapDe<'_> {
+            type Error = DeErr;
+            fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeErr> {
+                visitor.visit_map(self)
+            }
+            serde::forward_to_deserialize_any! {
+                bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+                bytes byte_buf option unit unit_struct newtype_struct seq tuple
+                tuple_struct map struct enum identifier ignored_any
+            }
+        }
+
+        // Omitted optional fields default cleanly.
+        let omitted = JsPeerProfileUpdate::deserialize(TestMapDe(
+            &[
+                ("displayName", TestVal::Str("A")),
+                ("appType", TestVal::Str("jam303")),
+            ],
+            0,
+        ))
+        .expect("omitted optionals succeed");
+        assert_eq!(omitted.supported_cc, None);
+        assert!(PeerProfileUpdate::from(omitted).supported_cc.is_empty());
+
+        // Explicit `None` (matching JS `undefined` or `null` under serde-wasm-bindgen) normalizes to [].
+        let explicit_none = JsPeerProfileUpdate::deserialize(TestMapDe(
+            &[
+                ("displayName", TestVal::Str("A")),
+                ("appType", TestVal::Str("jam303")),
+                ("supportedCc", TestVal::None),
+                ("patternSchema", TestVal::None),
+            ],
+            0,
+        ))
+        .expect("explicit None supportedCc succeeds");
+        assert_eq!(explicit_none.supported_cc, None);
+        let core_none: PeerProfileUpdate = explicit_none.into();
+        assert!(core_none.supported_cc.is_empty());
+        assert_eq!(core_none.pattern_schema, None);
+
+        // Mistyped snake_case optional keys are rejected by `deny_unknown_fields`.
+        let err_cc = JsPeerProfileUpdate::deserialize(TestMapDe(
+            &[
+                ("displayName", TestVal::Str("A")),
+                ("appType", TestVal::Str("jam303")),
+                ("supported_cc", TestVal::EmptySeq),
+            ],
+            0,
+        ))
+        .expect_err("snake_case supported_cc must fail");
+        assert!(
+            err_cc.to_string().contains("unknown field"),
+            "unexpected error: {err_cc}"
+        );
+
+        let err_schema = JsPeerProfileUpdate::deserialize(TestMapDe(
+            &[
+                ("displayName", TestVal::Str("A")),
+                ("appType", TestVal::Str("jam303")),
+                ("pattern_schema", TestVal::Str("jam303.v1")),
+            ],
+            0,
+        ))
+        .expect_err("snake_case pattern_schema must fail");
+        assert!(
+            err_schema.to_string().contains("unknown field"),
+            "unexpected error: {err_schema}"
         );
     }
 }
