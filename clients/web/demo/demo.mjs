@@ -1,4 +1,11 @@
-import { AudioMixerEngine, VU_SEGMENT_COUNT, vuSegmentState } from './mixer.mjs';
+import {
+  AudioMixerEngine,
+  MAX_CHANNEL_DELAY_MS,
+  MIN_CHANNEL_DELAY_MS,
+  VU_SEGMENT_COUNT,
+  formatDelayMs,
+  vuSegmentState,
+} from './mixer.mjs';
 import { RemoteCcController } from './controller.mjs';
 import {
   APP_PROFILES,
@@ -500,6 +507,49 @@ function renderMixerConsole() {
     dbEl.className = 'mixer-db-readout';
     dbEl.textContent = ch.dbText;
 
+    const delayBox = document.createElement('div');
+    delayBox.className = 'mixer-delay-box';
+
+    const delayHeader = document.createElement('div');
+    delayHeader.className = 'mixer-delay-header';
+
+    const delayLabel = document.createElement('span');
+    delayLabel.textContent = 'Delay';
+
+    const delayResetBtn = document.createElement('button');
+    delayResetBtn.type = 'button';
+    delayResetBtn.className = 'mixer-delay-reset';
+    delayResetBtn.dataset.channelId = ch.id;
+    delayResetBtn.title = 'Click to reset track delay to 0 ms';
+    delayResetBtn.textContent = formatDelayMs(ch.delayMs ?? 0);
+
+    delayHeader.appendChild(delayLabel);
+    delayHeader.appendChild(delayResetBtn);
+
+    const delaySlider = document.createElement('input');
+    delaySlider.type = 'range';
+    delaySlider.className = 'mixer-delay-slider';
+    delaySlider.min = String(MIN_CHANNEL_DELAY_MS);
+    delaySlider.max = String(MAX_CHANNEL_DELAY_MS);
+    delaySlider.step = '1';
+    delaySlider.value = String(ch.delayMs ?? 0);
+    delaySlider.dataset.channelId = ch.id;
+    delaySlider.setAttribute('aria-label', `${ch.label} Track Delay (ms)`);
+
+    delaySlider.addEventListener('input', (ev) => {
+      const applied = mixerEngine.setChannelDelayMs(ch.id, Number(ev.target.value));
+      delayResetBtn.textContent = formatDelayMs(applied);
+    });
+
+    delayResetBtn.addEventListener('click', () => {
+      const applied = mixerEngine.setChannelDelayMs(ch.id, 0);
+      delaySlider.value = String(applied);
+      delayResetBtn.textContent = formatDelayMs(applied);
+    });
+
+    delayBox.appendChild(delayHeader);
+    delayBox.appendChild(delaySlider);
+
     faderEl.addEventListener('input', (ev) => {
       mixerEngine.setChannelFader(ch.id, Number(ev.target.value));
       const updated = mixerEngine.getChannelStates().find((s) => s.id === ch.id);
@@ -523,6 +573,7 @@ function renderMixerConsole() {
     strip.appendChild(btnRow);
     strip.appendChild(bay);
     strip.appendChild(dbEl);
+    strip.appendChild(delayBox);
 
     mixerStripDom.set(ch.id, {
       meterEl,
@@ -531,6 +582,8 @@ function renderMixerConsole() {
       faderEl,
       muteBtn,
       soloBtn,
+      delaySlider,
+      delayResetBtn,
     });
     return strip;
   });
