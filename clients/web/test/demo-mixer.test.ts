@@ -3,7 +3,11 @@ import { test } from 'node:test';
 import * as demoMixer from '../demo/mixer.mjs';
 import {
   AudioMixerEngine,
+  MAX_CHANNEL_DELAY_MS,
+  MIN_CHANNEL_DELAY_MS,
   PEAK_HOLD_MS,
+  clampChannelDelayMs,
+  formatDelayMs,
   VU_SEGMENT_COUNT,
   computeRmsAndPeak,
   faderToGain,
@@ -13,7 +17,13 @@ import {
   vuSegmentState,
 } from '../demo/mixer.mjs';
 import { DemoSynthEngine } from '../demo/synth.mjs';
-import { AudioMixerEngine as IndexAudioMixerEngine } from '../src/index.ts';
+import {
+  AudioMixerEngine as IndexAudioMixerEngine,
+  MAX_CHANNEL_DELAY_MS as INDEX_MAX_CHANNEL_DELAY_MS,
+  MIN_CHANNEL_DELAY_MS as INDEX_MIN_CHANNEL_DELAY_MS,
+  clampChannelDelayMs as indexClampChannelDelayMs,
+  formatDelayMs as indexFormatDelayMs,
+} from '../src/index.ts';
 import * as sdkMixer from '../src/mixer.ts';
 
 function makeAudioParam(initial = 0) {
@@ -81,6 +91,7 @@ function makeAudioEnv() {
   };
 
   const gains: Array<{ gain: ReturnType<typeof makeAudioParam>; outgoing: unknown[] }> = [];
+  const delays: Array<{ maxDelayTime: number; delayTime: ReturnType<typeof makeAudioParam>; outgoing: unknown[]; disconnected: boolean }> = [];
   const analysers: Array<{
     fftSize: number;
     frequencyBinCount: number;
@@ -114,6 +125,24 @@ function makeAudioEnv() {
         },
       };
       gains.push(node);
+      return node;
+    },
+    createDelay(maxDelayTime = 1) {
+      const node = {
+        maxDelayTime,
+        delayTime: makeAudioParam(0),
+        outgoing: [] as unknown[],
+        disconnected: false,
+        connect(dest: unknown) {
+          this.outgoing.push(dest);
+          return dest;
+        },
+        disconnect() {
+          this.disconnected = true;
+          this.outgoing = [];
+        },
+      };
+      delays.push(node);
       return node;
     },
     createAnalyser() {
@@ -178,7 +207,7 @@ function makeAudioEnv() {
     },
   };
 
-  return { mockCtx, mockDocument, createdElements, gains, analysers };
+  return { mockCtx, mockDocument, createdElements, gains, delays, analysers };
 }
 
 test('fader math, dB formatting, RMS/peak, and 16-segment VU zones compute accurately', () => {
@@ -468,4 +497,135 @@ test('AudioMixerEngine preserves remote channel strips across local appType swit
   assert.equal(states[2].solo, true);
 
   mixer.destroy();
+});
+
+test('AudioMixerEngine per-channel DelayNode clamps, wires, updates smoothly, falls back cleanly, and disconnects', () => {
+  assert.equal(MIN_CHANNEL_DELAY_MS, 0);
+  assert.equal(MAX_CHANNEL_DELAY_MS, 500);
+  assert.equal(INDEX_MIN_CHANNEL_DELAY_MS, 0);
+  assert.equal(INDEX_MAX_CHANNEL_DELAY_MS, 500);
+  assert.equal(sdkMixer.MIN_CHANNEL_DELAY_MS, 0);
+  assert.equal(sdkMixer.MAX_CHANNEL_DELAY_MS, 500);
+
+  for (const [input, expected] of [
+    [-25, 0],
+    [-0, 0],
+    [0, 0],
+    [12.4, 12],
+    [12.6, 13],
+    [500, 500],
+    [750, 500],
+    [Number.NaN, 0],
+    [Number.POSITIVE_INFINITY, 0],
+    [Number.NEGATIVE_INFINITY, 0],
+  ] as const) {
+    assert.equal(clampChannelDelayMs(input), expected);
+    assert.equal(sdkMixer.clampChannelDelayMs(input), expected);
+    assert.equal(indexClampChannelDelayMs(input), expected);
+    assert.equal(formatDelayMs(input), `${expected} ms`);
+    assert.equal(sdkMixer.formatDelayMs(input), `${expected} ms`);
+    assert.equal(indexFormatDelayMs(input), `${expected} ms`);
+  }
+
+  for (const Engine of [AudioMixerEngine, sdkMixer.AudioMixerEngine]) {
+    const env = makeAudioEnv();
+    const mixer = new Engine({ audioContext: env.mockCtx, documentRef: env.mockDocument });
+
+    const remoteStream = { id: 'delay-stream' } as unknown as MediaStream;
+    const remoteEntry = mixer.addRemoteStream(1, remoteStream, {
+      label: 'Guest909',
+      appType: 'jam909',
+      delayMs: 25.4,
+    })!;
+    assert.equal(remoteEntry.delayMs, 25);
+    assert.equal(remoteEntry.delayNode?.maxDelayTime, 0.5);
+    assert.equal(remoteEntry.delayNode?.delayTime.value, 0.025);
+    assert.deepEqual(remoteEntry.sourceNode.outgoing, [remoteEntry.delayNode]);
+    assert.deepEqual(remoteEntry.delayNode?.outgoing, [remoteEntry.channelGain]);
+
+    const localBus = env.mockCtx.createGain();
+    const localEntry = mixer.setLocalSource(localBus, {
+      peerId: 0,
+      label: 'Host303',
+      appType: 'jam303',
+      delayMs: 80,
+    })!;
+    assert.equal(localEntry.delayMs, 80);
+    assert.equal(localEntry.delayNode?.delayTime.value, 0.08);
+    assert.deepEqual(localEntry.sourceNode.outgoing, [localEntry.delayNode]);
+    assert.deepEqual(localEntry.delayNode?.outgoing, [localEntry.channelGain]);
+
+    assert.equal(mixer.setChannelDelayMs('local', 120.6), 121);
+    assert.equal(localEntry.delayNode?.delayTime.value, 0.121);
+    assert.deepEqual(localEntry.delayNode?.delayTime.targets.at(-1), { v: 0.121, t: 0.5 });
+    assert.equal(mixer.setChannelDelayMs('peer:1', 999), 500);
+    assert.equal(mixer.setChannelDelayMs('missing', 42), 0);
+
+    const states = mixer.getChannelStates() as Array<{ id: string; delayMs: number }>;
+    assert.equal(states.find((s) => s.id === 'local')?.delayMs, 121);
+    assert.equal(states.find((s) => s.id === 'peer:1')?.delayMs, 500);
+
+    assert.equal(mixer.removeRemoteStream(1), true);
+    assert.equal(env.delays[0].disconnected, true);
+
+    mixer.destroy();
+    assert.equal(env.delays[1].disconnected, true);
+  }
+
+  // Fallback when createDelay is absent
+  const envNoDelay = makeAudioEnv();
+  const ctxNoDelay = {
+    ...envNoDelay.mockCtx,
+    createDelay: undefined,
+  };
+  const mixerNoDelay = new sdkMixer.AudioMixerEngine({
+    audioContext: ctxNoDelay,
+    documentRef: envNoDelay.mockDocument,
+  });
+  const entryNoDelay = mixerNoDelay.addRemoteStream(
+    3,
+    { id: 'r3' } as unknown as MediaStream,
+    { delayMs: 40 },
+  )!;
+  assert.equal(entryNoDelay.delayNode, null);
+  assert.equal(entryNoDelay.delayMs, 40);
+  assert.deepEqual(
+    (entryNoDelay.sourceNode as unknown as { outgoing: unknown[] }).outgoing,
+    [entryNoDelay.channelGain],
+  );
+  assert.equal(mixerNoDelay.setChannelDelayMs('peer:3', -10), 0);
+  assert.equal(mixerNoDelay.getChannelStates()[0].delayMs, 0);
+  mixerNoDelay.destroy();
+
+  // Fallback when setTargetAtTime is absent
+  const envNoSmooth = makeAudioEnv();
+  const rawCtxNoSmooth = {
+    ...envNoSmooth.mockCtx,
+    createDelay(maxDelayTime = 1) {
+      return {
+        maxDelayTime,
+        delayTime: { value: 0 },
+        outgoing: [] as unknown[],
+        connect(dest: unknown) {
+          this.outgoing.push(dest);
+          return dest;
+        },
+        disconnect() {
+          this.outgoing = [];
+        },
+      };
+    },
+  };
+  const mixerNoSmooth = new AudioMixerEngine({
+    audioContext: rawCtxNoSmooth,
+    documentRef: envNoSmooth.mockDocument,
+  });
+  const entryNoSmooth = mixerNoSmooth.addRemoteStream(
+    4,
+    { id: 'r4' } as unknown as MediaStream,
+    {},
+  )!;
+  assert.equal(mixerNoSmooth.setChannelDelayMs('peer:4', 64), 64);
+  assert.equal(entryNoSmooth.delayNode?.delayTime.value, 0.064);
+  mixerNoSmooth.destroy();
 });

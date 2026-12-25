@@ -2,7 +2,7 @@
  * Web Audio console mixer engine & VU metering utilities for JamConnect (`#51`).
  *
  * Each incoming WebRTC `jam-audio` stream (plus an optional local instrument bus)
- * feeds a dedicated channel strip (`source -> gain -> analyser -> masterGain -> masterAnalyser -> destination`)
+ * feeds a dedicated channel strip (`source -> delay -> gain -> analyser -> masterGain -> masterAnalyser -> destination`)
  * with hardware-style fader tapering, Mute/Solo bus logic, Peak Hold LED metering,
  * and Chromium's muted `<audio>` element sink so remote WebRTC tracks pump reliably
  * into `AudioContext.createMediaStreamSource()` (`crbug.com/933677`).
@@ -14,6 +14,20 @@ export const UNITY_FADER_NORM = 0.75;
 export const MAX_BOOST_DB = 6;
 export const VU_FLOOR_DB = -54;
 export const VU_CEIL_DB = 6;
+export const MIN_CHANNEL_DELAY_MS = 0;
+export const MAX_CHANNEL_DELAY_MS = 500;
+
+export function clampChannelDelayMs(delayMs) {
+  if (!Number.isFinite(delayMs)) {
+    return MIN_CHANNEL_DELAY_MS;
+  }
+  const clamped = Math.max(MIN_CHANNEL_DELAY_MS, Math.min(MAX_CHANNEL_DELAY_MS, delayMs));
+  return Math.round(clamped) || 0;
+}
+
+export function formatDelayMs(delayMs) {
+  return `${clampChannelDelayMs(delayMs)} ms`;
+}
 
 function clamp01(value) {
   if (!Number.isFinite(value)) {
@@ -225,12 +239,21 @@ export class AudioMixerEngine {
     }
 
     const audioElement = this.attachHiddenAudioSink(stream);
+    const delayMs = clampChannelDelayMs(meta.delayMs ?? 0);
     const sourceNode = ctx.createMediaStreamSource(stream);
+    const delayNode =
+      typeof ctx.createDelay === 'function' ? ctx.createDelay(MAX_CHANNEL_DELAY_MS / 1000) : null;
     const channelGain = ctx.createGain();
     const analyser = ctx.createAnalyser();
     analyser.fftSize = 256;
 
-    sourceNode.connect(channelGain);
+    if (delayNode) {
+      delayNode.delayTime.value = delayMs / 1000;
+      sourceNode.connect(delayNode);
+      delayNode.connect(channelGain);
+    } else {
+      sourceNode.connect(channelGain);
+    }
     channelGain.connect(analyser);
     analyser.connect(this.masterGain);
 
@@ -241,10 +264,12 @@ export class AudioMixerEngine {
       appType: meta.appType || 'audio',
       isLocal: false,
       faderNorm: Number.isFinite(meta.faderNorm) ? clamp01(meta.faderNorm) : UNITY_FADER_NORM,
+      delayMs,
       muted: Boolean(meta.muted),
       solo: Boolean(meta.solo),
       upstreamBus: null,
       sourceNode,
+      delayNode,
       channelGain,
       analyser,
       audioElement,
@@ -279,14 +304,23 @@ export class AudioMixerEngine {
       return null;
     }
 
+    const delayMs = clampChannelDelayMs(meta.delayMs ?? 0);
     const sourceNode = ctx.createGain();
     sourceNode.gain.value = 1;
+    const delayNode =
+      typeof ctx.createDelay === 'function' ? ctx.createDelay(MAX_CHANNEL_DELAY_MS / 1000) : null;
     const channelGain = ctx.createGain();
     const analyser = ctx.createAnalyser();
     analyser.fftSize = 256;
 
     upstreamBus.connect(sourceNode);
-    sourceNode.connect(channelGain);
+    if (delayNode) {
+      delayNode.delayTime.value = delayMs / 1000;
+      sourceNode.connect(delayNode);
+      delayNode.connect(channelGain);
+    } else {
+      sourceNode.connect(channelGain);
+    }
     channelGain.connect(analyser);
     analyser.connect(this.masterGain);
 
@@ -297,10 +331,12 @@ export class AudioMixerEngine {
       appType: meta.appType || 'local',
       isLocal: true,
       faderNorm: Number.isFinite(meta.faderNorm) ? clamp01(meta.faderNorm) : UNITY_FADER_NORM,
+      delayMs,
       muted: Boolean(meta.muted),
       solo: Boolean(meta.solo),
       upstreamBus,
       sourceNode,
+      delayNode,
       channelGain,
       analyser,
       audioElement: null,
@@ -332,6 +368,7 @@ export class AudioMixerEngine {
       } else {
         entry.sourceNode?.disconnect?.();
       }
+      entry.delayNode?.disconnect?.();
       entry.channelGain?.disconnect?.();
       entry.analyser?.disconnect?.();
     } catch {
@@ -374,6 +411,17 @@ export class AudioMixerEngine {
     }
     entry.faderNorm = clamp01(norm);
     this.recomputeChannelGains();
+  }
+
+  setChannelDelayMs(id, delayMs) {
+    const entry = this.channels.get(id);
+    if (!entry) {
+      return MIN_CHANNEL_DELAY_MS;
+    }
+    const clamped = clampChannelDelayMs(delayMs);
+    entry.delayMs = clamped;
+    setAudioParamSmooth(entry.delayNode?.delayTime, clamped / 1000, this.ctx);
+    return clamped;
   }
 
   setChannelMute(id, muted) {
@@ -441,6 +489,7 @@ export class AudioMixerEngine {
         appType: entry.appType,
         isLocal: entry.isLocal,
         faderNorm: entry.faderNorm,
+        delayMs: entry.delayMs,
         muted: entry.muted,
         solo: entry.solo,
         effectiveGain,
