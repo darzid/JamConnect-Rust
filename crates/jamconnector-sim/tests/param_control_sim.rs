@@ -1,8 +1,8 @@
 use jamconnector_core::{
     AppEvent, ChannelKind, ErrorCode, GuestConfig, GuestPhase, HOST_PEER_ID, HostConfig,
     LIVENESS_TIMEOUT_US, LocalCommand, MidiCC, PROTOCOL_VERSION, ParamControl, ParamControlKind,
-    PeerConfig, PeerId, Permissions, ScheduledMidiPayload, TargetPeer, WireEnvelope, WireMessage,
-    encode_envelope,
+    PeerConfig, PeerId, PeerProfileUpdate, Permissions, ScheduledMidiPayload, TargetPeer,
+    WireEnvelope, WireMessage, encode_envelope,
 };
 use jamconnector_sim::{LinkProfile, SimNetwork};
 
@@ -907,4 +907,192 @@ fn broadcast_param_control_and_wrong_channel_are_rejected() {
     assert!(has_error(&events, ErrorCode::PermissionDenied));
     assert!(has_error(&events, ErrorCode::MalformedPacket));
     assert!(net.host().pending_param_requests().is_empty());
+}
+
+#[test]
+fn app_type_switch_auto_revokes_grants_while_rename_preserves_them() {
+    let mut net = SimNetwork::new(
+        HostConfig::new(peer_cfg("Host303", "jam303")),
+        1_000_000,
+        99,
+    )
+    .expect("create sim");
+
+    let g_303 = net.connect_guest(
+        GuestConfig::new(peer_cfg("Guest303", "jam303")),
+        0,
+        LinkProfile::fixed(3_000),
+    );
+    let g_ctrl = net.connect_guest(
+        GuestConfig::new(peer_cfg("Ctrl", "controller")),
+        0,
+        LinkProfile::fixed(3_000),
+    );
+    net.advance_us(300_000, 50_000);
+    drain_all(&mut net, &[g_303, g_ctrl]);
+
+    // Grant g_303 -> Host (same app type) and g_ctrl -> Host (controller), plus pending Host -> g_303.
+    net.guest_command(
+        g_303,
+        LocalCommand::RequestParamControl {
+            target: TargetPeer::Host,
+        },
+    );
+    net.guest_command(
+        g_ctrl,
+        LocalCommand::RequestParamControl {
+            target: TargetPeer::Host,
+        },
+    );
+    net.host_command(LocalCommand::RequestParamControl {
+        target: TargetPeer::Peer(g_303),
+    });
+    net.advance_us(200_000, 50_000);
+
+    net.host_command(LocalCommand::RespondParamControl {
+        requester: g_303,
+        accepted: true,
+    });
+    net.host_command(LocalCommand::RespondParamControl {
+        requester: g_ctrl,
+        accepted: true,
+    });
+    net.advance_us(200_000, 50_000);
+    drain_all(&mut net, &[g_303, g_ctrl]);
+
+    assert!(
+        net.host()
+            .param_control_grants()
+            .contains(&(g_303, HOST_PEER_ID))
+    );
+    assert!(
+        net.host()
+            .param_control_grants()
+            .contains(&(g_ctrl, HOST_PEER_ID))
+    );
+    assert!(
+        net.host()
+            .pending_param_requests()
+            .contains(&(HOST_PEER_ID, g_303))
+    );
+
+    // 1. Renaming display_name ONLY preserves all grants and pending requests.
+    net.guest_command(
+        g_303,
+        LocalCommand::UpdatePeerProfile(PeerProfileUpdate {
+            display_name: "Guest303Renamed".to_string(),
+            app_type: "jam303".to_string(),
+            supported_cc: Vec::new(),
+            pattern_schema: None,
+        }),
+    );
+    net.advance_us(200_000, 50_000);
+    drain_all(&mut net, &[g_303, g_ctrl]);
+
+    assert!(
+        net.host()
+            .param_control_grants()
+            .contains(&(g_303, HOST_PEER_ID))
+    );
+    assert!(
+        net.host()
+            .param_control_grants()
+            .contains(&(g_ctrl, HOST_PEER_ID))
+    );
+    assert!(
+        net.host()
+            .pending_param_requests()
+            .contains(&(HOST_PEER_ID, g_303))
+    );
+
+    // Targeted CC from g_303 -> Host still works after rename.
+    send_cc(&mut net, g_303, TargetPeer::Host, 74, 88);
+    net.advance_us(100_000, 20_000);
+    assert!(has_cc(&net.drain_host_events(), g_303, 74, 88, true));
+
+    // 2. Switching g_303 -> jam909 revokes (g_303 -> Host) and pending (Host -> g_303),
+    //    while keeping (g_ctrl -> Host) active because controller stays eligible.
+    net.guest_command(
+        g_303,
+        LocalCommand::UpdatePeerProfile(PeerProfileUpdate {
+            display_name: "Guest909".to_string(),
+            app_type: "jam909".to_string(),
+            supported_cc: Vec::new(),
+            pattern_schema: None,
+        }),
+    );
+    net.advance_us(200_000, 50_000);
+    let host_ev = net.drain_host_events();
+    let g303_ev = net.drain_guest_events(g_303);
+
+    assert!(
+        !net.host()
+            .param_control_grants()
+            .contains(&(g_303, HOST_PEER_ID))
+    );
+    assert!(
+        !net.host()
+            .pending_param_requests()
+            .contains(&(HOST_PEER_ID, g_303))
+    );
+    assert!(
+        net.host()
+            .param_control_grants()
+            .contains(&(g_ctrl, HOST_PEER_ID))
+    );
+    assert!(host_ev.iter().any(|e| matches!(
+        e,
+        AppEvent::ParamControlRevoked {
+            requester,
+            target: HOST_PEER_ID,
+        } if *requester == g_303
+    )));
+    assert!(g303_ev.iter().any(|e| matches!(
+        e,
+        AppEvent::ParamControlRevoked {
+            requester,
+            target: HOST_PEER_ID,
+        } if *requester == g_303
+    )));
+
+    // Further targeted CC from g_303 -> Host is blocked with PermissionDenied.
+    send_cc(&mut net, g_303, TargetPeer::Host, 74, 42);
+    net.advance_us(100_000, 20_000);
+    assert!(!has_any_midi(&net.drain_host_events()));
+    assert!(has_error(
+        &net.drain_guest_events(g_303),
+        ErrorCode::PermissionDenied
+    ));
+
+    // 3. Host switching jam303 -> jam909 keeps (g_ctrl -> Host), then g_ctrl switching to visualizer revokes it.
+    net.host_command(LocalCommand::UpdatePeerProfile(PeerProfileUpdate {
+        display_name: "Host909".to_string(),
+        app_type: "jam909".to_string(),
+        supported_cc: Vec::new(),
+        pattern_schema: None,
+    }));
+    net.advance_us(200_000, 50_000);
+    assert!(
+        net.host()
+            .param_control_grants()
+            .contains(&(g_ctrl, HOST_PEER_ID))
+    );
+
+    net.guest_command(
+        g_ctrl,
+        LocalCommand::UpdatePeerProfile(PeerProfileUpdate {
+            display_name: "VizNow".to_string(),
+            app_type: "visualizer".to_string(),
+            supported_cc: Vec::new(),
+            pattern_schema: None,
+        }),
+    );
+    net.advance_us(200_000, 50_000);
+    assert!(net.host().param_control_grants().is_empty());
+    assert!(
+        net.guest(g_ctrl)
+            .expect("g_ctrl")
+            .param_control_grants()
+            .is_empty()
+    );
 }

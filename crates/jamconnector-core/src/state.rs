@@ -12,17 +12,10 @@ use crate::clock::{
 use crate::protocol::{
     AudioRoutingState, AudioSignal, AudioSignalKind, CcParameterSpec, CodecError, ErrorCode,
     HOST_PEER_ID, KickPeer, LIVENESS_TIMEOUT_US, MAX_AUDIO_SDP_BYTES, MAX_REALTIME_DATAGRAM_BYTES,
-<<<<<<< HEAD
-    MAX_RELIABLE_MESSAGE_BYTES, MidiCC, MidiNote, PROTOCOL_VERSION, PatternChange, PeerHello,
-    PeerId, PeerInfo, PeerProfileUpdate, Permissions, PermissionsUpdate, ProtocolError,
-    RosterUpdate, SyncPing, SyncPong, TargetPeer, TransportRequest, TransportState, Welcome,
-    WireEnvelope, WireMessage, decode_envelope, encode_envelope,
-=======
-    MidiCC, MidiNote, PROTOCOL_VERSION, ParamControl, ParamControlKind, PatternChange, PeerHello,
-    PeerId, PeerInfo, Permissions, PermissionsUpdate, ProtocolError, RosterUpdate, SyncPing,
-    SyncPong, TargetPeer, TransportRequest, TransportState, Welcome, WireEnvelope, WireMessage,
-    decode_envelope, encode_envelope,
->>>>>>> 47f8d03 (feat(core,wasm,native): add remote parameter control consent & is_targeted MIDI metadata (#47))
+    MAX_RELIABLE_MESSAGE_BYTES, MidiCC, MidiNote, PROTOCOL_VERSION, ParamControl, ParamControlKind,
+    PatternChange, PeerHello, PeerId, PeerInfo, PeerProfileUpdate, Permissions, PermissionsUpdate,
+    ProtocolError, RosterUpdate, SyncPing, SyncPong, TargetPeer, TransportRequest, TransportState,
+    Welcome, WireEnvelope, WireMessage, decode_envelope, encode_envelope,
 };
 use crate::transport::{
     AppEvent, ChannelKind, CoreInput, CoreOutput, DisconnectReason, LocalCommand,
@@ -1886,11 +1879,8 @@ impl GuestCore {
         self.assigned_peer_id = None;
         self.permissions = Permissions::NONE;
         self.audio_routing = AudioRoutingState::default();
-<<<<<<< HEAD
         self.pending_profile_update = false;
-=======
         self.clear_param_control_state();
->>>>>>> 47f8d03 (feat(core,wasm,native): add remote parameter control consent & is_targeted MIDI metadata (#47))
         self.last_host_seen_us = now_us;
         self.clock_sync = ClockSync::new(now_us);
 
@@ -2090,11 +2080,8 @@ impl GuestCore {
             WireMessage::KickPeer(kick) => {
                 self.phase = GuestPhase::Disconnected;
                 self.audio_routing = AudioRoutingState::default();
-<<<<<<< HEAD
                 self.pending_profile_update = false;
-=======
                 self.clear_param_control_state();
->>>>>>> 47f8d03 (feat(core,wasm,native): add remote parameter control consent & is_targeted MIDI metadata (#47))
                 out.push(CoreOutput::ClosePeer {
                     peer_id: HOST_PEER_ID,
                 });
@@ -2105,11 +2092,8 @@ impl GuestCore {
             WireMessage::Goodbye => {
                 self.phase = GuestPhase::Disconnected;
                 self.audio_routing = AudioRoutingState::default();
-<<<<<<< HEAD
                 self.pending_profile_update = false;
-=======
                 self.clear_param_control_state();
->>>>>>> 47f8d03 (feat(core,wasm,native): add remote parameter control consent & is_targeted MIDI metadata (#47))
                 out.push(CoreOutput::ClosePeer {
                     peer_id: HOST_PEER_ID,
                 });
@@ -2202,11 +2186,8 @@ impl GuestCore {
                 self.send_to_host(WireMessage::Goodbye, out);
                 self.phase = GuestPhase::Disconnected;
                 self.audio_routing = AudioRoutingState::default();
-<<<<<<< HEAD
                 self.pending_profile_update = false;
-=======
                 self.clear_param_control_state();
->>>>>>> 47f8d03 (feat(core,wasm,native): add remote parameter control consent & is_targeted MIDI metadata (#47))
                 out.push(CoreOutput::ClosePeer {
                     peer_id: HOST_PEER_ID,
                 });
@@ -2584,7 +2565,6 @@ fn sanitize_str(input: &str, fallback: &str) -> String {
     trimmed.chars().take(MAX_DISPLAY_STR_LEN).collect()
 }
 
-<<<<<<< HEAD
 fn sanitize_optional_str(input: Option<&str>) -> Option<String> {
     let cleaned: String = input?
         .chars()

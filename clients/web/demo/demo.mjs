@@ -47,6 +47,10 @@ let qrStream = null;
 let qrScanRaf = null;
 let displayNameDebounceTimer = null;
 let lastSentProfileSignature = null;
+const incomingParamRequests = new Set();
+const outgoingParamRequests = new Set();
+const grantedParamTargets = new Set();
+const grantedParamRequesters = new Set();
 
 // DOM elements
 const $ = (id) => document.getElementById(id);
@@ -75,6 +79,9 @@ const mixerMasterMuteBtn = $('mixer-master-mute-btn');
 const mixerMasterFader = $('mixer-master-fader');
 const mixerMasterVu = $('mixer-master-vu');
 const mixerMasterDb = $('mixer-master-db');
+const paramControlPanel = $('param-control-panel');
+const paramControlBadge = $('param-control-badge');
+const paramControlList = $('param-control-list');
 const stepsGrid = $('steps-grid');
 const padsGrid = $('pads-grid');
 const localCcContainer = $('local-cc-container');
@@ -798,7 +805,16 @@ function renderLocalCcSliders() {
       synth.applyMidiCC(spec.cc, value, spec.is_14bit);
       if (connector) {
         try {
+          // Always broadcast telemetry so Visualizers react without mutating unapproved synths.
           connector.sendMidiCC('broadcast', 0, spec.cc, value, spec.is_14bit);
+          // Also dispatch targeted control CC only to explicitly granted matching-app targets.
+          for (const targetPeerId of grantedParamTargets) {
+            const targetPeer = peers.find((p) => p.peerId === targetPeerId);
+            if (targetPeer && targetPeer.appType === profile.appType) {
+              const dest = targetPeerId === 0 ? 'host' : { peer: targetPeerId };
+              connector.sendMidiCC(dest, 0, spec.cc, value, spec.is_14bit);
+            }
+          }
         } catch {
           // Ignore if guest lacks CAN_SEND_CC.
         }
@@ -826,6 +842,233 @@ function syncLocalCcSlidersFromSynth() {
   }
 }
 
+function clearParamControlSets() {
+  incomingParamRequests.clear();
+  outgoingParamRequests.clear();
+  grantedParamTargets.clear();
+  grantedParamRequesters.clear();
+}
+
+function isEligibleParamTarget(peer) {
+  if (!peer || peer.peerId === assignedPeerId || !connector || role === 'idle') {
+    return false;
+  }
+  const localApp = currentProfile().appType;
+  if (peer.appType === 'visualizer' || !Array.isArray(peer.supportedCc) || peer.supportedCc.length === 0) {
+    return false;
+  }
+  return localApp === 'controller' || (localApp !== 'unknown' && localApp === peer.appType);
+}
+
+function buildParamControlButton(peerId) {
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'param-ctrl-btn';
+  btn.dataset.peerId = String(peerId);
+  btn.style.padding = '4px 8px';
+  btn.style.fontSize = '11px';
+
+  if (grantedParamTargets.has(peerId)) {
+    btn.classList.add('amber');
+    btn.dataset.paramAction = 'revoke';
+    btn.textContent = 'Revoke Control';
+    btn.addEventListener('click', () => {
+      try {
+        connector?.revokeParamControl?.(peerId);
+      } catch (err) {
+        showError(String(err));
+      }
+    });
+  } else if (outgoingParamRequests.has(peerId)) {
+    btn.classList.add('secondary');
+    btn.dataset.paramAction = 'cancel';
+    btn.textContent = 'Pending... (Cancel)';
+    btn.addEventListener('click', () => {
+      try {
+        connector?.revokeParamControl?.(peerId);
+      } catch (err) {
+        showError(String(err));
+      }
+    });
+  } else {
+    btn.classList.add('secondary');
+    btn.dataset.paramAction = 'request';
+    btn.textContent = 'Request Control';
+    btn.addEventListener('click', () => {
+      try {
+        const dest = peerId === 0 ? 'host' : { peer: peerId };
+        connector?.requestParamControl?.(dest);
+        outgoingParamRequests.add(peerId);
+        renderParamControlPanel();
+        renderRemoteControllerPanel();
+        renderRoster();
+        appendLog(`Requested parameter control of ${peerLabelById(peerId)}`);
+      } catch (err) {
+        showError(String(err));
+      }
+    });
+  }
+  return btn;
+}
+
+function renderParamControlPanel() {
+  if (!paramControlPanel || !paramControlList || !paramControlBadge) {
+    return;
+  }
+  const totalCount =
+    incomingParamRequests.size +
+    outgoingParamRequests.size +
+    grantedParamRequesters.size +
+    grantedParamTargets.size;
+  if (!connector || role === 'idle' || totalCount === 0) {
+    paramControlPanel.hidden = true;
+    paramControlList.replaceChildren();
+    paramControlBadge.textContent = '0 active';
+    return;
+  }
+
+  paramControlPanel.hidden = false;
+  const activeGrantCount = grantedParamRequesters.size + grantedParamTargets.size;
+  paramControlBadge.textContent = `${incomingParamRequests.size} pending · ${activeGrantCount} active`;
+
+  const rows = [];
+  // Strictly DOM text nodes only — never innerHTML.
+  for (const requesterId of incomingParamRequests) {
+    const peer = peers.find((p) => p.peerId === requesterId);
+    const labelName = peer ? `${peer.displayName} [${peer.appType}]` : peerLabelById(requesterId);
+    const row = document.createElement('div');
+    row.className = 'peer-card row';
+    row.style.justifyContent = 'space-between';
+    row.dataset.paramRequestFrom = String(requesterId);
+
+    const text = document.createElement('span');
+    text.textContent = `${labelName} wants to control your parameters`;
+
+    const actions = document.createElement('div');
+    actions.className = 'row';
+
+    const acceptBtn = document.createElement('button');
+    acceptBtn.type = 'button';
+    acceptBtn.className = 'param-accept-btn';
+    acceptBtn.dataset.requesterId = String(requesterId);
+    acceptBtn.textContent = 'Accept';
+    acceptBtn.addEventListener('click', () => {
+      try {
+        connector?.respondParamControl?.(requesterId, true);
+      } catch (err) {
+        showError(String(err));
+      }
+    });
+
+    const declineBtn = document.createElement('button');
+    declineBtn.type = 'button';
+    declineBtn.className = 'danger param-decline-btn';
+    declineBtn.dataset.requesterId = String(requesterId);
+    declineBtn.textContent = 'Decline';
+    declineBtn.addEventListener('click', () => {
+      try {
+        connector?.respondParamControl?.(requesterId, false);
+      } catch (err) {
+        showError(String(err));
+      }
+    });
+
+    actions.appendChild(acceptBtn);
+    actions.appendChild(declineBtn);
+    row.appendChild(text);
+    row.appendChild(actions);
+    rows.push(row);
+  }
+
+  for (const requesterId of grantedParamRequesters) {
+    const peer = peers.find((p) => p.peerId === requesterId);
+    const labelName = peer ? `${peer.displayName} [${peer.appType}]` : peerLabelById(requesterId);
+    const row = document.createElement('div');
+    row.className = 'peer-card row';
+    row.style.justifyContent = 'space-between';
+    row.dataset.paramGrantFrom = String(requesterId);
+
+    const text = document.createElement('span');
+    text.textContent = `${labelName} can currently control your parameters`;
+
+    const revokeBtn = document.createElement('button');
+    revokeBtn.type = 'button';
+    revokeBtn.className = 'danger param-revoke-btn';
+    revokeBtn.dataset.peerId = String(requesterId);
+    revokeBtn.textContent = 'Revoke';
+    revokeBtn.addEventListener('click', () => {
+      try {
+        connector?.revokeParamControl?.(requesterId);
+      } catch (err) {
+        showError(String(err));
+      }
+    });
+
+    row.appendChild(text);
+    row.appendChild(revokeBtn);
+    rows.push(row);
+  }
+
+  for (const targetId of grantedParamTargets) {
+    const peer = peers.find((p) => p.peerId === targetId);
+    const labelName = peer ? `${peer.displayName} [${peer.appType}]` : peerLabelById(targetId);
+    const row = document.createElement('div');
+    row.className = 'peer-card row';
+    row.style.justifyContent = 'space-between';
+    row.dataset.paramGrantTo = String(targetId);
+
+    const text = document.createElement('span');
+    text.textContent = `You can control ${labelName}`;
+
+    const revokeBtn = document.createElement('button');
+    revokeBtn.type = 'button';
+    revokeBtn.className = 'secondary param-revoke-btn';
+    revokeBtn.dataset.peerId = String(targetId);
+    revokeBtn.textContent = 'Revoke Control';
+    revokeBtn.addEventListener('click', () => {
+      try {
+        connector?.revokeParamControl?.(targetId);
+      } catch (err) {
+        showError(String(err));
+      }
+    });
+
+    row.appendChild(text);
+    row.appendChild(revokeBtn);
+    rows.push(row);
+  }
+
+  for (const targetId of outgoingParamRequests) {
+    const peer = peers.find((p) => p.peerId === targetId);
+    const labelName = peer ? `${peer.displayName} [${peer.appType}]` : peerLabelById(targetId);
+    const row = document.createElement('div');
+    row.className = 'peer-card row';
+    row.style.justifyContent = 'space-between';
+    row.dataset.paramPendingTo = String(targetId);
+
+    const text = document.createElement('span');
+    text.textContent = `Awaiting approval from ${labelName}...`;
+
+    const cancelBtn = document.createElement('button');
+    cancelBtn.type = 'button';
+    cancelBtn.className = 'secondary';
+    cancelBtn.textContent = 'Cancel';
+    cancelBtn.addEventListener('click', () => {
+      try {
+        connector?.revokeParamControl?.(targetId);
+      } catch (err) {
+        showError(String(err));
+      }
+    });
+
+    row.appendChild(text);
+    row.appendChild(cancelBtn);
+    rows.push(row);
+  }
+
+  paramControlList.replaceChildren(...rows);
+}
+
 function renderRemoteControllerPanel() {
   const targets = remoteController.getTargets();
   if (targets.length === 0) {
@@ -837,10 +1080,14 @@ function renderRemoteControllerPanel() {
     return;
   }
 
-  const ccEnabled = !connector || canSendCc();
+  const ccPermEnabled = !connector || canSendCc();
 
   // Strictly DOM text nodes only — never innerHTML — to prevent XSS from untrusted peer names or CC names.
   const cards = targets.map((target) => {
+    const peerObj = peers.find((p) => p.peerId === target.peerId);
+    const isGranted = !connector || grantedParamTargets.has(target.peerId);
+    const ccEnabled = ccPermEnabled && isGranted;
+
     const card = document.createElement('div');
     card.className = 'cc-target-card';
 
@@ -852,12 +1099,20 @@ function renderRemoteControllerPanel() {
     const roleTag = target.peerId === 0 ? 'HOST' : `PEER #${target.peerId}`;
     title.textContent = `${target.displayName} [${target.appType}]`;
 
+    const rightGroup = document.createElement('div');
+    rightGroup.className = 'row';
+
+    if (peerObj && isEligibleParamTarget(peerObj)) {
+      rightGroup.appendChild(buildParamControlButton(target.peerId));
+    }
+
     const badge = document.createElement('span');
     badge.className = 'badge';
-    badge.textContent = roleTag;
+    badge.textContent = isGranted ? `${roleTag} · Approved` : `${roleTag} · Locked`;
+    rightGroup.appendChild(badge);
 
     header.appendChild(title);
-    header.appendChild(badge);
+    header.appendChild(rightGroup);
     card.appendChild(header);
 
     for (const ctrl of target.controls) {
@@ -886,6 +1141,9 @@ function renderRemoteControllerPanel() {
       input.disabled = !ccEnabled;
 
       input.addEventListener('input', () => {
+        if (!isGranted) {
+          return;
+        }
         const raw = Number(input.value);
         const dispatched = remoteController.setControlValue(
           target.peerId,
@@ -954,10 +1212,21 @@ function renderRoster() {
       leftGroup.appendChild(mixerBadge);
     }
 
+    if (grantedParamTargets.has(peer.peerId)) {
+      const ctrlBadge = document.createElement('span');
+      ctrlBadge.className = 'badge';
+      ctrlBadge.textContent = 'CTRL GRANTED';
+      leftGroup.appendChild(ctrlBadge);
+    }
+
     top.appendChild(leftGroup);
 
     const actionGroup = document.createElement('div');
     actionGroup.className = 'row';
+
+    if (isEligibleParamTarget(peer)) {
+      actionGroup.appendChild(buildParamControlButton(peer.peerId));
+    }
 
     if (role === 'host') {
       const isMixer = Boolean(audioRouting.enabled && audioRouting.mixerPeerId === peer.peerId);
@@ -1060,10 +1329,16 @@ function handleAppEvent(event) {
       appendLog(`Peer joined: ${event.peer.displayName} [${event.peer.appType}]`, 'highlight');
       break;
     case 'peerLeft':
+      incomingParamRequests.delete(event.peerId);
+      outgoingParamRequests.delete(event.peerId);
+      grantedParamTargets.delete(event.peerId);
+      grantedParamRequesters.delete(event.peerId);
+      renderParamControlPanel();
       appendLog(`Peer #${event.peerId} left (${event.reason.type})`);
       break;
     case 'hostDisconnected':
       clearDisplayNameDebounce();
+      clearParamControlSets();
       lastSentProfileSignature = null;
       assignedPeerId = null;
       localPermissions = DEMO_PERMISSIONS.NONE;
@@ -1082,6 +1357,7 @@ function handleAppEvent(event) {
       statusText.textContent = `Host disconnected (${event.reason.type}) — audio free-running`;
       appendLog(`Host disconnected (${event.reason.type})`, 'error');
       renderHostAudioControls();
+      renderParamControlPanel();
       syncMixerRoleAndSources();
       renderRoster();
       renderRemoteControllerPanel();
@@ -1093,6 +1369,7 @@ function handleAppEvent(event) {
       remoteController.updateRoster(peers, assignedPeerId);
       refreshStatusTextFromRoster();
       renderHostAudioControls();
+      renderParamControlPanel();
       renderRoster();
       renderRemoteControllerPanel();
       syncMixerRoleAndSources();
@@ -1163,6 +1440,59 @@ function handleAppEvent(event) {
         appendLog(`Audio signal (${event.signal.kind}) from #${event.sender}`);
       }
       break;
+    case 'paramControlRequested':
+      incomingParamRequests.add(event.requester);
+      renderParamControlPanel();
+      appendLog(
+        `${peerLabelById(event.requester)} requested parameter control`,
+        'highlight',
+      );
+      break;
+    case 'paramControlResponded':
+      incomingParamRequests.delete(event.requester);
+      outgoingParamRequests.delete(event.target);
+      if (event.accepted) {
+        if (assignedPeerId === event.requester) {
+          grantedParamTargets.add(event.target);
+        }
+        if (assignedPeerId === event.target) {
+          grantedParamRequesters.add(event.requester);
+        }
+        appendLog(
+          `Parameter control approved: ${peerLabelById(event.requester)} -> ${peerLabelById(event.target)}`,
+          'highlight',
+        );
+      } else {
+        if (assignedPeerId === event.requester) {
+          grantedParamTargets.delete(event.target);
+        }
+        if (assignedPeerId === event.target) {
+          grantedParamRequesters.delete(event.requester);
+        }
+        appendLog(
+          `Parameter control declined: ${peerLabelById(event.requester)} -> ${peerLabelById(event.target)}`,
+        );
+      }
+      renderParamControlPanel();
+      renderRoster();
+      renderRemoteControllerPanel();
+      break;
+    case 'paramControlRevoked':
+      if (assignedPeerId === event.target) {
+        incomingParamRequests.delete(event.requester);
+        grantedParamRequesters.delete(event.requester);
+      }
+      if (assignedPeerId === event.requester) {
+        outgoingParamRequests.delete(event.target);
+        grantedParamTargets.delete(event.target);
+      }
+      renderParamControlPanel();
+      renderRoster();
+      renderRemoteControllerPanel();
+      appendLog(
+        `Parameter control revoked: ${peerLabelById(event.requester)} -> ${peerLabelById(event.target)}`,
+      );
+      break;
     case 'syncQualityChanged': {
       const rttMs = (event.quality.rttUs / 1000).toFixed(1);
       const offsetMs = (event.quality.offsetUs / 1000).toFixed(1);
@@ -1186,10 +1516,14 @@ function handleAppEvent(event) {
         });
         appendLog(`MIDI Note from #${ev.sender}: ${midiNoteName(ev.note)} vel ${ev.velocity}`);
       } else if (ev.kind === 'controlChange') {
-        const applied = synth.applyMidiCC(ev.cc, ev.value, ev.is14bit);
-        if (applied) {
-          syncLocalCcSlidersFromSynth();
+        // Apply incoming MidiCC to local synth parameters ONLY when explicitly targeted & authorized (#47).
+        if (ev.isTargeted === true) {
+          const applied = synth.applyMidiCC(ev.cc, ev.value, ev.is14bit);
+          if (applied) {
+            syncLocalCcSlidersFromSynth();
+          }
         }
+        // Broadcast telemetry always feeds Music Visualizer without mutating unapproved synths.
         visualizer.onMidiCC({ cc: ev.cc, value: ev.value, is14bit: ev.is14bit });
         if (remoteController.recordIncomingCc(ev.sender, ev.cc, ev.value)) {
           const slider = $(`remote-cc-${ev.sender}-${ev.cc}`);
@@ -1199,7 +1533,9 @@ function handleAppEvent(event) {
             valSpan.textContent = String(ev.value);
           }
         }
-        appendLog(`MIDI CC ${ev.cc}=${ev.value} from #${ev.sender}`);
+        appendLog(
+          `MIDI CC ${ev.cc}=${ev.value} from #${ev.sender}${ev.isTargeted ? ' (targeted)' : ''}`,
+        );
       }
       break;
     }
@@ -1248,6 +1584,7 @@ function handleRemoteAudioEvent(event) {
 function disconnectSession() {
   stopQrScanner();
   clearDisplayNameDebounce();
+  clearParamControlSets();
   lastSentProfileSignature = null;
   synth.setStreamingActive(false);
   synth.setRoutedThroughMixer(false);
@@ -1284,6 +1621,7 @@ function disconnectSession() {
   $('host-qr-wrap').hidden = true;
   $('guest-qr-wrap').hidden = true;
   renderHostAudioControls();
+  renderParamControlPanel();
   renderMixerConsole();
   renderRoster();
   renderRemoteControllerPanel();
@@ -1503,6 +1841,7 @@ $('app-profile-select').addEventListener('change', (ev) => {
   renderLivePads();
   renderLocalCcSliders();
   renderHostAudioControls();
+  renderParamControlPanel();
   renderRoster();
   renderRemoteControllerPanel();
   syncMixerRoleAndSources();

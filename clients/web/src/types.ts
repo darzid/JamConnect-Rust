@@ -139,6 +139,7 @@ export type MidiEvent =
       cc: number;
       value: number;
       is14bit: boolean;
+      isTargeted: boolean;
     };
 
 export type DisconnectReason =
@@ -182,6 +183,9 @@ export type AppEvent =
   | { type: 'permissionsChanged'; peerId: number; permissions: number }
   | { type: 'audioRoutingChanged'; routing: AudioRoutingState }
   | { type: 'audioSignalReceived'; sender: number; signal: AudioSignalKind }
+  | { type: 'paramControlRequested'; requester: number }
+  | { type: 'paramControlResponded'; requester: number; target: number; accepted: boolean }
+  | { type: 'paramControlRevoked'; requester: number; target: number }
   | { type: 'midiReceived'; event: MidiEvent }
   | {
       type: 'patternReceived';
@@ -234,6 +238,9 @@ export interface JamConnectorLike {
     applyAtBeat?: number,
   ): void;
   updatePeerProfile?(profile: PeerProfileUpdate): void;
+  requestParamControl?(target: TargetPeer): void;
+  respondParamControl?(requesterPeerId: number, accepted: boolean): void;
+  revokeParamControl?(peerId: number): void;
   setAudioRouting(enabled: boolean, mixerPeerId?: number | null): void;
   getAudioRouting(): AudioRoutingState;
   startAudioStream(stream: MediaStream, targetPeerId?: number): Promise<void>;

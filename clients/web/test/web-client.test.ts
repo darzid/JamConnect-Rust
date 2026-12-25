@@ -139,6 +139,15 @@ class MockConnector implements JamConnectorLike {
   updatePeerProfile(profile: PeerProfileUpdate) {
     this.calls.push({ method: 'updatePeerProfile', args: [profile] });
   }
+  requestParamControl(target: unknown) {
+    this.calls.push({ method: 'requestParamControl', args: [target] });
+  }
+  respondParamControl(requesterPeerId: number, accepted: boolean) {
+    this.calls.push({ method: 'respondParamControl', args: [requesterPeerId, accepted] });
+  }
+  revokeParamControl(peerId: number) {
+    this.calls.push({ method: 'revokeParamControl', args: [peerId] });
+  }
   setPeerPermissions(peerId: number, permissionsBits: number) {
     this.calls.push({ method: 'setPeerPermissions', args: [peerId, permissionsBits] });
   }
@@ -1092,4 +1101,70 @@ test('renderPeerRosterSafe handles live-updated hostile displayName, appType, an
   assert.equal(container.htmlWrites.length, 0);
   assert.ok(created.every((n) => n.htmlWrites.length === 0));
   assert.ok(container.textContent.includes(`${hostileName} [${hostileApp}] (4 ms)`));
+});
+
+test('JamConnectController tracks param control request, accept, decline, revoke, and disconnect cleanup', () => {
+  const mock = new MockConnector();
+  const controller = new JamConnectController();
+  controller.attachConnector('guest', mock);
+  mock.emit({
+    type: 'welcomeReceived',
+    assignedPeerId: 2,
+    permissions: Permissions.DEFAULT_GUEST,
+    transport: {
+      revision: 0,
+      isPlaying: false,
+      bpm: 120,
+      anchorHostTimeUs: 0,
+      anchorBeat: 0,
+      quantum: 4,
+    },
+  });
+
+  // Self-request and broadcast request are ignored.
+  controller.requestParamControl('broadcast');
+  controller.requestParamControl({ peer: 2 });
+  assert.equal(mock.calls.length, 0);
+
+  // Outgoing request -> decline -> retry -> accept -> revoke
+  controller.requestParamControl('host');
+  assert.deepEqual(controller.getState().paramControl.outgoingPending, [0]);
+  mock.emit({ type: 'paramControlResponded', requester: 2, target: 0, accepted: false });
+  assert.deepEqual(controller.getState().paramControl.outgoingPending, []);
+  assert.deepEqual(controller.getState().paramControl.activeGrantsAsRequester, []);
+
+  controller.requestParamControl('host');
+  mock.emit({ type: 'paramControlResponded', requester: 2, target: 0, accepted: true });
+  assert.deepEqual(controller.getState().paramControl.activeGrantsAsRequester, [0]);
+
+  controller.revokeParamControl(0);
+  mock.emit({ type: 'paramControlRevoked', requester: 2, target: 0 });
+  assert.deepEqual(controller.getState().paramControl.activeGrantsAsRequester, []);
+
+  // Incoming request -> accept -> peerLeft clears
+  mock.emit({ type: 'paramControlRequested', requester: 3 });
+  assert.deepEqual(controller.getState().paramControl.incomingRequests, [3]);
+  controller.respondParamControl(3, true);
+  mock.emit({ type: 'paramControlResponded', requester: 3, target: 2, accepted: true });
+  assert.deepEqual(controller.getState().paramControl.incomingRequests, []);
+  assert.deepEqual(controller.getState().paramControl.activeGrantsAsTarget, [3]);
+  mock.emit({ type: 'peerLeft', peerId: 3, reason: { type: 'closed' } });
+  assert.deepEqual(controller.getState().paramControl.activeGrantsAsTarget, []);
+
+  // hostDisconnected clears everything
+  mock.emit({ type: 'paramControlRequested', requester: 0 });
+  mock.emit({ type: 'hostDisconnected', reason: { type: 'timedOut' } });
+  assert.deepEqual(controller.getState().paramControl, {
+    incomingRequests: [],
+    outgoingPending: [],
+    activeGrantsAsRequester: [],
+    activeGrantsAsTarget: [],
+  });
+
+  assert.deepEqual(mock.calls, [
+    { method: 'requestParamControl', args: ['host'] },
+    { method: 'requestParamControl', args: ['host'] },
+    { method: 'revokeParamControl', args: [0] },
+    { method: 'respondParamControl', args: [3, true] },
+  ]);
 });
