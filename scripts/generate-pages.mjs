@@ -73,6 +73,7 @@ export function buildManifest({
     releaseUrl,
     pagesUrl: normalizedPagesUrl,
     demoUrl: `${normalizedPagesUrl}demo/`,
+    appsUrl: `${normalizedPagesUrl}apps/`,
     web: {
       latestEntryUrl: `${normalizedPagesUrl}web/latest/index.js`,
       versionedEntryUrl: `${normalizedPagesUrl}web/${tag}/index.js`,
@@ -331,6 +332,7 @@ export function renderPagesHtml(manifest) {
       </div>
       <div class="nav-links">
         <a class="link-btn primary" href="./demo/">Launch Live Studio Demo</a>
+        <a class="link-btn" href="./apps/">Migrated Apps</a>
         <a class="link-btn" href="${escapeHtml(manifest.releaseUrl)}">GitHub Release</a>
         <a class="link-btn" href="${escapeHtml(manifest.repoUrl)}">Repository</a>
         <a class="link-btn" href="./manifest.json">manifest.json</a>
@@ -346,6 +348,18 @@ export function renderPagesHtml(manifest) {
           </div>
         </div>
         <a class="link-btn primary" href="./demo/">Open Demo &rarr;</a>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="live-box">
+        <div>
+          <h3>JamConnect-Rust Apps (Jam303, Jam909, JamFM)</h3>
+          <div class="muted">
+            Launch the migrated full-featured JamConnect synth &amp; drum apps powered by <code>JamConnector</code> and <code>@jamconnect/web-client</code> at <a href="./apps/"><code>${escapeHtml(manifest.appsUrl)}</code></a>.
+          </div>
+        </div>
+        <a class="link-btn" href="./apps/">Open Apps &rarr;</a>
       </div>
     </section>
 
@@ -475,16 +489,19 @@ export function renderPagesHtml(manifest) {
 `;
 }
 
-function copyDirRecursive(src, dest) {
+function copyDirRecursive(src, dest, shouldSkip) {
   fs.mkdirSync(dest, { recursive: true });
   for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
     if (entry.name === '.gitignore') {
       continue;
     }
     const srcPath = path.join(src, entry.name);
+    if (shouldSkip && shouldSkip(srcPath, entry)) {
+      continue;
+    }
     const destPath = path.join(dest, entry.name);
     if (entry.isDirectory()) {
-      copyDirRecursive(srcPath, destPath);
+      copyDirRecursive(srcPath, destPath, shouldSkip);
     } else {
       fs.copyFileSync(srcPath, destPath);
     }
@@ -500,6 +517,7 @@ function runCli() {
   let pagesUrl = '';
   let webDistDir = path.join(process.cwd(), 'clients', 'web', 'dist');
   let demoDir = path.join(process.cwd(), 'clients', 'web', 'demo');
+  let appsDir = path.join(process.cwd(), 'clients', 'web', 'apps');
   let wasmPkgDir = path.join(process.cwd(), 'clients', 'web', 'pkg');
   let artifactsDir = path.join(process.cwd(), 'release-artifacts');
   let outDir = path.join(process.cwd(), '_site');
@@ -528,6 +546,9 @@ function runCli() {
       i += 1;
     } else if (flag === '--demo-dir' && next) {
       demoDir = path.resolve(next);
+      i += 1;
+    } else if (flag === '--apps-dir' && next) {
+      appsDir = path.resolve(next);
       i += 1;
     } else if (flag === '--wasm-pkg-dir' && next) {
       wasmPkgDir = path.resolve(next);
@@ -570,6 +591,15 @@ function runCli() {
   // so demo.mjs's `../pkg/jamconnector_bindings_wasm.js` import resolves identically to local dev.
   if (fs.existsSync(demoDir)) {
     copyDirRecursive(demoDir, path.join(outDir, 'demo'));
+  }
+  // Copy migrated JamConnect-Rust apps to /apps (skip raw .ts sources; keep compiled dist/, HTML, CSS, assets).
+  if (fs.existsSync(appsDir)) {
+    copyDirRecursive(appsDir, path.join(outDir, 'apps'), (_srcPath, entry) => {
+      if (entry.isFile() && entry.name.endsWith('.ts')) {
+        return true;
+      }
+      return false;
+    });
   }
   const effectivePkgDir = fs.existsSync(wasmPkgDir) ? wasmPkgDir : path.join(webDistDir, 'pkg');
   if (fs.existsSync(effectivePkgDir)) {

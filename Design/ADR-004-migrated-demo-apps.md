@@ -1,0 +1,46 @@
+# ADR-004: Unified Migration Architecture for DemoApps (`/apps/`)
+
+- **Status:** Accepted
+- **Date:** 2026-12-25
+- **Related Issues:** `#64`, `#65`, `#66`, `#67`
+
+## Context
+The original `darzid/JamConnectDemoApps` repository hosts **Jam303**, **Jam909**, and **JamFM**, all built on legacy PeerJS, runtime SystemJS + TS4 transpilation, `qrcodejs`, `html5-qrcode`, `eruda`, and `Tone.Transport`-driven sync. Migrating each app independently would duplicate `JamConnector` session wiring, QR/text-blob pairing, latency compensation, parameter control consent, and Audio Mixer UI across three codebases.
+
+## Decision
+1. **Branch & Deployment Strategy (`rust-dev`):**
+   - Migration PRs target a dedicated `rust-dev` branch branched from `main`.
+   - `darzid/JamConnectDemoApps` remains read-only and untouched.
+   - `.github/workflows/pages-rust-dev.yml` deploys preview builds (including `/apps/` alongside the untouched `/demo/`) straight to GitHub Pages without cutting SemVer release tags or GitHub Releases.
+   - `eruda` is removed completely from all migrated HTML files, and legacy service workers are not registered during migration to avoid stale Pages caches.
+
+2. **Unified Shared Shell (`clients/web/apps/shared/`):**
+   - `sdk.ts` re-exports `@jamconnect/web-client` (`../../src/index.ts`), compiled via `clients/web/tsconfig.apps.json` to self-contained browser ESM under `clients/web/apps/dist/` with sibling WASM `apps/dist/src/pkg/` (zero bundlers, zero `node_modules`).
+   - `clients/web/package.json` keeps `"files": ["dist", "README.md"]` so demo apps are never bundled into the NPM package tarball.
+   - `controls/` ports `Knob`, `Switch`, `Toggle`, `TabControl`, `VisualizerBase`, `Visualizer`, `LevelMeter`, and `ReductionMeter` to strict TypeScript 5.8.
+   - `audiograph-base.ts` splits `masterLevel` into a mutable local speaker gain (`localSpeakerGain`) and a lazy `MediaStreamAudioDestinationNode` tap so local monitoring can mute without interrupting outbound WebRTC `jam-audio` streaming or the local Mixer strip.
+   - `sequencer-base.ts` removes all legacy `JamConnectClient` coupling and renders preset/instrument `<option>` labels strictly with `textContent`.
+
+3. **Unified Clock & Lookahead Scheduler (`clock-scheduler.ts`):**
+   - Drives 16th-note playback from `JamConnector.getClockReading()` (falling back to a monotonic local clock when offline).
+   - Applies 16th-note swing and `audioLatencyCompUs` (`-200..+200 ms`) when computing Web Audio schedule times.
+   - Mirrors session `bpm` into `Tone.Transport.bpm.value` so tempo-synced Tone LFOs and delays remain locked.
+
+4. **Automatic CC Parameter Bridge (`param-cc-bridge.ts`):**
+   - Derives `CcParameterSpec[]` (`<= 128` slots, matching `MAX_SUPPORTED_CC_LEN` in `jamconnector-core`) directly from each app's `audioGraph.params`.
+   - Pass 1 reserves every explicit hardware `midiControlMapping` (`0..127`); Pass 2 deterministically assigns remaining free CCs on channel `0`.
+   - Incoming `MidiCC` messages mutate local parameters **only** when `isTargeted === true` (preserving `#47` peer-to-peer parameter control consent).
+
+5. **Unified Reworked `JAM` Tab (`jam-tab.ts`):**
+   - Replaces legacy `#invite-btn`, `#join-btn`, `#resync-btn`, and `#jamconnect` with a single `JamTabController` mounted into `#jam-tab-root`, preserving each app's existing `MIDI INPUT`/`MIDI OUTPUT` selectors.
+   - Renders Host/Guest controls, live `displayName` updates, `JC1:`/`JA1:` QR SVG + paste + `BrowserQrScanner` (with WASM fallback), `-200..+200 ms` **Audio Latency Compensation** slider, sync telemetry (`RTT`, `Jitter`, `Offset`), XSS-safe peer roster (`renderPeerRosterSafe`), parameter control consent actions, and the embedded **Audio Mixer Console** (`AudioMixerEngine`, including `#62` per-channel `0–500 ms` track delay).
+
+6. **Standardized App Types & Binary Pattern Schemas:**
+   - **Jam303 (`#65`):** `appType: "jam303"`, `patternSchema: "jam303.full.v1"` (16 steps × `note`/`octave`/`gate`/`accent`/`slide` + `swing`).
+   - **Jam909 (`#66`):** `appType: "jam909"`, `patternSchema: "jam909.full.v1"` (compact bit-packed 10 tracks × 16 steps × `gate`/`accent` + `swing`).
+   - **JamFM (`#67`):** `appType: "jam-fm"` (aligned with `/demo/` and `jamconnector-sim`), `patternSchema: "jam-fm.full.v1"` (accepts `"jamfm.full.v1"` on decode; 16 steps × `note`/`octave`/`gate`/`duration`/`velocity`/`accent`/`slide` + `swing`).
+
+## Consequences
+- Adding or updating sync, consent, mixer, or pairing behavior updates all three migrated apps from a single shared module.
+- All three apps interoperate seamlessly with each other, `/demo/` studio instruments, Remote CC Controller, and Music Visualizer.
+- Zero external bundler or `node_modules` dependencies are introduced into `clients/web/`.

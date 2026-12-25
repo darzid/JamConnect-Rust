@@ -2,9 +2,9 @@ name: CI
 
 on:
   pull_request:
-    branches: [main]
+    branches: [main, rust-dev]
   push:
-    branches: [main]
+    branches: [main, rust-dev]
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -89,6 +89,12 @@ jobs:
           npm run build
           npm run test:packaging
           npm pack --dry-run
+      - name: Verify generated GitHub Pages site includes /apps/
+        run: |
+          node scripts/generate-pages.mjs --version 0.0.0-ci --tag ci-check --out-dir _site
+          test -f _site/apps/index.html
+          test -f _site/apps/dist/src/pkg/jamconnector_bindings_wasm_bg.wasm
+          rm -rf _site
 
   ci-gate:
     name: CI Gate

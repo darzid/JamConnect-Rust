@@ -432,6 +432,7 @@ FodyWeavers.xsd
 **/*.rs.bk
 /clients/web/pkg/
 /clients/web/dist/
+/clients/web/apps/dist/
 /_site/
 /release-artifacts/
 *.tgz

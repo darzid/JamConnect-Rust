@@ -29,11 +29,12 @@
   ],
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "node --test test/web-client.test.ts test/demo-pattern.test.ts test/demo-mixer.test.ts",
+    "test": "node --test test/web-client.test.ts test/demo-pattern.test.ts test/demo-mixer.test.ts test/apps-*.test.ts",
     "test:packaging": "node --test test/packaging.test.ts",
     "build:wasm": "wasm-pack build ../../crates/jamconnector-bindings-wasm --release --target web --out-dir ../../clients/web/pkg",
     "build:ts": "tsc -p tsconfig.build.json",
-    "build": "npm run build:wasm && node --input-type=module -e \"import fs from 'node:fs'; fs.rmSync('dist',{recursive:true,force:true});\" && npm run build:ts && node --input-type=module -e \"import fs from 'node:fs'; fs.cpSync('pkg','dist/pkg',{recursive:true}); fs.rmSync('dist/pkg/.gitignore',{force:true});\"",
+    "build:apps": "node --input-type=module -e \"import fs from 'node:fs'; fs.rmSync('apps/dist',{recursive:true,force:true});\" && tsc -p tsconfig.apps.json && node --input-type=module -e \"import fs from 'node:fs'; fs.cpSync('pkg','apps/dist/src/pkg',{recursive:true}); fs.rmSync('apps/dist/src/pkg/.gitignore',{force:true});\"",
+    "build": "npm run build:wasm && node --input-type=module -e \"import fs from 'node:fs'; fs.rmSync('dist',{recursive:true,force:true});\" && npm run build:ts && node --input-type=module -e \"import fs from 'node:fs'; fs.cpSync('pkg','dist/pkg',{recursive:true}); fs.rmSync('dist/pkg/.gitignore',{force:true});\" && npm run build:apps",
     "serve:demo": "node scripts/serve-demo.mjs"
   },
   "keywords": [
