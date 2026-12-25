@@ -1,0 +1,226 @@
+/* Base resets to override ../shared/styles.css for the Brushed Gunmetal theme */
+html, body {
+  height: auto;
+  min-height: 100%;
+  font-size: 16px;
+  font-family: 'Recursive', sans-serif;
+}
+
+.material-symbols-outlined {
+  display: inline-block;
+  width: 1em;
+  height: 1em;
+  line-height: 1 !important;
+  box-sizing: content-box;
+  overflow: hidden;
+  white-space: nowrap;
+  direction: ltr;
+  vertical-align: middle;
+}
+
+/* Brushed Gunmetal Steel Faceplate & Recessed Deck */
+.brushed-gunmetal {
+  background-image:
+    repeating-linear-gradient(
+      0deg,
+      rgba(255, 255, 255, 0.04) 0px,
+      rgba(255, 255, 255, 0.04) 1px,
+      rgba(0, 0, 0, 0.05) 1px,
+      rgba(0, 0, 0, 0.05) 2px
+    ),
+    linear-gradient(165deg, #7E858E 0%, #636972 52%, #4B5058 100%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.25),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.35),
+    0 8px 24px rgba(0, 0, 0, 0.5);
+}
+
+.brushed-gunmetal-recess {
+  background-image:
+    repeating-linear-gradient(
+      0deg,
+      rgba(255, 255, 255, 0.03) 0px,
+      rgba(255, 255, 255, 0.03) 1px,
+      rgba(0, 0, 0, 0.04) 1px,
+      rgba(0, 0, 0, 0.04) 2px
+    ),
+    linear-gradient(180deg, #444A52 0%, #525861 100%);
+  box-shadow:
+    inset 0 1px 3px rgba(0, 0, 0, 0.38),
+    0 1px 0 rgba(255, 255, 255, 0.16);
+}
+
+/* Brushed Silver Channel Strip Tiles */
+.brushed-silver-tile {
+  background-image:
+    repeating-linear-gradient(
+      0deg,
+      rgba(255, 255, 255, 0.07) 0px,
+      rgba(255, 255, 255, 0.07) 1px,
+      rgba(15, 23, 42, 0.03) 1px,
+      rgba(15, 23, 42, 0.03) 2px
+    ),
+    linear-gradient(180deg, #E4E9F0 0%, #CBD3DE 100%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.75),
+    0 2px 4px rgba(0, 0, 0, 0.25);
+}
+
+/* OLED Bezel */
+.oled-bezel {
+  box-shadow:
+    inset 0 2px 8px rgba(0, 0, 0, 0.85),
+    0 1px 0 rgba(255, 255, 255, 0.12);
+}
+
+/* Dark Hardware Keys */
+.tactile-key-dark {
+  background: linear-gradient(180deg, #27303F 0%, #151B24 100%);
+  box-shadow:
+    0 2px 0 rgba(0, 0, 0, 0.65),
+    inset 0 1px 0 rgba(255, 255, 255, 0.14);
+  transition: transform 90ms ease-out, box-shadow 90ms ease-out;
+}
+.tactile-key-dark:active,
+.tactile-key-dark.active {
+  transform: translateY(1px);
+  box-shadow:
+    0 1px 0 rgba(0, 0, 0, 0.65),
+    inset 0 1px 2px rgba(0, 0, 0, 0.5);
+}
+.tactile-key-dark:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+/* Override TabControl's generated buttons to match Brushed Gunmetal tabs */
+.tab-strip button.synth-btn {
+  width: 100%;
+  padding: 8px 4px;
+  border-radius: 6px;
+  font-family: 'Recursive', sans-serif;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.6px;
+  text-transform: uppercase;
+  color: #E6ECF5;
+  border: 1px solid #283242;
+  background: linear-gradient(180deg, #27303F 0%, #151B24 100%);
+  box-shadow:
+    0 2px 0 rgba(0, 0, 0, 0.65),
+    inset 0 1px 0 rgba(255, 255, 255, 0.14);
+}
+
+.tab-strip button.synth-btn.active-led {
+  color: #E6ECF5;
+  border: 1px solid #283242;
+  border-top: 2px solid #FBBF24;
+  background: linear-gradient(180deg, #1E293B 0%, #0A0E14 100%);
+  box-shadow:
+    inset 0 1px 3px rgba(0, 0, 0, 0.75),
+    0 1px 0 rgba(255, 255, 255, 0.18);
+}
+
+/* Drum Pads */
+.drum-pad {
+  background: linear-gradient(180deg, #1C1917 0%, #110F0E 100%);
+  box-shadow:
+    0 3px 0 rgba(0, 0, 0, 0.55),
+    inset 0 1px 0 rgba(255, 255, 255, 0.1);
+  transition: transform 60ms ease-out, box-shadow 60ms ease-out;
+}
+.drum-pad:active,
+.drum-pad.active {
+  transform: translateY(1px);
+  box-shadow:
+    0 1px 0 rgba(0, 0, 0, 0.55),
+    inset 0 1px 4px rgba(0, 0, 0, 0.8);
+}
+
+/* Brushed Metal Rotary Knobs */
+.metal-knob-bezel {
+  background: conic-gradient(from 135deg, #F1F5F9, #8E99A8, #E4E9F0, #64748B, #F1F5F9);
+  box-shadow:
+    0 3px 6px rgba(15, 23, 42, 0.35),
+    inset 0 1px 1px rgba(255, 255, 255, 0.8);
+}
+
+.knob-dial {
+  cursor: ns-resize;
+  touch-action: none;
+  user-select: none;
+}
+
+/* Studio Range Sliders */
+.studio-range {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 6px;
+  border-radius: 9999px;
+  background: #151B24;
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.7);
+  outline: none;
+}
+.studio-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 16px;
+  height: 16px;
+  border-radius: 9999px;
+  background: linear-gradient(180deg, #F8FAFC 0%, #94A3B8 100%);
+  border: 2px solid #0A0E14;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.5);
+  cursor: pointer;
+}
+.studio-range::-moz-range-thumb {
+  width: 16px;
+  height: 16px;
+  border-radius: 9999px;
+  background: linear-gradient(180deg, #F8FAFC 0%, #94A3B8 100%);
+  border: 2px solid #0A0E14;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.5);
+  cursor: pointer;
+}
+
+.studio-switch-btn.active-led {
+  background: #0A0E14 !important;
+  color: #62DF7D !important;
+  border-color: #62DF7D !important;
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.6) !important;
+}
+
+/* Dense Grid for Expandable/Minimizable Drum Channel Strips */
+#rotary-knobs {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  grid-auto-flow: dense;
+  gap: 8px;
+}
+
+.device-knobs { grid-row: span 1; }
+
+#BD-knobs.expanded { grid-row: span 6; }
+#SD-knobs.expanded { grid-row: span 6; }
+#CP-knobs.expanded { grid-row: span 6; }
+
+#LT-knobs.expanded { grid-row: span 5; }
+#MT-knobs.expanded { grid-row: span 5; }
+#HT-knobs.expanded { grid-row: span 5; }
+
+#RS-knobs.expanded { grid-row: span 5; }
+#CH-knobs.expanded { grid-row: span 5; }
+#OH-knobs.expanded { grid-row: span 5; }
+
+#RC-knobs.expanded { grid-row: span 5; }
+#reverb-knobs.expanded { grid-row: span 3; }
+#distortion-knobs.expanded { grid-row: span 2; }
+
+/* Sample Re-render Indicator */
+button.rendering {
+  color: #FF8C56 !important;
+  border-color: #FF8C56 !important;
+}
+
+#display-step.highlight {
+  color: #FF8C56;
+}
