@@ -571,3 +571,130 @@ test('JamTabController hibernates, restores snapshot, auto-rehydrates returning 
   mondayTab.dispose();
   tuesdayTab.dispose();
 });
+
+test('JamTabController offline role selection, reopen role overrides, imported-room display name protection, and button labels', async () => {
+  const storage = createMemoryStorage();
+  const store = new RoomStore(storage);
+
+  const createdNodes: Array<{
+    tagName: string;
+    textContent: string;
+    value: string;
+    dataset: Record<string, string>;
+  }> = [];
+  const makeMockEl = (tag: string): any => {
+    const el: any = {
+      tagName: tag.toUpperCase(),
+      className: '',
+      type: '',
+      value: '',
+      title: '',
+      placeholder: '',
+      accept: '',
+      checked: false,
+      disabled: false,
+      hidden: false,
+      readOnly: false,
+      maxLength: 0,
+      min: '',
+      max: '',
+      step: '',
+      textContent: '',
+      style: {},
+      dataset: {},
+      children: [] as unknown[],
+      addEventListener() {},
+      appendChild(child: unknown) {
+        this.children.push(child);
+        return child;
+      },
+      append(...nodes: unknown[]) {
+        this.children.push(...nodes);
+      },
+      replaceChildren(...nodes: unknown[]) {
+        this.children = [...nodes];
+      },
+      setAttribute() {},
+      querySelector() {
+        return null;
+      },
+      querySelectorAll() {
+        return [];
+      },
+      click() {},
+      select() {},
+      classList: {
+        add() {},
+        remove() {},
+        toggle() {},
+      },
+    };
+    createdNodes.push(el);
+    return el;
+  };
+  const mockDoc = {
+    createElement: (tag: string) => makeMockEl(tag),
+    createTextNode: (text: string) => ({ nodeType: 3, textContent: text }),
+    importNode: (node: unknown) => node,
+  } as unknown as Document;
+
+  const startedRoles: Array<{ role: 'host' | 'guest'; displayName: string }> = [];
+  const ctrl = new JamConnectController();
+  const tab = new JamTabController({
+    container: makeMockEl('div'),
+    appType: 'jam303',
+    defaultDisplayName: 'LocalCharles',
+    controller: ctrl,
+    doc: mockDoc,
+    roomStore: store,
+    callbacks: {
+      onStartHost: async (name) => {
+        startedRoles.push({ role: 'host', displayName: name });
+      },
+      onStartGuest: async (name) => {
+        startedRoles.push({ role: 'guest', displayName: name });
+      },
+      onDisplayNameChanged: () => {},
+      onDisconnect: () => {},
+      onLatencyCompChanged: () => {},
+      onAssignMixer: () => {},
+      onRequestParamControl: () => {},
+      onRespondParamControl: () => {},
+      onRevokeParamControl: () => {},
+      getAudioMixerSource: () => null,
+    },
+  });
+
+  // Offline hibernate explicitly as 'guest'
+  const guestRoom = tab.hibernateCurrentRoom('Offline Guest Room', null, 'guest');
+  assert.equal(guestRoom.role, 'guest');
+  assert.ok(createdNodes.some((n) => n.textContent === 'Rejoin as Guest'));
+  assert.ok(createdNodes.some((n) => n.textContent === 'Host Instead'));
+
+  // Override Guest room -> Host Instead
+  await tab.reopenRoom(guestRoom.id, 'host');
+  assert.deepEqual(startedRoles.at(-1), { role: 'host', displayName: 'LocalCharles' });
+
+  // Imported Host room from another user (different localClientId)
+  const importedHost = store.saveRoom(
+    makeRoom({
+      id: 'imported-host-1',
+      name: 'Pete Exported Jam',
+      role: 'host',
+      localDisplayName: 'Pete',
+      localClientId: 'different-device-id-pete',
+    }),
+  );
+  await tab.reopenRoom(importedHost.id, 'guest');
+  assert.deepEqual(startedRoles.at(-1), { role: 'guest', displayName: 'LocalCharles' });
+  assert.equal(tab.getDisplayName(), 'LocalCharles');
+  assert.ok(createdNodes.some((n) => n.textContent === 'Reopen as Host'));
+  assert.ok(createdNodes.some((n) => n.textContent === 'Join as Guest'));
+  assert.ok(createdNodes.some((n) => n.textContent === 'Imported'));
+
+  // Loading an imported room directly also keeps the local display name
+  await tab.loadRoomState(importedHost.id);
+  assert.equal(tab.getDisplayName(), 'LocalCharles');
+
+  tab.dispose();
+});

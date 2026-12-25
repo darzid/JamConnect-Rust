@@ -15,7 +15,6 @@ import {
   findSavedMixerChannel,
   findSavedPeer,
   formatDelayMs,
-  getOrCreateLocalClientId,
   mergeSavedMixerState,
   mergeSavedPeers,
   renderPeerRosterSafe,
@@ -114,6 +113,7 @@ export class JamTabController {
   private _roomsSection: HTMLElement | null = null;
   private _activeRoomBadge: HTMLElement | null = null;
   private _roomNameInput: HTMLInputElement | null = null;
+  private _roomRoleSelect: HTMLSelectElement | null = null;
   private _updateRoomBtn: HTMLButtonElement | null = null;
   private _roomsSelectAll: HTMLInputElement | null = null;
   private _exportSelectedBtn: HTMLButtonElement | null = null;
@@ -405,6 +405,15 @@ export class JamTabController {
     this._roomNameInput.setAttribute('aria-label', 'Room Name');
     this._roomNameInput.style.flex = '1 1 150px';
 
+    this._roomRoleSelect = el('select', 'jc-select jc-room-role-select');
+    this._roomRoleSelect.dataset.jcRoomRole = 'true';
+    this._roomRoleSelect.setAttribute('aria-label', 'Room Role');
+    const hostOpt = el('option', undefined, 'As Host');
+    hostOpt.value = 'host';
+    const guestOpt = el('option', undefined, 'As Guest');
+    guestOpt.value = 'guest';
+    this._roomRoleSelect.append(hostOpt, guestOpt);
+
     const saveBtn = el('button', 'jc-btn jc-btn-primary', 'Hibernate');
     saveBtn.type = 'button';
     saveBtn.dataset.jcAction = 'save-room';
@@ -412,7 +421,7 @@ export class JamTabController {
       this.showError(null);
       try {
         const saved = this.hibernateCurrentRoom();
-        this._showRoomNotice(`Saved room "${saved.name}" to localStorage.`);
+        this._showRoomNotice(`Saved room "${saved.name}" (${saved.role.toUpperCase()}) to localStorage.`);
       } catch (err) {
         this.showError(String(err));
       }
@@ -428,12 +437,12 @@ export class JamTabController {
       this.showError(null);
       try {
         const saved = this.hibernateCurrentRoom(undefined, activeId);
-        this._showRoomNotice(`Updated room "${saved.name}".`);
+        this._showRoomNotice(`Updated room "${saved.name}" (${saved.role.toUpperCase()}).`);
       } catch (err) {
         this.showError(String(err));
       }
     });
-    saveRow.append(this._roomNameInput, saveBtn, this._updateRoomBtn);
+    saveRow.append(this._roomNameInput, this._roomRoleSelect, saveBtn, this._updateRoomBtn);
 
     const roomsToolbar = el('div', 'jc-rooms-toolbar');
     const selectAllLabel = el('label', 'jc-rooms-select-all');
@@ -811,6 +820,15 @@ export class JamTabController {
       this.showError(state.errorText);
     }
 
+    if (this._roomRoleSelect) {
+      if (state.role === 'host' || state.role === 'guest') {
+        this._roomRoleSelect.value = state.role;
+        this._roomRoleSelect.disabled = true;
+      } else {
+        this._roomRoleSelect.disabled = false;
+      }
+    }
+
     this._renderParamControls(state);
     this._renderRoster(state);
     this._hydrateReturningPeers(state);
@@ -847,6 +865,7 @@ export class JamTabController {
   hibernateCurrentRoom(
     nameOverride?: string,
     updateExistingId: string | null = null,
+    roleOverride?: 'host' | 'guest',
   ): SavedJamRoom {
     const state = this.controller.getState();
     const existing = updateExistingId ? this.roomStore.getRoom(updateExistingId) : null;
@@ -867,7 +886,7 @@ export class JamTabController {
         ? 'host'
         : state.role === 'guest'
           ? 'guest'
-          : (existing?.role ?? 'host');
+          : (roleOverride ?? (this._roomRoleSelect?.value === 'guest' ? 'guest' : 'host'));
 
     const peers = mergeSavedPeers(
       existing?.peers ?? [],
@@ -898,7 +917,7 @@ export class JamTabController {
       updatedAt: nowIso,
       role,
       localDisplayName: this.getDisplayName(),
-      localClientId: getOrCreateLocalClientId(),
+      localClientId: this.roomStore.getLocalClientId(),
       appType: this._appType,
       bpm: snapshot.bpm,
       audioLatencyCompMs: clampAudioLatencyCompMs(state.audioLatencyCompMs),
@@ -918,7 +937,10 @@ export class JamTabController {
     return saved;
   }
 
-  async loadRoomState(roomId: string): Promise<SavedJamRoom | null> {
+  async loadRoomState(
+    roomId: string,
+    options?: { preserveLocalDisplayName?: boolean },
+  ): Promise<SavedJamRoom | null> {
     const room = this.roomStore.getRoom(roomId);
     if (!room) {
       this.showError('Saved room not found.');
@@ -929,12 +951,21 @@ export class JamTabController {
     this._hydratedPeerIds.clear();
     this._appliedMixerMasterRoomId = null;
 
-    if (this._displayNameInput && room.localDisplayName) {
+    const isSameDevice = room.localClientId === this.roomStore.getLocalClientId();
+    if (
+      !options?.preserveLocalDisplayName &&
+      isSameDevice &&
+      this._displayNameInput &&
+      room.localDisplayName
+    ) {
       this._displayNameInput.value = room.localDisplayName;
       this._callbacks.onDisplayNameChanged(room.localDisplayName);
     }
     if (this._roomNameInput) {
       this._roomNameInput.value = room.name;
+    }
+    if (this._roomRoleSelect && this.controller.getState().role === 'idle') {
+      this._roomRoleSelect.value = room.role;
     }
 
     this._callbacks.onLatencyCompChanged(clampAudioLatencyCompMs(room.audioLatencyCompMs));
@@ -954,24 +985,32 @@ export class JamTabController {
     return room;
   }
 
-  async reopenRoom(roomId: string): Promise<SavedJamRoom | null> {
+  async reopenRoom(roomId: string, roleOverride?: 'host' | 'guest'): Promise<SavedJamRoom | null> {
     this.showError(null);
-    const room = await this.loadRoomState(roomId);
+    const existing = this.roomStore.getRoom(roomId);
+    if (!existing) {
+      this.showError('Saved room not found.');
+      return null;
+    }
+    const effectiveRole = roleOverride ?? existing.role;
+    const room = await this.loadRoomState(roomId, {
+      preserveLocalDisplayName: Boolean(roleOverride && roleOverride !== existing.role),
+    });
     if (!room) return null;
 
     const state = this.controller.getState();
     if (state.role === 'idle') {
-      if (room.role === 'host') {
-        this._pendingReopenAssignLocalMixer = room.mixerAssignedToLocal;
+      if (effectiveRole === 'host') {
+        this._pendingReopenAssignLocalMixer = roleOverride === undefined && room.mixerAssignedToLocal;
         await this._callbacks.onStartHost(this.getDisplayName());
       } else {
         this._pendingReopenAssignLocalMixer = false;
         await this._callbacks.onStartGuest(this.getDisplayName());
       }
       this._showRoomNotice(
-        room.role === 'host'
+        effectiveRole === 'host'
           ? `Reopened "${room.name}" as Host. Share the fresh JC1 invite — returning peers restore automatically.`
-          : `Reopened "${room.name}" as Guest. Scan or paste the Host's fresh JC1 invite.`,
+          : `Rejoined "${room.name}" as Guest. Scan or paste the Host's fresh JC1 invite.`,
       );
     }
     return room;
@@ -1122,9 +1161,13 @@ export class JamTabController {
     const signature =
       `${activeId ?? ''}|${this._editingRoomId ?? ''}|` +
       `${Array.from(this._selectedRoomIds).sort().join(',')}|` +
-      rooms.map((r) => `${r.id}:${r.name}:${r.updatedAt}:${r.bpm}:${r.peers.length}`).join(';');
+      rooms
+        .map((r) => `${r.id}:${r.name}:${r.role}:${r.localClientId}:${r.updatedAt}:${r.bpm}:${r.peers.length}`)
+        .join(';');
     if (!force && signature === this._lastRoomsSignature) return;
     this._lastRoomsSignature = signature;
+
+    const localClientId = this.roomStore.getLocalClientId();
 
     const activeRoom = activeId ? rooms.find((r) => r.id === activeId) : undefined;
     if (this._activeRoomBadge) {
@@ -1223,6 +1266,12 @@ export class JamTabController {
       roleBadge.className = room.role === 'host' ? 'jc-badge jc-badge-ok' : 'jc-badge';
       roleBadge.textContent = room.role.toUpperCase();
       titleRow.append(nameEl, roleBadge);
+      if (room.localClientId !== localClientId) {
+        const importedTag = doc.createElement('span');
+        importedTag.className = 'jc-badge';
+        importedTag.textContent = 'Imported';
+        titleRow.appendChild(importedTag);
+      }
       if (isActive) {
         const activeTag = doc.createElement('span');
         activeTag.className = 'jc-badge jc-badge-mixer';
@@ -1246,9 +1295,17 @@ export class JamTabController {
       const reopenBtn = doc.createElement('button');
       reopenBtn.type = 'button';
       reopenBtn.className = 'jc-btn jc-btn-primary';
-      reopenBtn.textContent = 'Reopen';
+      reopenBtn.textContent = room.role === 'host' ? 'Reopen as Host' : 'Rejoin as Guest';
       reopenBtn.dataset.jcRoomReopen = room.id;
       reopenBtn.addEventListener('click', () => void this.reopenRoom(room.id));
+
+      const altRole: 'host' | 'guest' = room.role === 'host' ? 'guest' : 'host';
+      const reopenAltBtn = doc.createElement('button');
+      reopenAltBtn.type = 'button';
+      reopenAltBtn.className = 'jc-btn jc-btn-secondary';
+      reopenAltBtn.textContent = room.role === 'host' ? 'Join as Guest' : 'Host Instead';
+      reopenAltBtn.dataset.jcRoomReopenAlt = room.id;
+      reopenAltBtn.addEventListener('click', () => void this.reopenRoom(room.id, altRole));
 
       const loadBtn = doc.createElement('button');
       loadBtn.type = 'button';
@@ -1283,7 +1340,7 @@ export class JamTabController {
         this._renderRoomsList(true);
       });
 
-      actions.append(reopenBtn, loadBtn, renameBtn, deleteBtn);
+      actions.append(reopenBtn, reopenAltBtn, loadBtn, renameBtn, deleteBtn);
       row.append(main, actions);
       rows.push(row);
     }
