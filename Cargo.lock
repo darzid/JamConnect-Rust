@@ -1353,6 +1353,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "jamconnector-signaling-lan"
+version = "0.1.0"
+dependencies = [
+ "ciborium",
+ "jamconnector-core",
+ "serde",
+]
+
+[[package]]
 name = "jamconnector-signaling-relay"
 version = "0.1.0"
 dependencies = [

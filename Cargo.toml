@@ -4,6 +4,7 @@ members = [
     "crates/jamconnector-core",
     "crates/jamconnector-sim",
     "crates/jamconnector-signaling-relay",
+    "crates/jamconnector-signaling-lan",
     "crates/jamconnector-transport-native",
     "crates/jamconnector-transport-wasm",
     "crates/jamconnector-bindings-wasm",

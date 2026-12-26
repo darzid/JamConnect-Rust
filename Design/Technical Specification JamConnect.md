@@ -235,7 +235,7 @@ Establishing a WebRTC connection requires exchanging an **SDP Offer/Answer** and
    * The Host scans or pastes the Answer -> connection is active.
 2. **Short Code + Token (Optional Rendezvous Mode — Phase 4):**
    * A full SDP cannot fit into a manually typed 6-character code. Because signaling is abstracted behind `SignalingProvider`, optional Rendezvous providers plug in without breaking changes to `jamconnector-core`:
-     * **LAN Discovery (mDNS / UDP Broadcast):** Works only on the same Wi-Fi network (supported on Android/Windows, not directly from a browser without a local bridge).
+     * **LAN Discovery (`jamconnector-signaling-lan`):** UDP multicast (`239.255.74.67:47470`) / broadcast beacon discovery + unicast CBOR `JCLAN1\0` exchange of compact `JC1:`/`JA1:` Offers and Answers behind `SignalingProvider` (supported on Android/Windows native clients, not directly from a browser without a local bridge).
      * **Stateless Signaling Relay (`jamconnector-signaling-relay`):** A minimal, open-source HTTP/1.1 long-poll relay (default **60-second TTL**, zero persistent storage, per-IP sliding-window rate limiting, 2 KiB payload cap, `subtle` constant-time token verification) that temporarily maps compact `JC1:`/`JA1:` Offer/Answer payloads to a 6-character unambiguous session code + high-entropy token and separate `host_secret`. All actual music and MIDI traffic remains 100% peer-to-peer via WebRTC. See [ADR-001-rendezvous-relay-signaling.md](ADR-001-rendezvous-relay-signaling.md) for the full REST API, security model, and `RelaySignalingProvider` specification.
 
 ### 3.1 SDP Compression & QR Encoding Algorithm
