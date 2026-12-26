@@ -1,0 +1,15 @@
+analyzer:
+  errors:
+    missing_required_param: error
+    missing_return: error
+  exclude:
+    - build/**
+    - android/**
+linter:
+  rules:
+    - avoid_print
+    - prefer_const_constructors
+    - prefer_final_locals
+    - use_super_parameters
+    - unawaited_futures
+    - cancel_subscriptions

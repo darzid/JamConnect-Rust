@@ -62,7 +62,8 @@ Legend: ✅ implemented & tested · 🟡 partial · ⛔ not started
 | **`jamconnector-bindings-uniffi`** (Android Kotlin/Flutter) | ✅ | UniFFI `0.33` proc-macro bindings (`com.jamconnect.uniffi`), `cargo-ndk` builds for `arm64-v8a`, `armeabi-v7a`, `x86_64` via `scripts/build-android-uniffi.sh`, full `JamConnector` + `JamClockHandle` + `JamEventListener` + `AudioPacketListener` + QR SVG/RGBA API (#29 on `rust-android-dev`). |
 | **`jamconnector-bindings-cabi`** (Windows C/C++/C#) | ⛔ | Specified only; crate does not exist. |
 | **`clients/android-kotlin`** | ✅ | Gradle `.aar` (`com.jamconnect.android`) bundling 3 ABIs + UniFFI bindings, Compose `JamConnectBottomSheet`/`JamConnectPanel`, CameraX + ZXing QR, `AndroidSessionPowerLocks` (#30 on `rust-android-dev`). |
-| **`clients/android-flutter`, `clients/windows`** | ⛔ | Specified only. |
+| **`clients/android-flutter`** | ✅ | Flutter plugin (`jamconnect_android_flutter`) using zero-dep `dart:ffi` (`jamconnect_ffi_*`) + Android `MethodChannel`/`EventChannel`, reusable widgets, `WakeLock`/`WifiLock` (#31 on `rust-android-dev`). |
+| **`clients/windows`** | ⛔ | Specified only. |
 | **LAN discovery (mDNS/UDP) provider** | ⛔ | Specified only (#34). |
 
 ---
@@ -131,7 +132,7 @@ Not run in this snapshot: `cargo fmt`, `clippy`, the `wasm32` check, `npm run bu
 
 ## 6. Backlog (GitHub Issues)
 
-Closed: #10–#24, #29, #30 (PR on `rust-android-dev`), #33, #35–#37, #40, #51, #54, #81, #84, #85 (Phases 1, 2, 3-native, relay, audio streaming, mixer, Jam Sessions, Record Arm & IndexedDB automation runs, UniFFI Android bindings, Android Kotlin `.aar`).
+Closed: #10–#24, #29–#31 (on `rust-android-dev`), #33, #35–#37, #40, #51, #54, #81, #84, #85 (Phases 1, 2, 3-native, relay, audio streaming, mixer, Jam Sessions, Record Arm & IndexedDB automation runs, UniFFI Android bindings, Android Kotlin `.aar`, Android Flutter plugin).
 
 | Phase | Open issue | Summary |
 |---|---|---|
@@ -139,8 +140,7 @@ Closed: #10–#24, #29, #30 (PR on `rust-android-dev`), #33, #35–#37, #40, #51
 | | #26 | C#/.NET wrapper + NuGet |
 | | #27 | Windows client UI (QR display, clipboard, optional webcam) |
 | | #28 | Browser Host ↔ Windows native cross-platform sync test |
-| 4 – Android, rendezvous & audio | #31 | Android Flutter plugin/widgets, WakeLock/WifiLock |
-| | #32 | Physical-device Wi-Fi jitter / CPU / QR scan / 30-min sync NFR verification |
+| 4 – Android, rendezvous & audio | #32 | Physical-device Wi-Fi jitter / CPU / QR scan / 30-min sync NFR verification |
 | | #34 | LAN discovery `SignalingProvider` |
 
 ---

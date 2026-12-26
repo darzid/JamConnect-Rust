@@ -21,6 +21,8 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+pub mod ffi;
+
 uniffi::setup_scaffolding!();
 
 /// Errors surfaced across the UniFFI boundary.

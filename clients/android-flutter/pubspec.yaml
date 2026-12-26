@@ -1,0 +1,23 @@
+name: jamconnect_android_flutter
+description: Flutter plugin for JamConnect-Rust using dart:ffi, Android MethodChannel/EventChannel, reusable widgets, and WakeLock/WifiLock management.
+version: 0.1.0
+homepage: https://github.com/darzid/JamConnect-Rust
+
+environment:
+  sdk: '>=3.5.0 <4.0.0'
+  flutter: '>=3.24.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+
+flutter:
+  plugin:
+    platforms:
+      android:
+        package: com.jamconnect.flutter
+        pluginClass: JamConnectFlutterPlugin
