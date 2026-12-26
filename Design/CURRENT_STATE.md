@@ -36,6 +36,7 @@ crates/
   jamconnector-transport-wasm/    web-sys RTCPeerConnection transport
   jamconnector-bindings-wasm/     wasm-bindgen API (JamConnector, QR render/decode, getVersion)
   jamconnector-signaling-relay/   Optional stateless rendezvous relay server + client + SignalingProvider
+  jamconnector-signaling-lan/     Optional LAN discovery (UDP multicast/broadcast) + SignalingProvider
 clients/web/                      @jamconnect/web-client (TS, <jam-connect-modal>, AudioMixerEngine) + browser demo
 Design/                           Spec, ADRs, development rules, this document
 scripts/                          Release versioning, Pages generation, WASM version verification
@@ -64,7 +65,7 @@ Legend: ✅ implemented & tested · 🟡 partial · ⛔ not started
 | **`clients/android-kotlin`** | ✅ | Gradle `.aar` (`com.jamconnect.android`) bundling 3 ABIs + UniFFI bindings, Compose `JamConnectBottomSheet`/`JamConnectPanel`, CameraX + ZXing QR, `AndroidSessionPowerLocks` (#30 on `rust-android-dev`). |
 | **`clients/android-flutter`** | ✅ | Flutter plugin (`jamconnect_android_flutter`) using zero-dep `dart:ffi` (`jamconnect_ffi_*`) + Android `MethodChannel`/`EventChannel`, reusable widgets, `WakeLock`/`WifiLock` (#31 on `rust-android-dev`). |
 | **`clients/windows`** | ⛔ | Specified only. |
-| **LAN discovery (mDNS/UDP) provider** | ⛔ | Specified only (#34). |
+| **LAN discovery (`jamconnector-signaling-lan`)** | ✅ | Pure-std UDP multicast (`239.255.74.67:47470`) / broadcast beacon discovery + unicast CBOR `JCLAN1\0` Offer/Answer exchange behind `SignalingProvider` (`LanHostAdvertiser`, `LanGuestDiscoverer`, `LanSignalingProvider`; #34 on `rust-android-dev`). |
 
 ---
 
@@ -132,7 +133,7 @@ Not run in this snapshot: `cargo fmt`, `clippy`, the `wasm32` check, `npm run bu
 
 ## 6. Backlog (GitHub Issues)
 
-Closed: #10–#24, #29–#31 (on `rust-android-dev`), #33, #35–#37, #40, #51, #54, #81, #84, #85 (Phases 1, 2, 3-native, relay, audio streaming, mixer, Jam Sessions, Record Arm & IndexedDB automation runs, UniFFI Android bindings, Android Kotlin `.aar`, Android Flutter plugin).
+Closed: #10–#24, #29–#31 & #34 (on `rust-android-dev`), #33, #35–#37, #40, #51, #54, #81, #84, #85 (Phases 1, 2, 3-native, relay, LAN discovery, audio streaming, mixer, Jam Sessions, Record Arm & IndexedDB automation runs, UniFFI Android bindings, Android Kotlin `.aar`, Android Flutter plugin).
 
 | Phase | Open issue | Summary |
 |---|---|---|
@@ -141,7 +142,6 @@ Closed: #10–#24, #29–#31 (on `rust-android-dev`), #33, #35–#37, #40, #51, 
 | | #27 | Windows client UI (QR display, clipboard, optional webcam) |
 | | #28 | Browser Host ↔ Windows native cross-platform sync test |
 | 4 – Android, rendezvous & audio | #32 | Physical-device Wi-Fi jitter / CPU / QR scan / 30-min sync NFR verification |
-| | #34 | LAN discovery `SignalingProvider` |
 
 ---
 

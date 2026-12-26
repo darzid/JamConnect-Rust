@@ -1,0 +1,12 @@
+[package]
+name = "jamconnector-signaling-lan"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Optional LAN discovery (UDP multicast/broadcast) SignalingProvider for JamConnect native clients"
+
+[dependencies]
+ciborium.workspace = true
+jamconnector-core = { path = "../jamconnector-core" }
+serde.workspace = true
