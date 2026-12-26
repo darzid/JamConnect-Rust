@@ -2,9 +2,9 @@ name: CI
 
 on:
   pull_request:
-    branches: [main, rust-dev]
+    branches: [main, rust-dev, rust-android-dev]
   push:
-    branches: [main, rust-dev]
+    branches: [main, rust-dev, rust-android-dev]
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
