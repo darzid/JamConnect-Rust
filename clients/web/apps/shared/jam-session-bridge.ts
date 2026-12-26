@@ -4,6 +4,7 @@ import {
   initJamConnector,
   type AppEvent,
   type AudioRoutingState,
+  type AutomationEvent,
   type JamConnectorLike,
   type ModalViewState,
   type PeerInfo,
@@ -235,6 +236,7 @@ export class JamSessionBridge {
   private _pendingAudioStreamTarget: number | null = null;
   private _prevRole: ModalViewState['role'] = 'idle';
   private _isRestoringSnapshot = false;
+  private _isApplyingAutomation = false;
   private _lastNotifiedPlaying = false;
   private _getAudioNowSec: () => number;
   private _getNowPerfMs: () => number;
@@ -290,6 +292,8 @@ export class JamSessionBridge {
         },
         getCurrentBpm: () => this.bpm,
         isPlaying: () => this.isPlaying,
+        getCurrentBeat: () => this.scheduler.getCurrentBeat(),
+        applyAutomationEvent: (ev) => this.applyAutomationEvent(ev),
         captureAppSnapshot: () => {
           if (this._callbacks.captureAppSnapshot) {
             return this._callbacks.captureAppSnapshot();
@@ -349,6 +353,7 @@ export class JamSessionBridge {
       getNowPerfMs: options.getNowPerfMs,
       onMirrorBpm: (bpm) => this._mirrorBpm(bpm),
       onPlayingChanged: (isPlaying) => this._notifyPlayingChanged(isPlaying),
+      onBeatTick: (currentBeat) => this.jamTab.processReplayTick(currentBeat),
       onStep: (stepIdx, audioTimeSec, sixteenthIdx) =>
         this._callbacks.onStep(stepIdx, audioTimeSec, sixteenthIdx),
       onDrawStep: (stepIdx, audioTimeSec) => {
@@ -423,8 +428,12 @@ export class JamSessionBridge {
     return this.permissions.canSendPattern;
   }
 
-  /** Starts the lookahead scheduler loop and mirrors the initial BPM. */
+  /** Starts the lookahead scheduler loop, binds `#rec-arm-btn`, and mirrors the initial BPM. */
   start(): void {
+    if (typeof document !== 'undefined') {
+      const recBtn = document.getElementById('rec-arm-btn') as HTMLButtonElement | null;
+      if (recBtn) this.jamTab.bindRecordArmButton(recBtn);
+    }
     this._mirrorBpm(this._offlineBpm);
     this._callbacks.onPermissionsChanged?.(this.permissions);
     this.scheduler.start();
@@ -527,11 +536,20 @@ export class JamSessionBridge {
     this._offlineBpm = clamped;
     this._mirrorBpm(clamped);
 
-    if (!this._isRestoringSnapshot) {
+    if (!this._isRestoringSnapshot && !this._isApplyingAutomation) {
+      if (!this._isApplyingRemoteUpdate) {
+        this.jamTab.notifyLocalTouch('b', 'bpm');
+      }
+      this.jamTab.recordAutomationEvent([this.scheduler.getCurrentBeat(), 'b', clamped]);
       this.jamTab.markSessionDirty();
     }
 
-    if (!this._isApplyingRemoteUpdate && this.isConnected && this.hasTempoPermission) {
+    if (
+      !this._isApplyingRemoteUpdate &&
+      !this._isRestoringSnapshot &&
+      this.isConnected &&
+      this.hasTempoPermission
+    ) {
       this.controller.setBpm(clamped);
     }
   }
@@ -539,12 +557,38 @@ export class JamSessionBridge {
   /**
    * Broadcasts a local parameter change over CC and fans out targeted CC messages
    * to peers that have granted this peer `#47` parameter control.
+   *
+   * Records automation events and marks the session dirty BEFORE checking
+   * `this.isConnected` so standalone offline recording works identically.
    */
   notifyParameterChanged(parameterId: string, value: unknown): void {
-    if (!this._isRestoringSnapshot) {
+    if (!this._isRestoringSnapshot && !this._isApplyingAutomation) {
+      if (
+        typeof value === 'number' ||
+        typeof value === 'string' ||
+        typeof value === 'boolean'
+      ) {
+        if (!this._isApplyingRemoteUpdate) {
+          this.jamTab.notifyLocalTouch('p', parameterId);
+        }
+        this.jamTab.recordAutomationEvent([
+          this.scheduler.getCurrentBeat(),
+          'p',
+          parameterId,
+          value,
+        ]);
+      }
       this.jamTab.markSessionDirty();
     }
-    if (this._isApplyingRemoteUpdate || !this.isConnected || !this.hasSendCcPermission) return;
+    if (
+      this._isApplyingRemoteUpdate ||
+      this._isApplyingAutomation ||
+      this._isRestoringSnapshot ||
+      !this.isConnected ||
+      !this.hasSendCcPermission
+    ) {
+      return;
+    }
     const encoded = this.ccBridge.encodeParamToCc(parameterId, value);
     if (!encoded) return;
 
@@ -559,12 +603,30 @@ export class JamSessionBridge {
   /**
    * Encodes and sends the current pattern + swing. Unicast sends are guarded
    * against cross-app `SchemaMismatch` errors via `isPatternTargetCompatible`.
+   *
+   * Records automation events and marks the session dirty BEFORE checking
+   * `this.isConnected` so standalone offline recording works identically.
    */
   notifyPatternChanged(target: TargetPeer = 'broadcast', knownPeer?: PeerInfo): void {
-    if (!this._isRestoringSnapshot) {
+    if (!this._isRestoringSnapshot && !this._isApplyingAutomation) {
+      if (!this._isApplyingRemoteUpdate) {
+        this.jamTab.notifyLocalTouch('pat', 'pattern');
+      }
+      const patState = this._callbacks.getCurrentPatternState();
+      this.jamTab.recordAutomationEvent([
+        this.scheduler.getCurrentBeat(),
+        'pat',
+        JSON.parse(JSON.stringify(patState)) as Record<string, unknown>,
+      ]);
       this.jamTab.markSessionDirty();
     }
-    if (this._isApplyingRemoteUpdate || !this.isConnected || !this.hasSendPatternPermission) {
+    if (
+      this._isApplyingRemoteUpdate ||
+      this._isApplyingAutomation ||
+      this._isRestoringSnapshot ||
+      !this.isConnected ||
+      !this.hasSendPatternPermission
+    ) {
       return;
     }
     const statePeers = this.controller.getState().peers;
@@ -577,6 +639,37 @@ export class JamSessionBridge {
     }
     const bytes = this._patternCodec.encode(this._callbacks.getCurrentPatternState());
     this._connector?.sendPattern(target, this.appType, this._patternCodec.schemaVersion, bytes);
+  }
+
+  /**
+   * Applies a replayed automation event locally without recording it again or
+   * echoing `#47` CC / patterns over the network (Host BPM still drives transport).
+   */
+  applyAutomationEvent(event: AutomationEvent): void {
+    this._isApplyingAutomation = true;
+    try {
+      switch (event[1]) {
+        case 'p':
+          this._callbacks.applyRemoteParameter(event[2], event[3]);
+          break;
+        case 'b': {
+          const clamped = clampBpm(event[2]);
+          this._offlineBpm = clamped;
+          this._mirrorBpm(clamped);
+          if (this.isConnected && this.hasTempoPermission) {
+            this.controller.setBpm(clamped);
+          }
+          break;
+        }
+        case 'pat':
+          this._callbacks.applyRemotePatternState(event[2] as unknown as PatternPayloadState);
+          break;
+        default:
+          break;
+      }
+    } finally {
+      this._isApplyingAutomation = false;
+    }
   }
 
   sendLiveMidiNote(
@@ -614,10 +707,22 @@ export class JamSessionBridge {
           this.jamTab.adoptHostSessionMeta(event.sessionId, event.sessionName);
         }
         break;
-      case 'transportChanged':
+      case 'transportChanged': {
+        const nextBpm = clampBpm(event.transport.bpm);
+        const prevBpm = clampBpm(this._offlineBpm);
+        this._offlineBpm = nextBpm;
         this._mirrorBpm(event.transport.bpm);
+        if (
+          event.transport.isPlaying &&
+          nextBpm !== prevBpm &&
+          !this._isRestoringSnapshot &&
+          !this._isApplyingAutomation
+        ) {
+          this.jamTab.recordAutomationEvent([this.scheduler.getCurrentBeat(), 'b', nextBpm]);
+        }
         this._notifyPlayingChanged(event.transport.isPlaying);
         break;
+      }
       case 'hostDisconnected':
         this.disconnectSession();
         break;
@@ -677,6 +782,14 @@ export class JamSessionBridge {
     this._isApplyingRemoteUpdate = true;
     try {
       this._callbacks.applyRemotePatternState(decoded);
+      if (!this._isRestoringSnapshot && !this._isApplyingAutomation) {
+        this.jamTab.recordAutomationEvent([
+          this.scheduler.getCurrentBeat(),
+          'pat',
+          JSON.parse(JSON.stringify(decoded)) as Record<string, unknown>,
+        ]);
+        this.jamTab.markSessionDirty();
+      }
     } finally {
       this._isApplyingRemoteUpdate = false;
     }
@@ -692,6 +805,21 @@ export class JamSessionBridge {
       this._isApplyingRemoteUpdate = true;
       try {
         this._callbacks.applyRemoteParameter(update.parameterId, update.value);
+        if (
+          !this._isRestoringSnapshot &&
+          !this._isApplyingAutomation &&
+          (typeof update.value === 'number' ||
+            typeof update.value === 'string' ||
+            typeof update.value === 'boolean')
+        ) {
+          this.jamTab.recordAutomationEvent([
+            this.scheduler.getCurrentBeat(),
+            'p',
+            update.parameterId,
+            update.value,
+          ]);
+          this.jamTab.markSessionDirty();
+        }
       } finally {
         this._isApplyingRemoteUpdate = false;
       }

@@ -18,6 +18,7 @@ export const ACTIVE_SESSION_STORAGE_KEY = 'jamconnect.activeSessionId.v1';
 export const LOCAL_CLIENT_ID_STORAGE_KEY = 'jamconnect.clientId.v1';
 export const USERNAME_STORAGE_KEY = 'jamconnect.username.v1';
 export const MAX_IMPORT_BUNDLE_BYTES = 2 * 1024 * 1024; // 2 MiB
+export const MAX_IMPORT_BUNDLE_WITH_RUNS_BYTES = 16 * 1024 * 1024; // 16 MiB
 export const MAX_SAVED_ROOMS = 100;
 export const MAX_SAVED_PEERS_PER_ROOM = 64;
 export const MAX_SAVED_CHANNELS_PER_ROOM = 64;

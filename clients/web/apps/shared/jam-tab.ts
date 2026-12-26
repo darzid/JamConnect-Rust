@@ -1,12 +1,17 @@
 import {
   AudioMixerEngine,
+  AutomationPlayer,
+  AutomationRecorder,
   BrowserQrScanner,
   JamConnectController,
   MAX_AUDIO_LATENCY_COMP_MS,
   MAX_CHANNEL_DELAY_MS,
+  MAX_IMPORT_BUNDLE_BYTES,
+  MAX_IMPORT_BUNDLE_WITH_RUNS_BYTES,
   MIN_AUDIO_LATENCY_COMP_MS,
   MIN_CHANNEL_DELAY_MS,
   RoomStore,
+  RunStore,
   VU_SEGMENT_COUNT,
   buildSessionsExportFilename,
   clampAudioLatencyCompMs,
@@ -23,12 +28,16 @@ import {
   renderPeerRosterSafe,
   sanitizeRoomText,
   setLocalUsername,
+  summarizeJamSessionRun,
   vuSegmentState,
+  type AutomationEvent,
+  type JamSessionRun,
   type ModalViewState,
   type PeerInfo,
   type SavedAppSnapshot,
   type SavedJamRoom,
   type SavedJamSession,
+  type SavedMixerState,
   type TargetPeer,
 } from './sdk.ts';
 
@@ -47,7 +56,9 @@ export interface JamTabCallbacks {
   getAudioMixerSource(): { ctx: AudioContext; sourceNode: AudioNode; label: string } | null;
   getCurrentBpm?(): number;
   isPlaying?(): boolean;
+  getCurrentBeat?(): number;
   onSessionMetaChanged?(sessionId: string, sessionName: string): void;
+  applyAutomationEvent?(event: AutomationEvent): void;
   captureAppSnapshot?(): SavedAppSnapshot;
   restoreAppSnapshot?(snapshot: SavedAppSnapshot): Promise<void> | void;
 }
@@ -80,6 +91,9 @@ export function formatLatencyCompMs(compMs: number): string {
 export class JamTabController {
   readonly controller: JamConnectController;
   readonly roomStore: RoomStore;
+  readonly runStore: RunStore;
+  readonly recorder: AutomationRecorder;
+  readonly player: AutomationPlayer;
   mixer: AudioMixerEngine;
 
   private _root: HTMLElement | null;
@@ -104,6 +118,12 @@ export class JamTabController {
   private _lastAutoSavedAt: string | null = null;
   private _lastPeerSignature = '';
   private _autoSaveDebounceMs: number;
+  private _recordArmed = false;
+  private _loadedRunId: string | null = null;
+  private _lastObservedBeat = 0;
+  private _isApplyingMixerAutomation = false;
+  private _recArmBtn: HTMLButtonElement | null = null;
+  private _boundRecArmClick: (() => void) | null = null;
   private _boundPageHide: (() => void) | null = null;
   private _boundVisibilityChange: (() => void) | null = null;
   private _selectedRoomIds = new Set<string>();
@@ -135,6 +155,7 @@ export class JamTabController {
   private _roomRoleSelect: HTMLSelectElement | null = null;
   private _updateRoomBtn: HTMLButtonElement | null = null;
   private _roomsSelectAll: HTMLInputElement | null = null;
+  private _includeRunsCheckbox: HTMLInputElement | null = null;
   private _exportSelectedBtn: HTMLButtonElement | null = null;
   private _exportAllBtn: HTMLButtonElement | null = null;
   private _roomsFileInput: HTMLInputElement | null = null;
@@ -172,6 +193,7 @@ export class JamTabController {
     callbacks: JamTabCallbacks;
     doc?: Document;
     roomStore?: RoomStore;
+    runStore?: RunStore;
     autoSaveDebounceMs?: number;
   }) {
     this._root = options.container;
@@ -179,6 +201,9 @@ export class JamTabController {
     this._defaultDisplayName = options.defaultDisplayName;
     this.controller = options.controller;
     this.roomStore = options.roomStore ?? new RoomStore();
+    this.runStore = options.runStore ?? new RunStore();
+    this.recorder = new AutomationRecorder();
+    this.player = new AutomationPlayer();
     this._callbacks = options.callbacks;
     this._autoSaveDebounceMs = options.autoSaveDebounceMs ?? AUTO_SAVE_DEBOUNCE_MS;
     this.mixer = new AudioMixerEngine();
@@ -236,7 +261,178 @@ export class JamTabController {
       document.removeEventListener('visibilitychange', this._boundVisibilityChange);
       this._boundVisibilityChange = null;
     }
+    if (this._recArmBtn && this._boundRecArmClick) {
+      this._recArmBtn.removeEventListener('click', this._boundRecArmClick);
+      this._recArmBtn = null;
+      this._boundRecArmClick = null;
+    }
+    this.recorder.discardRun();
+    this.player.stopPlayback();
     this.mixer.destroy();
+  }
+
+  get isRecordArmed(): boolean {
+    return this._recordArmed;
+  }
+
+  getLoadedRunId(): string | null {
+    return this._loadedRunId;
+  }
+
+  /**
+   * Binds the transport bar `#rec-arm-btn` toggle button.
+   * Works both before pressing Play and retroactively while playing.
+   */
+  bindRecordArmButton(btn: HTMLButtonElement | null): void {
+    if (this._recArmBtn && this._boundRecArmClick) {
+      this._recArmBtn.removeEventListener('click', this._boundRecArmClick);
+    }
+    this._recArmBtn = btn;
+    if (!btn) {
+      this._boundRecArmClick = null;
+      return;
+    }
+    this._boundRecArmClick = () => {
+      this.setRecordArmed(!this._recordArmed);
+    };
+    btn.addEventListener('click', this._boundRecArmClick);
+    this._syncRecordArmButton();
+  }
+
+  setRecordArmed(armed: boolean): void {
+    this._recordArmed = Boolean(armed);
+    this._syncRecordArmButton();
+    if (this._recordArmed && this.recorder.isRecording) {
+      this._showRoomNotice('Record Armed — capturing from 0:0:0, will save on Stop.');
+    }
+  }
+
+  private _syncRecordArmButton(): void {
+    if (!this._recArmBtn) return;
+    this._recArmBtn.setAttribute('aria-pressed', this._recordArmed ? 'true' : 'false');
+    this._recArmBtn.classList.toggle('jc-rec-armed', this._recordArmed);
+  }
+
+  recordAutomationEvent(event: AutomationEvent): void {
+    if (!this.recorder.isRecording) return;
+    if (Number.isFinite(event[0])) {
+      this._lastObservedBeat = Math.max(this._lastObservedBeat, Math.max(0, event[0]));
+    }
+    this.recorder.recordEvent(event);
+  }
+
+  notifyLocalTouch(kind: AutomationEvent[1], key: string): void {
+    this.player.markTouched(kind, key);
+  }
+
+  /**
+   * Called from `ClockLookaheadScheduler.onBeatTick` while playing to advance
+   * synchronized automation replay with zero storage I/O.
+   */
+  processReplayTick(currentBeat: number): void {
+    if (Number.isFinite(currentBeat)) {
+      this._lastObservedBeat = Math.max(this._lastObservedBeat, Math.max(0, currentBeat));
+    }
+    if (!this.player.isPlaying) return;
+    const due = this.player.drainDueEvents(currentBeat);
+    for (const ev of due) {
+      if (ev[1] === 'm') {
+        this._applyMixerAutomationEvent(ev);
+      } else {
+        this._callbacks.applyAutomationEvent?.(ev);
+      }
+    }
+  }
+
+  private _applyMixerAutomationEvent(
+    ev: Extract<AutomationEvent, [number, 'm', string, string, number | boolean]>,
+  ): void {
+    const [, , channelKey, field, value] = ev;
+    if (!this.controller.isLocalMixer) return;
+    this._isApplyingMixerAutomation = true;
+    try {
+      if (channelKey === 'master') {
+        if (field === 'fader' && typeof value === 'number') {
+          this.mixer.setMasterFader(value);
+          if (this._mixerMasterFader) this._mixerMasterFader.value = String(value);
+          if (this._mixerMasterDb) this._mixerMasterDb.textContent = this.mixer.getMasterState().dbText;
+        } else if (field === 'mute' && typeof value === 'boolean') {
+          this.mixer.setMasterMute(value);
+          this._mixerMasterMuteBtn?.classList.toggle('active-mute', value);
+          if (this._mixerMasterDb) this._mixerMasterDb.textContent = this.mixer.getMasterState().dbText;
+        }
+        return;
+      }
+
+      const targetChannelId =
+        channelKey === 'local'
+          ? 'local'
+          : this._resolveLiveMixerChannelIdByKey(channelKey);
+      if (!targetChannelId) return;
+
+      const refs = this._stripRefs.get(targetChannelId);
+      if (field === 'fader' && typeof value === 'number') {
+        this.mixer.setChannelFader(targetChannelId, value);
+        if (refs) {
+          refs.faderEl.value = String(value);
+          const next = this.mixer.getChannelStates().find((x) => x.id === targetChannelId);
+          if (next) refs.dbEl.textContent = next.dbText;
+        }
+      } else if (field === 'delay' && typeof value === 'number') {
+        const applied = this.mixer.setChannelDelayMs(targetChannelId, value);
+        if (refs) {
+          refs.delaySliderEl.value = String(applied);
+          refs.delayResetBtn.textContent = formatDelayMs(applied);
+        }
+      } else if (field === 'mute' && typeof value === 'boolean') {
+        this.mixer.setChannelMute(targetChannelId, value);
+        refs?.muteBtn.classList.toggle('active-mute', value);
+      } else if (field === 'solo' && typeof value === 'boolean') {
+        this.mixer.setChannelSolo(targetChannelId, value);
+        refs?.soloBtn.classList.toggle('active-solo', value);
+      }
+    } finally {
+      this._isApplyingMixerAutomation = false;
+    }
+  }
+
+  private _resolveLiveMixerChannelIdByKey(peerKey: string): string | null {
+    const peers = this.controller.getState().peers;
+    const channels = this.mixer.getChannelStates();
+    for (const ch of channels) {
+      if (ch.isLocal) continue;
+      const peer = ch.peerId !== null ? peers.find((p) => p.peerId === ch.peerId) : undefined;
+      const key = `${sanitizeRoomText(peer?.displayName ?? ch.label, 64, 'jammer').toLowerCase()}::${sanitizeRoomText(peer?.appType ?? ch.appType, 64, 'unknown').toLowerCase()}`;
+      if (key === peerKey) return ch.id;
+    }
+    return null;
+  }
+
+  private _mixerChannelAutomationKey(chId: string): string {
+    if (chId === 'local') return 'local';
+    const ch = this.mixer.getChannelStates().find((x) => x.id === chId);
+    if (!ch) return chId;
+    const peer =
+      ch.peerId !== null
+        ? this.controller.getState().peers.find((p) => p.peerId === ch.peerId)
+        : undefined;
+    const name = sanitizeRoomText(peer?.displayName ?? ch.label, 64, 'jammer').toLowerCase();
+    const app = sanitizeRoomText(peer?.appType ?? ch.appType, 64, 'unknown').toLowerCase();
+    return `${name}::${app}`;
+  }
+
+  private _recordMixerEvent(
+    channelKey: string,
+    field: 'fader' | 'mute' | 'solo' | 'delay',
+    value: number | boolean,
+  ): void {
+    if (this._isApplyingMixerAutomation) return;
+    this.notifyLocalTouch('m', `${channelKey}:${field}`);
+    const beat = this._callbacks.getCurrentBeat?.() ?? this._lastObservedBeat;
+    if (this.recorder.isRecording) {
+      this.recorder.recordEvent([beat, 'm', channelKey, field, value]);
+    }
+    this.markSessionDirty();
   }
 
   getDisplayName(): string {
@@ -539,16 +735,32 @@ export class JamTabController {
     });
     selectAllLabel.append(this._roomsSelectAll, doc.createTextNode('Select All'));
 
+    const includeRunsLabel = el('label', 'jc-include-runs-label');
+    this._includeRunsCheckbox = el('input');
+    this._includeRunsCheckbox.type = 'checkbox';
+    this._includeRunsCheckbox.dataset.jcIncludeRuns = 'true';
+    includeRunsLabel.append(this._includeRunsCheckbox, doc.createTextNode('Include Runs'));
+
     this._exportSelectedBtn = el('button', 'jc-btn jc-btn-secondary', 'Export Selected');
     this._exportSelectedBtn.type = 'button';
     this._exportSelectedBtn.dataset.jcAction = 'export-selected-rooms';
     this._exportSelectedBtn.addEventListener('click', () => {
       this.showError(null);
-      const count = this.exportSelectedRooms();
-      if (count > 0) {
-        this._showRoomNotice(
-          `Exported ${count} selected Jam ${count === 1 ? 'Session' : 'Sessions'}.`,
-        );
+      if (this._includeRunsCheckbox?.checked) {
+        void this.exportSelectedRoomsWithRuns().then((count) => {
+          if (count > 0) {
+            this._showRoomNotice(
+              `Exported ${count} selected Jam ${count === 1 ? 'Session' : 'Sessions'} with runs.`,
+            );
+          }
+        });
+      } else {
+        const count = this.exportSelectedRooms();
+        if (count > 0) {
+          this._showRoomNotice(
+            `Exported ${count} selected Jam ${count === 1 ? 'Session' : 'Sessions'}.`,
+          );
+        }
       }
     });
 
@@ -557,9 +769,19 @@ export class JamTabController {
     this._exportAllBtn.dataset.jcAction = 'export-all-rooms';
     this._exportAllBtn.addEventListener('click', () => {
       this.showError(null);
-      const count = this.exportAllRooms();
-      if (count > 0) {
-        this._showRoomNotice(`Exported ${count} Jam ${count === 1 ? 'Session' : 'Sessions'}.`);
+      if (this._includeRunsCheckbox?.checked) {
+        void this.exportAllRoomsWithRuns().then((count) => {
+          if (count > 0) {
+            this._showRoomNotice(
+              `Exported ${count} Jam ${count === 1 ? 'Session' : 'Sessions'} with runs.`,
+            );
+          }
+        });
+      } else {
+        const count = this.exportAllRooms();
+        if (count > 0) {
+          this._showRoomNotice(`Exported ${count} Jam ${count === 1 ? 'Session' : 'Sessions'}.`);
+        }
       }
     });
 
@@ -582,7 +804,7 @@ export class JamTabController {
       void file
         .text()
         .then((text) => {
-          this.importRoomsFromText(text);
+          void this.importRoomsFromTextAsync(text);
         })
         .catch((err) => {
           this.showError(`Failed to read Jam Session file: ${String(err)}`);
@@ -591,6 +813,7 @@ export class JamTabController {
 
     roomsToolbar.append(
       selectAllLabel,
+      includeRunsLabel,
       this._exportSelectedBtn,
       this._exportAllBtn,
       importBtn,
@@ -716,7 +939,7 @@ export class JamTabController {
       if (this._mixerMasterDb) {
         this._mixerMasterDb.textContent = this.mixer.getMasterState().dbText;
       }
-      this.markSessionDirty();
+      this._recordMixerEvent('master', 'mute', next);
     });
     masterBtns.appendChild(this._mixerMasterMuteBtn);
     const masterBody = el('div', 'jc-mixer-body');
@@ -733,7 +956,7 @@ export class JamTabController {
       if (this._mixerMasterDb) {
         this._mixerMasterDb.textContent = this.mixer.getMasterState().dbText;
       }
-      this.markSessionDirty();
+      this._recordMixerEvent('master', 'fader', f);
     });
     const masterVu = el('div', 'jc-mixer-vu');
     this._mixerMasterVuSegs = [];
@@ -1060,8 +1283,8 @@ export class JamTabController {
   }
 
   /**
-   * Notifies the Jam Session auto-save engine of Play/Stop transitions.
-   * Zero `localStorage` writes occur while playing; dirty state flushes immediately on Stop.
+   * Notifies the Jam Session auto-save & automation recording engines of Play/Stop transitions.
+   * Zero `localStorage` or IndexedDB writes occur while playing; dirty state and armed runs flush on Stop.
    */
   onPlaybackStateChanged(isPlaying: boolean): void {
     if (isPlaying) {
@@ -1069,13 +1292,138 @@ export class JamTabController {
         clearTimeout(this._autoSaveTimer);
         this._autoSaveTimer = null;
       }
+      this._lastObservedBeat = 0;
+      const snapshot = this._callbacks.captureAppSnapshot?.() ?? {
+        appType: this._appType,
+        bpm: this._callbacks.getCurrentBpm?.() ?? 120,
+        swingPct: 0,
+        state: {},
+      };
+      const initialMixer = this.controller.isLocalMixer ? this._captureCurrentMixerState() : undefined;
+      const activeId = this.roomStore.getActiveRoomId() ?? 'pending';
+      this.recorder.beginRun(
+        {
+          sessionId: activeId,
+          userName: this.getDisplayName(),
+          userId: this.roomStore.getLocalClientId(),
+          appType: this._appType,
+        },
+        snapshot,
+        initialMixer,
+      );
+      if (this.player.isLoaded) {
+        this.player.startPlayback();
+      }
       this._updateAutosaveBadge();
       return;
     }
-    if (this._dirtyWhilePlaying || this._hasUnsavedChanges || this._autoSaveTimer !== null) {
-      this.flushAutoSave(true);
+
+    const durationBeats = Math.max(
+      0,
+      this._callbacks.getCurrentBeat?.() ?? 0,
+      this._lastObservedBeat,
+    );
+    this.player.stopPlayback();
+
+    if (this._recordArmed && this.recorder.isRecording) {
+      let activeSession = this._getActiveRoom();
+      if (!activeSession) {
+        activeSession = this.hibernateCurrentRoom(formatDefaultSessionName(), null, 'host');
+      }
+      const finished = this.recorder.finishRun(durationBeats);
+      if (finished) {
+        finished.sessionId = activeSession.id;
+        const summary = summarizeJamSessionRun(finished);
+        const latestSession = this.roomStore.getRoom(activeSession.id) ?? activeSession;
+        const nextRuns = [
+          summary,
+          ...(latestSession.runs ?? []).filter((r) => r.runId !== summary.runId),
+        ].slice(0, 200);
+        this.roomStore.saveRoom({
+          ...latestSession,
+          updatedAt: new Date().toISOString(),
+          runs: nextRuns,
+        });
+        this.flushAutoSave(true);
+        void this.runStore.saveRun(finished).catch((err) => {
+          this.showError(`Failed to save recorded run: ${String(err)}`);
+        });
+        const truncNote = finished.truncated ? ' (capped)' : '';
+        this._showRoomNotice(
+          `Recorded run: ${finished.events.length} events · ${finished.durationBeats.toFixed(1)} beats${truncNote}.`,
+        );
+        this._renderRoomsList(true);
+      }
+    } else {
+      this.recorder.discardRun();
+      if (this._dirtyWhilePlaying || this._hasUnsavedChanges || this._autoSaveTimer !== null) {
+        this.flushAutoSave(true);
+      }
     }
+
+    this._lastObservedBeat = 0;
     this._updateAutosaveBadge();
+  }
+
+  private _captureCurrentMixerState(): SavedMixerState {
+    const existing = this._getActiveRoom()?.mixer;
+    return mergeSavedMixerState(
+      existing,
+      this.mixer.getMasterState(),
+      this.mixer.getChannelStates(),
+      this.controller.getState().peers,
+    );
+  }
+
+  async loadRunForReplay(runId: string): Promise<JamSessionRun | null> {
+    this.showError(null);
+    const run = await this.runStore.getRun(runId);
+    if (!run) {
+      this.showError('Recorded run not found in IndexedDB.');
+      return null;
+    }
+    if (this._callbacks.restoreAppSnapshot) {
+      await this._callbacks.restoreAppSnapshot(run.initialSnapshot);
+    }
+    if (run.initialMixer && this.controller.isLocalMixer) {
+      const dummyRoom = this._getActiveRoom();
+      if (dummyRoom) {
+        this._applySavedMixerMasterAndLocal({ ...dummyRoom, mixer: run.initialMixer });
+        this._rebuildMixerStrips(true);
+      }
+    }
+    this.player.loadRun(run);
+    this._loadedRunId = run.runId;
+    this._showRoomNotice(
+      `Loaded run (${run.events.length} events · ${run.durationBeats.toFixed(1)} beats). Press Play to replay.`,
+    );
+    this._renderRoomsList(true);
+    return run;
+  }
+
+  clearLoadedRun(): void {
+    this.player.loadRun(null);
+    this._loadedRunId = null;
+    this._showRoomNotice('Cleared loaded run. Normal playback resumed.');
+    this._renderRoomsList(true);
+  }
+
+  async deleteRunFromSession(sessionId: string, runId: string): Promise<void> {
+    await this.runStore.deleteRun(runId);
+    const session = this.roomStore.getRoom(sessionId);
+    if (session && session.runs) {
+      const nextRuns = session.runs.filter((r) => r.runId !== runId);
+      const updated: SavedJamRoom = { ...session, updatedAt: new Date().toISOString() };
+      if (nextRuns.length > 0) updated.runs = nextRuns;
+      else delete updated.runs;
+      this.roomStore.saveRoom(updated);
+    }
+    if (this._loadedRunId === runId) {
+      this.player.loadRun(null);
+      this._loadedRunId = null;
+    }
+    this._showRoomNotice('Deleted recorded run.');
+    this._renderRoomsList(true);
   }
 
   /**
@@ -1305,6 +1653,16 @@ export class JamTabController {
     return this._downloadExportBundle(ids);
   }
 
+  async exportSelectedRoomsWithRuns(): Promise<number> {
+    const ids = Array.from(this._selectedRoomIds);
+    if (ids.length === 0) {
+      this.showError('Select at least one Jam Session to export.');
+      return 0;
+    }
+    const runs = await this.runStore.exportRunsForSessions(ids);
+    return this._downloadExportBundle(ids, runs);
+  }
+
   exportAllRooms(): number {
     const all = this.roomStore.listRooms();
     if (all.length === 0) {
@@ -1314,8 +1672,18 @@ export class JamTabController {
     return this._downloadExportBundle(undefined);
   }
 
-  private _downloadExportBundle(roomIds?: ReadonlyArray<string>): number {
-    const bundle = this.roomStore.exportSessions(roomIds);
+  async exportAllRoomsWithRuns(): Promise<number> {
+    const all = this.roomStore.listRooms();
+    if (all.length === 0) {
+      this.showError('No saved Jam Sessions to export.');
+      return 0;
+    }
+    const runs = await this.runStore.exportRunsForSessions(all.map((s) => s.id));
+    return this._downloadExportBundle(undefined, runs);
+  }
+
+  private _downloadExportBundle(roomIds?: ReadonlyArray<string>, runs?: unknown[]): number {
+    const bundle = this.roomStore.exportSessions(roomIds, runs);
     if (bundle.sessions.length === 0) {
       this.showError('No matching Jam Sessions to export.');
       return 0;
@@ -1348,10 +1716,43 @@ export class JamTabController {
   importRoomsFromText(jsonText: string): number {
     this.showError(null);
     try {
-      const result = this.roomStore.importBundleJson(jsonText);
+      const result = this.roomStore.importBundleJson(jsonText, MAX_IMPORT_BUNDLE_BYTES);
       const parts = [
         `Imported ${result.imported.length} Jam ${result.imported.length === 1 ? 'Session' : 'Sessions'}`,
         `(${result.created} new, ${result.updated} updated${result.skipped > 0 ? `, ${result.skipped} skipped` : ''}).`,
+      ];
+      this._showRoomNotice(parts.join(' '));
+      this._renderRoomsList(true);
+      return result.imported.length;
+    } catch (err) {
+      this.showError(String(err));
+      return 0;
+    }
+  }
+
+  async importRoomsFromTextAsync(jsonText: string): Promise<number> {
+    this.showError(null);
+    try {
+      const result = this.roomStore.importBundleJson(jsonText, MAX_IMPORT_BUNDLE_WITH_RUNS_BYTES);
+      let importedRuns = 0;
+      if (result.rawRuns && result.rawRuns.length > 0) {
+        const runRes = await this.runStore.importRuns(result.rawRuns);
+        importedRuns = runRes.imported.length;
+        for (const run of runRes.imported) {
+          const session = this.roomStore.getRoom(run.sessionId);
+          if (!session) continue;
+          const summary = summarizeJamSessionRun(run);
+          const nextRuns = [
+            summary,
+            ...(session.runs ?? []).filter((r) => r.runId !== summary.runId),
+          ].slice(0, 200);
+          this.roomStore.saveRoom({ ...session, runs: nextRuns });
+        }
+      }
+      const runNote = importedRuns > 0 ? `, ${importedRuns} runs` : '';
+      const parts = [
+        `Imported ${result.imported.length} Jam ${result.imported.length === 1 ? 'Session' : 'Sessions'}`,
+        `(${result.created} new, ${result.updated} updated${runNote}${result.skipped > 0 ? `, ${result.skipped} skipped` : ''}).`,
       ];
       this._showRoomNotice(parts.join(' '));
       this._renderRoomsList(true);
@@ -1439,7 +1840,7 @@ export class JamTabController {
     }
 
     const signature =
-      `${activeId ?? ''}|${this._editingRoomId ?? ''}|` +
+      `${activeId ?? ''}|${this._editingRoomId ?? ''}|${this._loadedRunId ?? ''}|` +
       `${Array.from(this._selectedRoomIds).sort().join(',')}|` +
       rooms
         .map(
@@ -1626,14 +2027,78 @@ export class JamTabController {
       deleteBtn.dataset.jcRoomDelete = room.id;
       deleteBtn.addEventListener('click', () => {
         this.roomStore.deleteRoom(room.id);
+        void this.runStore.deleteRunsForSession(room.id);
         this._selectedRoomIds.delete(room.id);
         if (this._editingRoomId === room.id) this._editingRoomId = null;
+        if (room.runs?.some((r) => r.runId === this._loadedRunId)) {
+          this.player.loadRun(null);
+          this._loadedRunId = null;
+        }
         this._showRoomNotice(`Deleted Jam Session "${room.name}".`);
         this._renderRoomsList(true);
       });
 
       actions.append(reopenBtn, reopenAltBtn, loadBtn, renameBtn, deleteBtn);
       row.append(main, actions);
+
+      if (room.runs && room.runs.length > 0) {
+        const runsList = doc.createElement('div');
+        runsList.className = 'jc-runs-list';
+        runsList.dataset.jcRunsList = room.id;
+        for (const summary of room.runs) {
+          const isLoaded = this._loadedRunId === summary.runId;
+          const runRow = doc.createElement('div');
+          runRow.className = isLoaded ? 'jc-run-row loaded' : 'jc-run-row';
+          runRow.dataset.jcRunRow = summary.runId;
+
+          const timeLabel = summary.startedAt.length >= 16 ? summary.startedAt.slice(11, 16) : '';
+          const meta = doc.createElement('span');
+          meta.className = 'jc-run-meta';
+          meta.textContent = `Take${timeLabel ? ` ${timeLabel}` : ''} · ${summary.userName} · ${summary.durationBeats.toFixed(1)} beats · ${summary.eventCount} ev`;
+
+          const rActions = doc.createElement('div');
+          rActions.className = 'jc-run-actions';
+
+          const loadRunBtn = doc.createElement('button');
+          loadRunBtn.type = 'button';
+          loadRunBtn.className = isLoaded ? 'jc-btn jc-btn-primary' : 'jc-btn jc-btn-secondary';
+          loadRunBtn.textContent = isLoaded ? 'Loaded' : 'Load Run';
+          loadRunBtn.dataset.jcRunLoad = summary.runId;
+          loadRunBtn.addEventListener('click', () => {
+            if (isLoaded) {
+              this.clearLoadedRun();
+            } else {
+              void this.loadRunForReplay(summary.runId);
+            }
+          });
+          rActions.appendChild(loadRunBtn);
+
+          if (isLoaded) {
+            const clearBtn = doc.createElement('button');
+            clearBtn.type = 'button';
+            clearBtn.className = 'jc-btn jc-btn-secondary';
+            clearBtn.textContent = 'Clear Run';
+            clearBtn.dataset.jcRunClear = summary.runId;
+            clearBtn.addEventListener('click', () => this.clearLoadedRun());
+            rActions.appendChild(clearBtn);
+          }
+
+          const delRunBtn = doc.createElement('button');
+          delRunBtn.type = 'button';
+          delRunBtn.className = 'jc-btn jc-btn-danger';
+          delRunBtn.textContent = 'Delete Run';
+          delRunBtn.dataset.jcRunDelete = summary.runId;
+          delRunBtn.addEventListener('click', () => {
+            void this.deleteRunFromSession(room.id, summary.runId);
+          });
+          rActions.appendChild(delRunBtn);
+
+          runRow.append(meta, rActions);
+          runsList.appendChild(runRow);
+        }
+        row.appendChild(runsList);
+      }
+
       rows.push(row);
     }
 
@@ -1849,8 +2314,9 @@ export class JamTabController {
       muteBtn.textContent = 'M';
       muteBtn.addEventListener('click', () => {
         const current = this.mixer.getChannelStates().find((x) => x.id === ch.id);
-        this.mixer.setChannelMute(ch.id, !current?.muted);
-        this.markSessionDirty();
+        const nextMuted = !current?.muted;
+        this.mixer.setChannelMute(ch.id, nextMuted);
+        this._recordMixerEvent(this._mixerChannelAutomationKey(ch.id), 'mute', nextMuted);
         this._rebuildMixerStrips(true);
       });
       const soloBtn = document.createElement('button');
@@ -1860,8 +2326,9 @@ export class JamTabController {
       soloBtn.textContent = 'S';
       soloBtn.addEventListener('click', () => {
         const current = this.mixer.getChannelStates().find((x) => x.id === ch.id);
-        this.mixer.setChannelSolo(ch.id, !current?.solo);
-        this.markSessionDirty();
+        const nextSolo = !current?.solo;
+        this.mixer.setChannelSolo(ch.id, nextSolo);
+        this._recordMixerEvent(this._mixerChannelAutomationKey(ch.id), 'solo', nextSolo);
         this._rebuildMixerStrips(true);
       });
       btns.append(muteBtn, soloBtn);
@@ -1877,10 +2344,11 @@ export class JamTabController {
       faderEl.value = String(ch.faderNorm);
       faderEl.setAttribute('aria-label', `${ch.label} Volume`);
       faderEl.addEventListener('input', () => {
-        this.mixer.setChannelFader(ch.id, Number(faderEl.value));
+        const val = Number(faderEl.value);
+        this.mixer.setChannelFader(ch.id, val);
         const next = this.mixer.getChannelStates().find((x) => x.id === ch.id);
         if (next) dbEl.textContent = next.dbText;
-        this.markSessionDirty();
+        this._recordMixerEvent(this._mixerChannelAutomationKey(ch.id), 'fader', val);
       });
 
       const vuBox = document.createElement('div');
@@ -1923,13 +2391,13 @@ export class JamTabController {
       delaySliderEl.addEventListener('input', () => {
         const applied = this.mixer.setChannelDelayMs(ch.id, Number(delaySliderEl.value));
         delayResetBtn.textContent = formatDelayMs(applied);
-        this.markSessionDirty();
+        this._recordMixerEvent(this._mixerChannelAutomationKey(ch.id), 'delay', applied);
       });
       delayResetBtn.addEventListener('click', () => {
         const applied = this.mixer.setChannelDelayMs(ch.id, 0);
         delaySliderEl.value = String(applied);
         delayResetBtn.textContent = formatDelayMs(applied);
-        this.markSessionDirty();
+        this._recordMixerEvent(this._mixerChannelAutomationKey(ch.id), 'delay', applied);
       });
       delayBox.append(delayHeader, delaySliderEl);
 

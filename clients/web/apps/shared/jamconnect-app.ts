@@ -4,6 +4,7 @@ import {
   initJamConnector,
   type AppEvent,
   type AudioRoutingState,
+  type AutomationEvent,
   type JamConnectorLike,
   type ModalViewState,
   type PeerInfo,
@@ -114,6 +115,7 @@ export class JamConnectApp {
   private _pendingAudioStreamTarget: number | null = null;
   private _prevRole: ModalViewState['role'] = 'idle';
   private _isRestoringSnapshot = false;
+  private _isApplyingAutomation = false;
   private _lastNotifiedPlaying = false;
 
   constructor(audioGraph: AudioGraphBase, profile: JamAppProfileConfig) {
@@ -179,6 +181,8 @@ export class JamConnectApp {
         },
         getCurrentBpm: () => (this.isConnected ? this._connector!.getClockReading().bpm : this._offlineBpm),
         isPlaying: () => this.isSequencerPlaying,
+        getCurrentBeat: () => this.scheduler.getCurrentBeat(),
+        applyAutomationEvent: (ev) => this.applyAutomationEvent(ev),
         captureAppSnapshot: () => this.captureAppSnapshot(),
         restoreAppSnapshot: (snapshot) => this.restoreAppSnapshot(snapshot),
       },
@@ -199,6 +203,7 @@ export class JamConnectApp {
       getAudioNowSec: () => (typeof Tone !== 'undefined' ? Tone.now() : 0),
       onMirrorBpm: (bpm) => this._mirrorBpmToUiAndTone(bpm),
       onPlayingChanged: (isPlaying) => this.updateTransportUI(isPlaying),
+      onBeatTick: (currentBeat) => this.jamTab.processReplayTick(currentBeat),
       onStep: (stepIdx, audioTimeSec) => this.playStep(stepIdx, audioTimeSec),
       onDrawStep: (stepIdx, audioTimeSec) => {
         if (typeof Tone !== 'undefined' && Tone.Draw?.schedule) {
@@ -376,10 +381,22 @@ export class JamConnectApp {
           this.jamTab.adoptHostSessionMeta(event.sessionId, event.sessionName);
         }
         break;
-      case 'transportChanged':
+      case 'transportChanged': {
+        const nextBpm = Math.round(event.transport.bpm);
+        const prevBpm = Math.round(this._offlineBpm);
+        this._offlineBpm = Math.max(30, Math.min(300, nextBpm));
         this._mirrorBpmToUiAndTone(event.transport.bpm);
+        if (
+          event.transport.isPlaying &&
+          nextBpm !== prevBpm &&
+          !this._isRestoringSnapshot &&
+          !this._isApplyingAutomation
+        ) {
+          this.jamTab.recordAutomationEvent([this.scheduler.getCurrentBeat(), 'b', nextBpm]);
+        }
         this.updateTransportUI(event.transport.isPlaying);
         break;
+      }
       case 'hostDisconnected':
         this.disconnectSession();
         break;
@@ -496,6 +513,19 @@ export class JamConnectApp {
       this._sequencer.instrumentPatterns = decoded.patterns as InstrumentPatterns;
       this._sequencer.refresh();
       this.updateSwing(decoded.swingPct);
+      if (!this._isRestoringSnapshot && !this._isApplyingAutomation) {
+        this.jamTab.recordAutomationEvent([
+          this.scheduler.getCurrentBeat(),
+          'pat',
+          JSON.parse(
+            JSON.stringify({
+              patterns: decoded.patterns,
+              swingPct: decoded.swingPct,
+            }),
+          ) as Record<string, unknown>,
+        ]);
+        this.jamTab.markSessionDirty();
+      }
     } finally {
       this._sequencer.isApplyingRemoteUpdate = false;
       this.isApplyingRemoteUpdate = false;
@@ -539,10 +569,33 @@ export class JamConnectApp {
    * Encode and broadcast the current sequencer pattern + swing via `sendPattern`.
    */
   broadcastCurrentPattern(target: TargetPeer = 'broadcast', knownPeer?: PeerInfo): void {
-    if (!this._isRestoringSnapshot) {
+    if (!this._isRestoringSnapshot && !this._isApplyingAutomation) {
+      if (!this.isApplyingRemoteUpdate) {
+        this.jamTab.notifyLocalTouch('pat', 'pattern');
+      }
+      if (this._sequencer) {
+        this.jamTab.recordAutomationEvent([
+          this.scheduler.getCurrentBeat(),
+          'pat',
+          JSON.parse(
+            JSON.stringify({
+              patterns: this._sequencer.instrumentPatterns,
+              swingPct: this._swingPct,
+            }),
+          ) as Record<string, unknown>,
+        ]);
+      }
       this.jamTab.markSessionDirty();
     }
-    if (this.isApplyingRemoteUpdate || !this.isConnected || !this.hasSendPatternPermission) return;
+    if (
+      this.isApplyingRemoteUpdate ||
+      this._isApplyingAutomation ||
+      this._isRestoringSnapshot ||
+      !this.isConnected ||
+      !this.hasSendPatternPermission
+    ) {
+      return;
+    }
     const codec = this.profile.patternCodec;
     if (!codec || !this._sequencer) return;
     const statePeers = this.controller.getState().peers;
@@ -793,11 +846,32 @@ export class JamConnectApp {
       this.audioGraph.activeMidiOutput.sendControlChange(def.midiControlMapping, midiVal, 1);
     }
 
-    if (!this._isRestoringSnapshot) {
+    if (!this._isRestoringSnapshot && !this._isApplyingAutomation) {
+      if (
+        typeof parameterValue === 'number' ||
+        typeof parameterValue === 'string' ||
+        typeof parameterValue === 'boolean'
+      ) {
+        if (!this.isApplyingRemoteUpdate) {
+          this.jamTab.notifyLocalTouch('p', parameterId);
+        }
+        this.jamTab.recordAutomationEvent([
+          this.scheduler.getCurrentBeat(),
+          'p',
+          parameterId,
+          parameterValue,
+        ]);
+      }
       this.jamTab.markSessionDirty();
     }
 
-    if (!this.isApplyingRemoteUpdate && this.isConnected && this.hasSendCcPermission) {
+    if (
+      !this.isApplyingRemoteUpdate &&
+      !this._isApplyingAutomation &&
+      !this._isRestoringSnapshot &&
+      this.isConnected &&
+      this.hasSendCcPermission
+    ) {
       const encoded = this.ccBridge.encodeParamToCc(parameterId, parameterValue);
       if (encoded) {
         this._connector?.sendMidiCC('broadcast', 0, encoded.cc, encoded.value, encoded.is14bit);
@@ -817,6 +891,60 @@ export class JamConnectApp {
       this.parameterControls.switches[parameterId].value = String(value);
     } else if (this.parameterControls.toggles[parameterId]) {
       this.parameterControls.toggles[parameterId].value = Boolean(value);
+    }
+  }
+
+  /**
+   * Replays an automation event locally without recording it again or echoing
+   * `#47` CC / patterns over the network (Host BPM still drives transport).
+   */
+  applyAutomationEvent(event: AutomationEvent): void {
+    this._isApplyingAutomation = true;
+    if (this._sequencer) {
+      this._sequencer.isApplyingRemoteUpdate = true;
+    }
+    try {
+      switch (event[1]) {
+        case 'p':
+          this.applyDeviceParameterChange(event[2], event[3]);
+          break;
+        case 'b': {
+          const clamped = Math.max(30, Math.min(300, Math.round(event[2])));
+          this._offlineBpm = clamped;
+          this._mirrorBpmToUiAndTone(clamped);
+          if (this.isConnected && this.hasTempoPermission) {
+            this.controller.setBpm(clamped);
+          }
+          break;
+        }
+        case 'w':
+          this.updateSwing(event[2]);
+          break;
+        case 'v':
+          if (this.volumeSlider) this.volumeSlider.value = String(Math.round(event[2]));
+          this.updateVolume(event[2]);
+          break;
+        case 'pat': {
+          const payload = event[2];
+          if (this._sequencer && payload.patterns && typeof payload.patterns === 'object') {
+            this._sequencer.instrumentPatterns = JSON.parse(
+              JSON.stringify(payload.patterns),
+            ) as InstrumentPatterns;
+            this._sequencer.refresh();
+          }
+          if (typeof payload.swingPct === 'number' && Number.isFinite(payload.swingPct)) {
+            this.updateSwing(payload.swingPct);
+          }
+          break;
+        }
+        default:
+          break;
+      }
+    } finally {
+      if (this._sequencer) {
+        this._sequencer.isApplyingRemoteUpdate = false;
+      }
+      this._isApplyingAutomation = false;
     }
   }
 
@@ -851,7 +979,11 @@ export class JamConnectApp {
     if (this.volumeVal) {
       this.volumeVal.textContent = String(Math.round(numeric));
     }
-    if (!this._isRestoringSnapshot) {
+    if (!this._isRestoringSnapshot && !this._isApplyingAutomation) {
+      if (!this.isApplyingRemoteUpdate) {
+        this.jamTab.notifyLocalTouch('v', 'volume');
+      }
+      this.jamTab.recordAutomationEvent([this.scheduler.getCurrentBeat(), 'v', numeric]);
       this.jamTab.markSessionDirty();
     }
   }
@@ -863,11 +995,20 @@ export class JamConnectApp {
     this._offlineBpm = clamped;
     this._mirrorBpmToUiAndTone(clamped);
 
-    if (!this._isRestoringSnapshot) {
+    if (!this._isRestoringSnapshot && !this._isApplyingAutomation) {
+      if (!this.isApplyingRemoteUpdate) {
+        this.jamTab.notifyLocalTouch('b', 'bpm');
+      }
+      this.jamTab.recordAutomationEvent([this.scheduler.getCurrentBeat(), 'b', clamped]);
       this.jamTab.markSessionDirty();
     }
 
-    if (!this.isApplyingRemoteUpdate && this.isConnected && this.hasTempoPermission) {
+    if (
+      !this.isApplyingRemoteUpdate &&
+      !this._isRestoringSnapshot &&
+      this.isConnected &&
+      this.hasTempoPermission
+    ) {
       this.controller.setBpm(clamped);
     }
   }
@@ -892,10 +1033,14 @@ export class JamConnectApp {
       Tone.Transport.swing = clamped / 100;
       Tone.Transport.swingSubdivision = '16n';
     }
-    if (!this._isRestoringSnapshot) {
+    if (!this._isRestoringSnapshot && !this._isApplyingAutomation) {
+      if (!this.isApplyingRemoteUpdate) {
+        this.jamTab.notifyLocalTouch('w', 'swing');
+      }
+      this.jamTab.recordAutomationEvent([this.scheduler.getCurrentBeat(), 'w', clamped]);
       this.jamTab.markSessionDirty();
     }
-    if (!this.isApplyingRemoteUpdate) {
+    if (!this.isApplyingRemoteUpdate && !this._isApplyingAutomation && !this._isRestoringSnapshot) {
       this.broadcastCurrentPattern();
     }
   }
@@ -958,6 +1103,10 @@ export class JamConnectApp {
 
     this.playBtn?.addEventListener('click', () => void this.play());
     this.stopBtn?.addEventListener('click', () => this.stop());
+    const recArmBtn = document.getElementById('rec-arm-btn') as HTMLButtonElement | null;
+    if (recArmBtn) {
+      this.jamTab.bindRecordArmButton(recArmBtn);
+    }
 
     this.volumeSlider?.addEventListener('input', (e: Event) => {
       this.updateVolume((e.target as HTMLInputElement).value);

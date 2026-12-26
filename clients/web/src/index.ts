@@ -105,6 +105,7 @@ export {
   JamSessionStore,
   LOCAL_CLIENT_ID_STORAGE_KEY,
   MAX_IMPORT_BUNDLE_BYTES,
+  MAX_IMPORT_BUNDLE_WITH_RUNS_BYTES,
   MAX_RUN_SUMMARIES_PER_SESSION,
   MAX_SAVED_CHANNELS_PER_ROOM,
   MAX_SAVED_PEERS_PER_ROOM,
@@ -149,3 +150,25 @@ export {
   type SavedRunSummary,
   type StorageLike,
 } from './room-store.ts';
+export {
+  AutomationPlayer,
+  AutomationRecorder,
+  CONTINUOUS_COALESCE_BEATS,
+  MAX_RUN_EVENTS,
+  eventControlKey,
+  isContinuousEvent,
+  sanitizeJamSessionRun,
+  summarizeJamSessionRun,
+  type AutomationEvent,
+  type AutomationMixerField,
+  type JamSessionRun,
+  type RunStartMeta,
+} from './automation.ts';
+export {
+  RUN_STORE_DB_NAME,
+  RUN_STORE_DB_VERSION,
+  RUN_STORE_OBJECT_STORE,
+  RUN_STORE_SESSION_INDEX,
+  RunStore,
+  type RunStoreOptions,
+} from './run-store.ts';
