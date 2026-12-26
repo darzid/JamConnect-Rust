@@ -10,13 +10,18 @@ import {
 } from './types.ts';
 
 export const ROOM_BUNDLE_SCHEMA = 'jamconnect.rooms.v1' as const;
+export const SESSION_BUNDLE_SCHEMA = 'jamconnect.sessions.v1' as const;
 export const ROOMS_STORAGE_KEY = 'jamconnect.rooms.v1';
+export const SESSIONS_STORAGE_KEY = 'jamconnect.sessions.v1';
 export const ACTIVE_ROOM_STORAGE_KEY = 'jamconnect.activeRoomId.v1';
+export const ACTIVE_SESSION_STORAGE_KEY = 'jamconnect.activeSessionId.v1';
 export const LOCAL_CLIENT_ID_STORAGE_KEY = 'jamconnect.clientId.v1';
+export const USERNAME_STORAGE_KEY = 'jamconnect.username.v1';
 export const MAX_IMPORT_BUNDLE_BYTES = 2 * 1024 * 1024; // 2 MiB
 export const MAX_SAVED_ROOMS = 100;
 export const MAX_SAVED_PEERS_PER_ROOM = 64;
 export const MAX_SAVED_CHANNELS_PER_ROOM = 64;
+export const MAX_RUN_SUMMARIES_PER_SESSION = 200;
 
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const STRIP_CHARS_RE = /[\u0000-\u001F\u007F\u200B-\u200F\u202A-\u202E\u2060\u2066-\u2069\uFEFF]/g;
@@ -60,6 +65,17 @@ export interface SavedAppSnapshot {
   state: Record<string, unknown>;
 }
 
+export interface SavedRunSummary {
+  runId: string;
+  sessionId: string;
+  startedAt: string;
+  durationBeats: number;
+  eventCount: number;
+  userName: string;
+  userId: string;
+  appType: string;
+}
+
 export interface SavedJamRoom {
   id: string;
   name: string;
@@ -75,12 +91,22 @@ export interface SavedJamRoom {
   peers: SavedPeerRecord[];
   mixer: SavedMixerState;
   appSnapshots: Record<string, SavedAppSnapshot>;
+  runs?: SavedRunSummary[];
 }
+
+export type SavedJamSession = SavedJamRoom;
 
 export interface ExportedRoomsBundle {
   schema: typeof ROOM_BUNDLE_SCHEMA;
   exportedAt: string;
   rooms: SavedJamRoom[];
+}
+
+export interface ExportedSessionsBundle {
+  schema: typeof SESSION_BUNDLE_SCHEMA;
+  exportedAt: string;
+  sessions: SavedJamSession[];
+  runs?: unknown[];
 }
 
 export interface ImportRoomsResult {
@@ -179,6 +205,109 @@ export function createRoomId(): string {
     return globalThis.crypto.randomUUID();
   }
   return `room-${randomHex(8)}`;
+}
+
+export const createSessionId = createRoomId;
+
+/**
+ * Generates a random 7-digit default username such as `user1357486`.
+ */
+export function generateRandomUsername(): string {
+  let num: number;
+  if (typeof globalThis.crypto?.getRandomValues === 'function') {
+    const buf = new Uint32Array(1);
+    globalThis.crypto.getRandomValues(buf);
+    num = 1_000_000 + (buf[0] % 9_000_000);
+  } else {
+    num = 1_000_000 + Math.floor(Math.random() * 9_000_000);
+  }
+  return `user${num}`;
+}
+
+export function getOrCreateLocalUsername(storage?: StorageLike | null): string {
+  const store = storage === undefined ? defaultStorage() : storage;
+  if (store) {
+    try {
+      const existing = store.getItem(USERNAME_STORAGE_KEY);
+      const cleaned = sanitizeRoomText(existing, 40, '');
+      if (cleaned) return cleaned;
+    } catch {
+      // Ignore storage read errors.
+    }
+  }
+  const generated = generateRandomUsername();
+  if (store) {
+    try {
+      store.setItem(USERNAME_STORAGE_KEY, generated);
+    } catch {
+      // Ignore storage write errors.
+    }
+  }
+  return generated;
+}
+
+export function setLocalUsername(username: string, storage?: StorageLike | null): string {
+  const cleaned = sanitizeRoomText(username, 40, '');
+  if (!cleaned) {
+    return getOrCreateLocalUsername(storage);
+  }
+  const store = storage === undefined ? defaultStorage() : storage;
+  if (store) {
+    try {
+      store.setItem(USERNAME_STORAGE_KEY, cleaned);
+    } catch {
+      // Ignore storage write errors.
+    }
+  }
+  return cleaned;
+}
+
+/**
+ * Formats the default Jam Session name in local time: `"Jam Session YYYY-MM-DD HH:mm"`.
+ */
+export function formatDefaultSessionName(date: Date = new Date()): string {
+  const pad = (n: number): string => String(n).padStart(2, '0');
+  const y = date.getFullYear();
+  const m = pad(date.getMonth() + 1);
+  const d = pad(date.getDate());
+  const hh = pad(date.getHours());
+  const mm = pad(date.getMinutes());
+  return `Jam Session ${y}-${m}-${d} ${hh}:${mm}`;
+}
+
+/**
+ * Returns unique display names for participants in a Jam Session (local user first).
+ */
+export function listSessionParticipants(
+  session: Pick<SavedJamSession, 'localDisplayName' | 'peers'>,
+): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const add = (raw: string): void => {
+    const cleaned = sanitizeRoomText(raw, 64, '');
+    if (!cleaned) return;
+    const key = cleaned.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push(cleaned);
+  };
+  add(session.localDisplayName);
+  for (const peer of session.peers) {
+    add(peer.displayName);
+  }
+  return out;
+}
+
+/**
+ * Formats a Jam Session list row title including participants, e.g.
+ * `"Jam Session 2026-12-25 21:30 - Pete, Sam, Tom"`.
+ */
+export function formatSessionListTitle(
+  session: Pick<SavedJamSession, 'name' | 'localDisplayName' | 'peers'>,
+): string {
+  const participants = listSessionParticipants(session);
+  if (participants.length === 0) return session.name;
+  return `${session.name} - ${participants.join(', ')}`;
 }
 
 export function getOrCreateLocalClientId(storage?: StorageLike | null): string {
@@ -345,9 +474,34 @@ function sanitizeAppSnapshot(rawKey: string, raw: unknown): SavedAppSnapshot | n
   return snapshot;
 }
 
+function sanitizeRunSummary(raw: unknown, fallbackIso: string): SavedRunSummary | null {
+  if (!isPlainRecord(raw)) return null;
+  const runId = sanitizeRoomText(raw.runId, 80, '');
+  const sessionId = sanitizeRoomText(raw.sessionId, 80, '');
+  if (!runId || !sessionId) return null;
+  const durationBeats =
+    typeof raw.durationBeats === 'number' && Number.isFinite(raw.durationBeats)
+      ? Math.max(0, raw.durationBeats)
+      : 0;
+  const eventCount =
+    typeof raw.eventCount === 'number' && Number.isFinite(raw.eventCount)
+      ? Math.max(0, Math.trunc(raw.eventCount))
+      : 0;
+  return {
+    runId,
+    sessionId,
+    startedAt: clampIsoTimestamp(raw.startedAt, fallbackIso),
+    durationBeats,
+    eventCount,
+    userName: sanitizeRoomText(raw.userName, 64, 'Jammer'),
+    userId: sanitizeRoomText(raw.userId, 64, 'unknown-client'),
+    appType: sanitizeRoomText(raw.appType, 64, 'unknown'),
+  };
+}
+
 /**
- * Validates and sanitizes an untrusted room record from `localStorage` or an
- * imported JSON bundle. Returns `null` when structurally invalid or unsafe.
+ * Validates and sanitizes an untrusted Jam Session / room record from `localStorage`
+ * or an imported JSON bundle. Returns `null` when structurally invalid or unsafe.
  */
 export function sanitizeSavedRoom(raw: unknown): SavedJamRoom | null {
   if (!isPlainRecord(raw)) return null;
@@ -396,7 +550,7 @@ export function sanitizeSavedRoom(raw: unknown): SavedJamRoom | null {
     }
   }
 
-  return {
+  const result: SavedJamRoom = {
     id,
     name,
     createdAt,
@@ -412,7 +566,26 @@ export function sanitizeSavedRoom(raw: unknown): SavedJamRoom | null {
     mixer,
     appSnapshots,
   };
+
+  if (Array.isArray(raw.runs)) {
+    const runs: SavedRunSummary[] = [];
+    const seenRunIds = new Set<string>();
+    for (const item of raw.runs) {
+      if (runs.length >= MAX_RUN_SUMMARIES_PER_SESSION) break;
+      const summary = sanitizeRunSummary(item, updatedAt);
+      if (!summary || seenRunIds.has(summary.runId)) continue;
+      seenRunIds.add(summary.runId);
+      runs.push(summary);
+    }
+    if (runs.length > 0) {
+      result.runs = runs;
+    }
+  }
+
+  return result;
 }
+
+export const sanitizeSavedSession = sanitizeSavedRoom;
 
 /**
  * Matches a returning peer against saved records (exact `displayName::appType`
@@ -551,15 +724,16 @@ export function mergeSavedMixerState(
 }
 
 /**
- * Parses and strictly validates an exported `jamconnect.rooms.v1` JSON bundle.
- * Returns `null` if the payload is oversized, invalid JSON, wrong schema, or
- * contains dangerous keys (`__proto__`, `constructor`, `prototype`).
+ * Parses and strictly validates an exported `jamconnect.sessions.v1` (or legacy
+ * `jamconnect.rooms.v1`) JSON bundle. Returns `null` if the payload is oversized,
+ * invalid JSON, wrong schema, or contains dangerous keys (`__proto__`, `constructor`, `prototype`).
  */
 export function parseAndValidateRoomsBundle(
   jsonText: string,
-): { rooms: SavedJamRoom[]; skipped: number } | null {
+  maxBytes: number = MAX_IMPORT_BUNDLE_BYTES,
+): { rooms: SavedJamRoom[]; skipped: number; runs?: unknown[]; schema: string } | null {
   if (typeof jsonText !== 'string') return null;
-  if (utf8ByteLength(jsonText) > MAX_IMPORT_BUNDLE_BYTES) return null;
+  if (utf8ByteLength(jsonText) > maxBytes) return null;
 
   let parsed: unknown;
   try {
@@ -570,14 +744,24 @@ export function parseAndValidateRoomsBundle(
 
   if (!isPlainRecord(parsed)) return null;
   if (hasForbiddenKey(parsed)) return null;
-  if (parsed.schema !== ROOM_BUNDLE_SCHEMA) return null;
-  if (!Array.isArray(parsed.rooms)) return null;
+
+  let rawItems: unknown[] | null = null;
+  let schema = '';
+  if (parsed.schema === SESSION_BUNDLE_SCHEMA && Array.isArray(parsed.sessions)) {
+    rawItems = parsed.sessions;
+    schema = SESSION_BUNDLE_SCHEMA;
+  } else if (parsed.schema === ROOM_BUNDLE_SCHEMA && Array.isArray(parsed.rooms)) {
+    rawItems = parsed.rooms;
+    schema = ROOM_BUNDLE_SCHEMA;
+  } else {
+    return null;
+  }
 
   const rooms: SavedJamRoom[] = [];
   const seenIds = new Set<string>();
   let skipped = 0;
 
-  for (const item of parsed.rooms) {
+  for (const item of rawItems) {
     if (rooms.length >= MAX_SAVED_ROOMS) {
       skipped += 1;
       continue;
@@ -591,8 +775,18 @@ export function parseAndValidateRoomsBundle(
     rooms.push(sanitized);
   }
 
-  return { rooms, skipped };
+  const result: { rooms: SavedJamRoom[]; skipped: number; runs?: unknown[]; schema: string } = {
+    rooms,
+    skipped,
+    schema,
+  };
+  if (Array.isArray(parsed.runs)) {
+    result.runs = parsed.runs;
+  }
+  return result;
 }
+
+export const parseAndValidateSessionsBundle = parseAndValidateRoomsBundle;
 
 export function buildRoomsExportFilename(
   rooms: ReadonlyArray<Pick<SavedJamRoom, 'name'>>,
@@ -609,14 +803,58 @@ export function buildRoomsExportFilename(
   return `jamconnect-rooms-${rooms.length}-${datePart}.json`;
 }
 
+export function buildSessionsExportFilename(
+  sessions: ReadonlyArray<Pick<SavedJamSession, 'name'>>,
+  now: Date = new Date(),
+): string {
+  const datePart = now.toISOString().slice(0, 10);
+  if (sessions.length === 1) {
+    const slug = sanitizeRoomText(sessions[0].name, 40, 'session')
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '');
+    return `jamconnect-session-${slug || 'session'}-${datePart}.json`;
+  }
+  return `jamconnect-sessions-${sessions.length}-${datePart}.json`;
+}
+
 /**
- * Serverless `localStorage`-backed store for hibernated JamConnect rooms.
+ * Serverless `localStorage`-backed store for Jam Sessions (formerly hibernated rooms).
+ * Seamlessly migrates any legacy `jamconnect.rooms.v1` records on first read.
  */
 export class RoomStore {
   private _storage: StorageLike | null;
+  private _migrated = false;
 
   constructor(storage?: StorageLike | null) {
     this._storage = storage === undefined ? defaultStorage() : storage;
+  }
+
+  getStorage(): StorageLike | null {
+    return this._storage;
+  }
+
+  private _ensureMigrated(): void {
+    if (this._migrated || !this._storage) return;
+    this._migrated = true;
+    try {
+      const existingSessions = this._storage.getItem(SESSIONS_STORAGE_KEY);
+      if (!existingSessions) {
+        const legacyRooms = this._storage.getItem(ROOMS_STORAGE_KEY);
+        if (legacyRooms) {
+          this._storage.setItem(SESSIONS_STORAGE_KEY, legacyRooms);
+        }
+      }
+      const existingActive = this._storage.getItem(ACTIVE_SESSION_STORAGE_KEY);
+      if (!existingActive) {
+        const legacyActive = this._storage.getItem(ACTIVE_ROOM_STORAGE_KEY);
+        if (legacyActive) {
+          this._storage.setItem(ACTIVE_SESSION_STORAGE_KEY, legacyActive);
+        }
+      }
+    } catch {
+      // Ignore storage access errors during migration.
+    }
   }
 
   listRooms(): SavedJamRoom[] {
@@ -625,8 +863,20 @@ export class RoomStore {
     return rooms;
   }
 
+  listSessions(): SavedJamSession[] {
+    return this.listRooms();
+  }
+
   getLocalClientId(): string {
     return getOrCreateLocalClientId(this._storage);
+  }
+
+  getLocalUsername(): string {
+    return getOrCreateLocalUsername(this._storage);
+  }
+
+  setLocalUsername(username: string): string {
+    return setLocalUsername(username, this._storage);
   }
 
   getRoom(id: string): SavedJamRoom | null {
@@ -634,10 +884,15 @@ export class RoomStore {
     return this._readAll().find((r) => r.id === id) ?? null;
   }
 
+  getSession(id: string): SavedJamSession | null {
+    return this.getRoom(id);
+  }
+
   getActiveRoomId(): string | null {
     if (!this._storage) return null;
+    this._ensureMigrated();
     try {
-      const id = this._storage.getItem(ACTIVE_ROOM_STORAGE_KEY);
+      const id = this._storage.getItem(ACTIVE_SESSION_STORAGE_KEY);
       if (!id) return null;
       return this.getRoom(id) ? id : null;
     } catch {
@@ -645,23 +900,33 @@ export class RoomStore {
     }
   }
 
+  getActiveSessionId(): string | null {
+    return this.getActiveRoomId();
+  }
+
   setActiveRoomId(id: string | null): void {
     if (!this._storage) return;
+    this._ensureMigrated();
     try {
       if (!id) {
+        this._storage.removeItem(ACTIVE_SESSION_STORAGE_KEY);
         this._storage.removeItem(ACTIVE_ROOM_STORAGE_KEY);
       } else {
-        this._storage.setItem(ACTIVE_ROOM_STORAGE_KEY, id);
+        this._storage.setItem(ACTIVE_SESSION_STORAGE_KEY, id);
       }
     } catch {
       // Ignore storage write errors.
     }
   }
 
+  setActiveSessionId(id: string | null): void {
+    this.setActiveRoomId(id);
+  }
+
   saveRoom(room: SavedJamRoom): SavedJamRoom {
     const sanitized = sanitizeSavedRoom(room);
     if (!sanitized) {
-      throw new Error('Invalid room record');
+      throw new Error('Invalid Jam Session record');
     }
     const rooms = this._readAll();
     const idx = rooms.findIndex((r) => r.id === sanitized.id);
@@ -672,6 +937,10 @@ export class RoomStore {
     }
     this._writeAll(rooms.slice(0, MAX_SAVED_ROOMS));
     return sanitized;
+  }
+
+  saveSession(session: SavedJamSession): SavedJamSession {
+    return this.saveRoom(session);
   }
 
   renameRoom(id: string, nextName: string): SavedJamRoom | null {
@@ -690,6 +959,10 @@ export class RoomStore {
     return updated;
   }
 
+  renameSession(id: string, nextName: string): SavedJamSession | null {
+    return this.renameRoom(id, nextName);
+  }
+
   deleteRoom(id: string): boolean {
     const rooms = this._readAll();
     const next = rooms.filter((r) => r.id !== id);
@@ -699,6 +972,10 @@ export class RoomStore {
       this.setActiveRoomId(null);
     }
     return true;
+  }
+
+  deleteSession(id: string): boolean {
+    return this.deleteRoom(id);
   }
 
   exportRooms(roomIds?: ReadonlyArray<string>): ExportedRoomsBundle {
@@ -714,12 +991,35 @@ export class RoomStore {
     };
   }
 
-  importBundleJson(jsonText: string): ImportRoomsResult {
-    const parsed = parseAndValidateRoomsBundle(jsonText);
+  exportSessions(
+    sessionIds?: ReadonlyArray<string>,
+    runs?: unknown[],
+  ): ExportedSessionsBundle {
+    const all = this.listRooms();
+    const selected =
+      sessionIds && sessionIds.length > 0
+        ? all.filter((r) => sessionIds.includes(r.id))
+        : all;
+    const bundle: ExportedSessionsBundle = {
+      schema: SESSION_BUNDLE_SCHEMA,
+      exportedAt: new Date().toISOString(),
+      sessions: selected,
+    };
+    if (runs && runs.length > 0) {
+      bundle.runs = runs;
+    }
+    return bundle;
+  }
+
+  importBundleJson(
+    jsonText: string,
+    maxBytes: number = MAX_IMPORT_BUNDLE_BYTES,
+  ): ImportRoomsResult & { rawRuns?: unknown[] } {
+    const parsed = parseAndValidateRoomsBundle(jsonText, maxBytes);
     if (!parsed) {
       throw new Error(
-        `Invalid room bundle: expected ${ROOM_BUNDLE_SCHEMA} JSON under ${Math.round(
-          MAX_IMPORT_BUNDLE_BYTES / (1024 * 1024),
+        `Invalid Jam Session bundle: expected ${SESSION_BUNDLE_SCHEMA} or ${ROOM_BUNDLE_SCHEMA} JSON under ${Math.round(
+          maxBytes / (1024 * 1024),
         )} MiB`,
       );
     }
@@ -742,18 +1042,23 @@ export class RoomStore {
       .slice(0, MAX_SAVED_ROOMS);
     this._writeAll(merged);
 
-    return {
+    const out: ImportRoomsResult & { rawRuns?: unknown[] } = {
       imported: parsed.rooms,
       created,
       updated,
       skipped: parsed.skipped,
     };
+    if (parsed.runs) {
+      out.rawRuns = parsed.runs;
+    }
+    return out;
   }
 
   private getActiveRoomIdRaw(): string | null {
     if (!this._storage) return null;
+    this._ensureMigrated();
     try {
-      return this._storage.getItem(ACTIVE_ROOM_STORAGE_KEY);
+      return this._storage.getItem(ACTIVE_SESSION_STORAGE_KEY);
     } catch {
       return null;
     }
@@ -761,8 +1066,9 @@ export class RoomStore {
 
   private _readAll(): SavedJamRoom[] {
     if (!this._storage) return [];
+    this._ensureMigrated();
     try {
-      const raw = this._storage.getItem(ROOMS_STORAGE_KEY);
+      const raw = this._storage.getItem(SESSIONS_STORAGE_KEY);
       if (!raw) return [];
       const parsed = JSON.parse(raw);
       if (!Array.isArray(parsed) || hasForbiddenKey(parsed)) return [];
@@ -783,10 +1089,13 @@ export class RoomStore {
 
   private _writeAll(rooms: SavedJamRoom[]): void {
     if (!this._storage) return;
+    this._ensureMigrated();
     try {
-      this._storage.setItem(ROOMS_STORAGE_KEY, JSON.stringify(rooms));
+      this._storage.setItem(SESSIONS_STORAGE_KEY, JSON.stringify(rooms));
     } catch {
       // Ignore quota / storage errors.
     }
   }
 }
+
+export class JamSessionStore extends RoomStore {}

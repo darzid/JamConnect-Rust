@@ -8,24 +8,31 @@ import {
   MIN_CHANNEL_DELAY_MS,
   RoomStore,
   VU_SEGMENT_COUNT,
-  buildRoomsExportFilename,
+  buildSessionsExportFilename,
   clampAudioLatencyCompMs,
   createEmptyMixerState,
   createRoomId,
   findSavedMixerChannel,
   findSavedPeer,
+  formatDefaultSessionName,
   formatDelayMs,
+  formatSessionListTitle,
+  getOrCreateLocalUsername,
   mergeSavedMixerState,
   mergeSavedPeers,
   renderPeerRosterSafe,
   sanitizeRoomText,
+  setLocalUsername,
   vuSegmentState,
   type ModalViewState,
   type PeerInfo,
   type SavedAppSnapshot,
   type SavedJamRoom,
+  type SavedJamSession,
   type TargetPeer,
 } from './sdk.ts';
+
+export const AUTO_SAVE_DEBOUNCE_MS = 1500;
 
 export interface JamTabCallbacks {
   onStartHost(displayName: string): Promise<void>;
@@ -39,6 +46,8 @@ export interface JamTabCallbacks {
   onRevokeParamControl(peerId: number): void;
   getAudioMixerSource(): { ctx: AudioContext; sourceNode: AudioNode; label: string } | null;
   getCurrentBpm?(): number;
+  isPlaying?(): boolean;
+  onSessionMetaChanged?(sessionId: string, sessionName: string): void;
   captureAppSnapshot?(): SavedAppSnapshot;
   restoreAppSnapshot?(snapshot: SavedAppSnapshot): Promise<void> | void;
 }
@@ -88,6 +97,15 @@ export class JamTabController {
   private _lastQrPayload = '';
   private _lastControllerError: string | null = null;
   private _displayNameDebounce: ReturnType<typeof setTimeout> | null = null;
+  private _autoSaveTimer: ReturnType<typeof setTimeout> | null = null;
+  private _dirtyWhilePlaying = false;
+  private _hasUnsavedChanges = false;
+  private _reopeningSessionId: string | null = null;
+  private _lastAutoSavedAt: string | null = null;
+  private _lastPeerSignature = '';
+  private _autoSaveDebounceMs: number;
+  private _boundPageHide: (() => void) | null = null;
+  private _boundVisibilityChange: (() => void) | null = null;
   private _selectedRoomIds = new Set<string>();
   private _editingRoomId: string | null = null;
   private _hydratedPeerIds = new Set<number>();
@@ -112,6 +130,7 @@ export class JamTabController {
   private _syncOffsetEl: HTMLElement | null = null;
   private _roomsSection: HTMLElement | null = null;
   private _activeRoomBadge: HTMLElement | null = null;
+  private _autoSavedBadge: HTMLElement | null = null;
   private _roomNameInput: HTMLInputElement | null = null;
   private _roomRoleSelect: HTMLSelectElement | null = null;
   private _updateRoomBtn: HTMLButtonElement | null = null;
@@ -153,6 +172,7 @@ export class JamTabController {
     callbacks: JamTabCallbacks;
     doc?: Document;
     roomStore?: RoomStore;
+    autoSaveDebounceMs?: number;
   }) {
     this._root = options.container;
     this._appType = options.appType;
@@ -160,6 +180,7 @@ export class JamTabController {
     this.controller = options.controller;
     this.roomStore = options.roomStore ?? new RoomStore();
     this._callbacks = options.callbacks;
+    this._autoSaveDebounceMs = options.autoSaveDebounceMs ?? AUTO_SAVE_DEBOUNCE_MS;
     this.mixer = new AudioMixerEngine();
 
     if (this._root) {
@@ -167,6 +188,26 @@ export class JamTabController {
       this._buildDom(this._doc);
       this._renderRoomsList(true);
       this._unsubscribe = this.controller.subscribe((state) => this.render(state));
+    }
+
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      this._boundPageHide = () => {
+        if (this._hasUnsavedChanges || this._dirtyWhilePlaying || this._autoSaveTimer !== null) {
+          this.flushAutoSave(true);
+        }
+      };
+      window.addEventListener('pagehide', this._boundPageHide);
+    }
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      this._boundVisibilityChange = () => {
+        if (
+          document.visibilityState === 'hidden' &&
+          (this._hasUnsavedChanges || this._dirtyWhilePlaying || this._autoSaveTimer !== null)
+        ) {
+          this.flushAutoSave(true);
+        }
+      };
+      document.addEventListener('visibilitychange', this._boundVisibilityChange);
     }
   }
 
@@ -179,12 +220,30 @@ export class JamTabController {
       clearTimeout(this._displayNameDebounce);
       this._displayNameDebounce = null;
     }
+    if (this._autoSaveTimer !== null) {
+      clearTimeout(this._autoSaveTimer);
+      this._autoSaveTimer = null;
+    }
+    if (this._boundPageHide && typeof window !== 'undefined' && window.removeEventListener) {
+      window.removeEventListener('pagehide', this._boundPageHide);
+      this._boundPageHide = null;
+    }
+    if (
+      this._boundVisibilityChange &&
+      typeof document !== 'undefined' &&
+      document.removeEventListener
+    ) {
+      document.removeEventListener('visibilitychange', this._boundVisibilityChange);
+      this._boundVisibilityChange = null;
+    }
     this.mixer.destroy();
   }
 
   getDisplayName(): string {
     const val = this._displayNameInput?.value.trim();
-    return val || this._defaultDisplayName;
+    if (val) return val;
+    const storage = this.roomStore.getStorage();
+    return storage ? getOrCreateLocalUsername(storage) : this._defaultDisplayName;
   }
 
   showError(message: string | null): void {
@@ -289,18 +348,26 @@ export class JamTabController {
     // Role & Display Name
     const topRow = el('div', 'jc-row');
     const nameField = el('label', 'jc-field');
-    nameField.appendChild(el('span', 'jc-label', 'Display Name'));
+    nameField.appendChild(el('span', 'jc-label', 'Username'));
     this._displayNameInput = el('input', 'jc-input');
     this._displayNameInput.type = 'text';
     this._displayNameInput.maxLength = 40;
-    this._displayNameInput.value = this._defaultDisplayName;
-    this._displayNameInput.setAttribute('aria-label', 'Display Name');
+    const storage = this.roomStore.getStorage();
+    this._displayNameInput.value = storage
+      ? getOrCreateLocalUsername(storage)
+      : this._defaultDisplayName;
+    this._displayNameInput.setAttribute('aria-label', 'Username');
     this._displayNameInput.addEventListener('input', () => {
       if (this._displayNameDebounce !== null) {
         clearTimeout(this._displayNameDebounce);
       }
       this._displayNameDebounce = setTimeout(() => {
-        this._callbacks.onDisplayNameChanged(this.getDisplayName());
+        const nextName = setLocalUsername(
+          this._displayNameInput?.value ?? '',
+          this.roomStore.getStorage(),
+        );
+        this._callbacks.onDisplayNameChanged(nextName);
+        this.markSessionDirty();
       }, 250);
     });
     nameField.appendChild(this._displayNameInput);
@@ -328,6 +395,7 @@ export class JamTabController {
     this._disconnectBtn.hidden = true;
     this._disconnectBtn.addEventListener('click', () => {
       this._stopScanner();
+      this.flushAutoSave(true);
       this.resetAudioMixer();
       this.showError(null);
       this._callbacks.onDisconnect();
@@ -359,6 +427,7 @@ export class JamTabController {
       const val = clampAudioLatencyCompMs(Number(this._latencySlider!.value));
       this._latencyVal!.textContent = formatLatencyCompMs(val);
       this._callbacks.onLatencyCompChanged(val);
+      this.markSessionDirty();
     });
     latencyRow.append(this._latencySlider, this._latencyVal);
     latencySection.appendChild(latencyRow);
@@ -385,49 +454,56 @@ export class JamTabController {
     this._syncSection.appendChild(teleGrid);
     wrap.appendChild(this._syncSection);
 
-    // Saved Rooms Section (Serverless Jam Hibernation, #81)
+    // Jam Sessions Section (Auto-Save + Hibernation, #81 / #84)
     this._roomsSection = el('div', 'jc-section');
     this._roomsSection.dataset.jcRoomsPanel = 'true';
     const roomsHeader = el('div', 'jc-row');
     roomsHeader.style.justifyContent = 'space-between';
-    roomsHeader.appendChild(el('span', 'jc-label', 'Saved Rooms (Hibernate)'));
+    roomsHeader.appendChild(el('span', 'jc-label', 'Jam Sessions'));
+    const sessionBadges = el('div', 'jc-jam-badges');
+    this._autoSavedBadge = el('span', 'jc-badge', 'Auto-save');
+    this._autoSavedBadge.dataset.jcAutosaveBadge = 'true';
+    this._autoSavedBadge.hidden = true;
     this._activeRoomBadge = el('span', 'jc-badge', 'None');
     this._activeRoomBadge.dataset.jcActiveRoomBadge = 'true';
     this._activeRoomBadge.hidden = true;
-    roomsHeader.appendChild(this._activeRoomBadge);
+    sessionBadges.append(this._autoSavedBadge, this._activeRoomBadge);
+    roomsHeader.appendChild(sessionBadges);
 
     const saveRow = el('div', 'jc-row');
     this._roomNameInput = el('input', 'jc-input');
     this._roomNameInput.type = 'text';
     this._roomNameInput.maxLength = 64;
-    this._roomNameInput.placeholder = 'Room name (e.g. Monday Acid Jam)';
+    this._roomNameInput.placeholder = formatDefaultSessionName();
     this._roomNameInput.dataset.jcRoomName = 'true';
-    this._roomNameInput.setAttribute('aria-label', 'Room Name');
+    this._roomNameInput.setAttribute('aria-label', 'Jam Session Name');
     this._roomNameInput.style.flex = '1 1 150px';
 
     this._roomRoleSelect = el('select', 'jc-select jc-room-role-select');
     this._roomRoleSelect.dataset.jcRoomRole = 'true';
-    this._roomRoleSelect.setAttribute('aria-label', 'Room Role');
+    this._roomRoleSelect.setAttribute('aria-label', 'Jam Session Role');
     const hostOpt = el('option', undefined, 'As Host');
     hostOpt.value = 'host';
     const guestOpt = el('option', undefined, 'As Guest');
     guestOpt.value = 'guest';
     this._roomRoleSelect.append(hostOpt, guestOpt);
 
-    const saveBtn = el('button', 'jc-btn jc-btn-primary', 'Hibernate');
+    const saveBtn = el('button', 'jc-btn jc-btn-primary', 'Save Copy');
     saveBtn.type = 'button';
     saveBtn.dataset.jcAction = 'save-room';
     saveBtn.addEventListener('click', () => {
       this.showError(null);
       try {
         const saved = this.hibernateCurrentRoom();
-        this._showRoomNotice(`Saved room "${saved.name}" (${saved.role.toUpperCase()}) to localStorage.`);
+        this._showRoomNotice(
+          `Saved Jam Session "${saved.name}" (${saved.role.toUpperCase()}).`,
+        );
       } catch (err) {
         this.showError(String(err));
       }
     });
 
-    this._updateRoomBtn = el('button', 'jc-btn jc-btn-amber', 'Update Active');
+    this._updateRoomBtn = el('button', 'jc-btn jc-btn-amber', 'Save Now');
     this._updateRoomBtn.type = 'button';
     this._updateRoomBtn.dataset.jcAction = 'update-room';
     this._updateRoomBtn.hidden = true;
@@ -437,7 +513,9 @@ export class JamTabController {
       this.showError(null);
       try {
         const saved = this.hibernateCurrentRoom(undefined, activeId);
-        this._showRoomNotice(`Updated room "${saved.name}" (${saved.role.toUpperCase()}).`);
+        this._showRoomNotice(
+          `Saved Jam Session "${saved.name}" (${saved.role.toUpperCase()}).`,
+        );
       } catch (err) {
         this.showError(String(err));
       }
@@ -468,7 +546,9 @@ export class JamTabController {
       this.showError(null);
       const count = this.exportSelectedRooms();
       if (count > 0) {
-        this._showRoomNotice(`Exported ${count} selected ${count === 1 ? 'room' : 'rooms'}.`);
+        this._showRoomNotice(
+          `Exported ${count} selected Jam ${count === 1 ? 'Session' : 'Sessions'}.`,
+        );
       }
     });
 
@@ -479,7 +559,7 @@ export class JamTabController {
       this.showError(null);
       const count = this.exportAllRooms();
       if (count > 0) {
-        this._showRoomNotice(`Exported ${count} ${count === 1 ? 'room' : 'rooms'}.`);
+        this._showRoomNotice(`Exported ${count} Jam ${count === 1 ? 'Session' : 'Sessions'}.`);
       }
     });
 
@@ -499,11 +579,14 @@ export class JamTabController {
       const file = this._roomsFileInput?.files?.[0];
       if (this._roomsFileInput) this._roomsFileInput.value = '';
       if (!file) return;
-      void file.text().then((text) => {
-        this.importRoomsFromText(text);
-      }).catch((err) => {
-        this.showError(`Failed to read room file: ${String(err)}`);
-      });
+      void file
+        .text()
+        .then((text) => {
+          this.importRoomsFromText(text);
+        })
+        .catch((err) => {
+          this.showError(`Failed to read Jam Session file: ${String(err)}`);
+        });
     });
 
     roomsToolbar.append(
@@ -633,6 +716,7 @@ export class JamTabController {
       if (this._mixerMasterDb) {
         this._mixerMasterDb.textContent = this.mixer.getMasterState().dbText;
       }
+      this.markSessionDirty();
     });
     masterBtns.appendChild(this._mixerMasterMuteBtn);
     const masterBody = el('div', 'jc-mixer-body');
@@ -649,6 +733,7 @@ export class JamTabController {
       if (this._mixerMasterDb) {
         this._mixerMasterDb.textContent = this.mixer.getMasterState().dbText;
       }
+      this.markSessionDirty();
     });
     const masterVu = el('div', 'jc-mixer-vu');
     this._mixerMasterVuSegs = [];
@@ -833,11 +918,24 @@ export class JamTabController {
     this._renderRoster(state);
     this._hydrateReturningPeers(state);
     this._renderMixerVisibility(state);
+
+    const peerSig =
+      state.role === 'idle'
+        ? ''
+        : `${state.role}|${state.audioRouting.enabled ? state.audioRouting.mixerPeerId : 'off'}|` +
+          state.peers.map((p) => `${p.peerId}:${p.displayName}:${p.appType}:${p.permissions}`).join(',');
+    if (peerSig && peerSig !== this._lastPeerSignature) {
+      this._lastPeerSignature = peerSig;
+      this.markSessionDirty();
+    } else if (!peerSig) {
+      this._lastPeerSignature = '';
+    }
+
     this._renderRoomsList(false);
   }
 
   // -------------------------------------------------------------------------
-  // Serverless Jam Hibernation (Saved Rooms, #81)
+  // Jam Sessions (Auto-Save + Hibernation, #81 / #84)
   // -------------------------------------------------------------------------
 
   private _getActiveRoom(): SavedJamRoom | null {
@@ -856,23 +954,178 @@ export class JamTabController {
     }
   }
 
+  private _updateAutosaveBadge(): void {
+    if (!this._autoSavedBadge) return;
+    const active = this._getActiveRoom();
+    if (!active) {
+      this._autoSavedBadge.hidden = true;
+      return;
+    }
+    this._autoSavedBadge.hidden = false;
+    if (this._dirtyWhilePlaying) {
+      this._autoSavedBadge.textContent = 'Save on Stop';
+      this._autoSavedBadge.className = 'jc-badge jc-badge-mixer';
+    } else if (this._lastAutoSavedAt) {
+      this._autoSavedBadge.textContent = `Auto-saved ${this._lastAutoSavedAt}`;
+      this._autoSavedBadge.className = 'jc-badge jc-badge-ok';
+    } else {
+      this._autoSavedBadge.textContent = 'Auto-save';
+      this._autoSavedBadge.className = 'jc-badge';
+    }
+  }
+
   setRoomNameInput(name: string): void {
     if (this._roomNameInput) {
       this._roomNameInput.value = name;
     }
   }
 
+  /**
+   * Ensures a Host Jam Session exists in `localStorage` when hosting starts.
+   * Reuses the session currently being reopened (via `reopenSession`); otherwise
+   * creates a fresh timestamped session (`"Jam Session YYYY-MM-DD HH:mm"`).
+   */
+  ensureHostSession(): SavedJamSession {
+    const reopenId = this._reopeningSessionId;
+    this._reopeningSessionId = null;
+    if (reopenId) {
+      const existing = this.roomStore.getRoom(reopenId);
+      if (existing) {
+        this.roomStore.setActiveRoomId(existing.id);
+        this.setRoomNameInput(existing.name);
+        this._renderRoomsList(true);
+        return existing;
+      }
+    }
+    const defaultName = formatDefaultSessionName();
+    const typedName = this._roomNameInput?.value.trim() ?? '';
+    const matchesExisting =
+      typedName.length > 0 &&
+      this.roomStore.listRooms().some((r) => r.name.toLowerCase() === typedName.toLowerCase());
+    const name = typedName && !matchesExisting ? typedName : defaultName;
+    return this.hibernateCurrentRoom(name, null, 'host');
+  }
+
+  /**
+   * Adopts the Host's `(sessionId, sessionName)` on a Guest so all peers share
+   * the same Jam Session identity locally without any central server.
+   */
+  adoptHostSessionMeta(sessionId: string, sessionName: string): SavedJamSession | null {
+    const cleanId = sanitizeRoomText(sessionId, 80, '');
+    if (!cleanId) return null;
+    const cleanName = sanitizeRoomText(sessionName, 64, formatDefaultSessionName());
+
+    const existing = this.roomStore.getRoom(cleanId);
+    const saved = existing
+      ? this.roomStore.saveRoom({
+          ...existing,
+          name: cleanName,
+          updatedAt: new Date().toISOString(),
+        })
+      : this.hibernateCurrentRoom(cleanName, cleanId, 'guest', cleanId);
+
+    this.roomStore.setActiveRoomId(saved.id);
+    this.setRoomNameInput(saved.name);
+    this._callbacks.onSessionMetaChanged?.(saved.id, saved.name);
+    this._renderRoomsList(true);
+    return saved;
+  }
+
+  /**
+   * Marks the active Jam Session dirty for auto-saving.
+   * Strictly defers `localStorage` writes while playing (flushes on Stop or `pagehide`).
+   */
+  markSessionDirty(): void {
+    const activeId = this.roomStore.getActiveRoomId();
+    if (!activeId) return;
+
+    this._hasUnsavedChanges = true;
+    if (this._callbacks.isPlaying?.()) {
+      this._dirtyWhilePlaying = true;
+      if (this._autoSaveTimer !== null) {
+        clearTimeout(this._autoSaveTimer);
+        this._autoSaveTimer = null;
+      }
+      this._updateAutosaveBadge();
+      return;
+    }
+
+    if (this._autoSaveTimer !== null) {
+      clearTimeout(this._autoSaveTimer);
+    }
+    this._autoSaveTimer = setTimeout(() => {
+      this._autoSaveTimer = null;
+      this.flushAutoSave();
+    }, this._autoSaveDebounceMs);
+  }
+
+  /**
+   * Notifies the Jam Session auto-save engine of Play/Stop transitions.
+   * Zero `localStorage` writes occur while playing; dirty state flushes immediately on Stop.
+   */
+  onPlaybackStateChanged(isPlaying: boolean): void {
+    if (isPlaying) {
+      if (this._autoSaveTimer !== null) {
+        clearTimeout(this._autoSaveTimer);
+        this._autoSaveTimer = null;
+      }
+      this._updateAutosaveBadge();
+      return;
+    }
+    if (this._dirtyWhilePlaying || this._hasUnsavedChanges || this._autoSaveTimer !== null) {
+      this.flushAutoSave(true);
+    }
+    this._updateAutosaveBadge();
+  }
+
+  /**
+   * Persists pending changes for the active Jam Session immediately (unless playing
+   * and `force` is false).
+   */
+  flushAutoSave(force = false): SavedJamSession | null {
+    if (this._autoSaveTimer !== null) {
+      clearTimeout(this._autoSaveTimer);
+      this._autoSaveTimer = null;
+    }
+    if (!force && this._callbacks.isPlaying?.()) {
+      this._dirtyWhilePlaying = true;
+      this._updateAutosaveBadge();
+      return null;
+    }
+    const activeId = this.roomStore.getActiveRoomId();
+    if (!activeId) {
+      this._dirtyWhilePlaying = false;
+      this._hasUnsavedChanges = false;
+      return null;
+    }
+    const existing = this.roomStore.getRoom(activeId);
+    if (!existing) {
+      this._dirtyWhilePlaying = false;
+      this._hasUnsavedChanges = false;
+      return null;
+    }
+    const saved = this.hibernateCurrentRoom(existing.name, activeId);
+    this._dirtyWhilePlaying = false;
+    this._hasUnsavedChanges = false;
+    const now = new Date();
+    this._lastAutoSavedAt = `${String(now.getHours()).padStart(2, '0')}:${String(
+      now.getMinutes(),
+    ).padStart(2, '0')}`;
+    this._updateAutosaveBadge();
+    return saved;
+  }
+
   hibernateCurrentRoom(
     nameOverride?: string,
     updateExistingId: string | null = null,
     roleOverride?: 'host' | 'guest',
+    explicitId?: string,
   ): SavedJamRoom {
     const state = this.controller.getState();
     const existing = updateExistingId ? this.roomStore.getRoom(updateExistingId) : null;
     const nowIso = new Date().toISOString();
     const rawName = nameOverride ?? this._roomNameInput?.value ?? existing?.name ?? '';
-    const dateLabel = nowIso.slice(0, 10);
-    const name = sanitizeRoomText(rawName, 64, `${this._defaultDisplayName} Jam ${dateLabel}`);
+    const name = sanitizeRoomText(rawName, 64, formatDefaultSessionName());
 
     const snapshot = this._callbacks.captureAppSnapshot?.() ?? {
       appType: this._appType,
@@ -911,7 +1164,7 @@ export class JamTabController {
     };
 
     const room: SavedJamRoom = {
-      id: existing?.id ?? createRoomId(),
+      id: existing?.id ?? explicitId ?? createRoomId(),
       name,
       createdAt: existing?.createdAt ?? nowIso,
       updatedAt: nowIso,
@@ -928,6 +1181,7 @@ export class JamTabController {
       peers,
       mixer,
       appSnapshots,
+      ...(existing?.runs ? { runs: existing.runs } : {}),
     };
 
     const saved = this.roomStore.saveRoom(room);
@@ -937,13 +1191,21 @@ export class JamTabController {
     return saved;
   }
 
+  saveCurrentSession(
+    nameOverride?: string,
+    updateExistingId: string | null = null,
+    roleOverride?: 'host' | 'guest',
+  ): SavedJamSession {
+    return this.hibernateCurrentRoom(nameOverride, updateExistingId, roleOverride);
+  }
+
   async loadRoomState(
     roomId: string,
     options?: { preserveLocalDisplayName?: boolean },
   ): Promise<SavedJamRoom | null> {
     const room = this.roomStore.getRoom(roomId);
     if (!room) {
-      this.showError('Saved room not found.');
+      this.showError('Jam Session not found.');
       return null;
     }
 
@@ -980,16 +1242,28 @@ export class JamTabController {
       this._rebuildMixerStrips(true);
     }
 
+    this._hasUnsavedChanges = false;
+    this._dirtyWhilePlaying = false;
     this._renderRoomsList(true);
-    this._showRoomNotice(`Loaded room "${room.name}"${snapshot ? '' : ' (settings & peers only)'}.`);
+    this._updateAutosaveBadge();
+    this._showRoomNotice(
+      `Loaded Jam Session "${room.name}"${snapshot ? '' : ' (settings & peers only)'}.`,
+    );
     return room;
+  }
+
+  loadSessionState(
+    sessionId: string,
+    options?: { preserveLocalDisplayName?: boolean },
+  ): Promise<SavedJamSession | null> {
+    return this.loadRoomState(sessionId, options);
   }
 
   async reopenRoom(roomId: string, roleOverride?: 'host' | 'guest'): Promise<SavedJamRoom | null> {
     this.showError(null);
     const existing = this.roomStore.getRoom(roomId);
     if (!existing) {
-      this.showError('Saved room not found.');
+      this.showError('Jam Session not found.');
       return null;
     }
     const effectiveRole = roleOverride ?? existing.role;
@@ -1001,9 +1275,11 @@ export class JamTabController {
     const state = this.controller.getState();
     if (state.role === 'idle') {
       if (effectiveRole === 'host') {
+        this._reopeningSessionId = room.id;
         this._pendingReopenAssignLocalMixer = roleOverride === undefined && room.mixerAssignedToLocal;
         await this._callbacks.onStartHost(this.getDisplayName());
       } else {
+        this._reopeningSessionId = null;
         this._pendingReopenAssignLocalMixer = false;
         await this._callbacks.onStartGuest(this.getDisplayName());
       }
@@ -1016,10 +1292,14 @@ export class JamTabController {
     return room;
   }
 
+  reopenSession(sessionId: string, roleOverride?: 'host' | 'guest'): Promise<SavedJamSession | null> {
+    return this.reopenRoom(sessionId, roleOverride);
+  }
+
   exportSelectedRooms(): number {
     const ids = Array.from(this._selectedRoomIds);
     if (ids.length === 0) {
-      this.showError('Select at least one room to export.');
+      this.showError('Select at least one Jam Session to export.');
       return 0;
     }
     return this._downloadExportBundle(ids);
@@ -1028,20 +1308,20 @@ export class JamTabController {
   exportAllRooms(): number {
     const all = this.roomStore.listRooms();
     if (all.length === 0) {
-      this.showError('No saved rooms to export.');
+      this.showError('No saved Jam Sessions to export.');
       return 0;
     }
     return this._downloadExportBundle(undefined);
   }
 
   private _downloadExportBundle(roomIds?: ReadonlyArray<string>): number {
-    const bundle = this.roomStore.exportRooms(roomIds);
-    if (bundle.rooms.length === 0) {
-      this.showError('No matching rooms to export.');
+    const bundle = this.roomStore.exportSessions(roomIds);
+    if (bundle.sessions.length === 0) {
+      this.showError('No matching Jam Sessions to export.');
       return 0;
     }
     const json = JSON.stringify(bundle, null, 2);
-    const filename = buildRoomsExportFilename(bundle.rooms);
+    const filename = buildSessionsExportFilename(bundle.sessions);
     if (
       this._doc &&
       typeof Blob !== 'undefined' &&
@@ -1062,7 +1342,7 @@ export class JamTabController {
         }
       }, 1000);
     }
-    return bundle.rooms.length;
+    return bundle.sessions.length;
   }
 
   importRoomsFromText(jsonText: string): number {
@@ -1070,7 +1350,7 @@ export class JamTabController {
     try {
       const result = this.roomStore.importBundleJson(jsonText);
       const parts = [
-        `Imported ${result.imported.length} ${result.imported.length === 1 ? 'room' : 'rooms'}`,
+        `Imported ${result.imported.length} Jam ${result.imported.length === 1 ? 'Session' : 'Sessions'}`,
         `(${result.created} new, ${result.updated} updated${result.skipped > 0 ? `, ${result.skipped} skipped` : ''}).`,
       ];
       this._showRoomNotice(parts.join(' '));
@@ -1162,7 +1442,10 @@ export class JamTabController {
       `${activeId ?? ''}|${this._editingRoomId ?? ''}|` +
       `${Array.from(this._selectedRoomIds).sort().join(',')}|` +
       rooms
-        .map((r) => `${r.id}:${r.name}:${r.role}:${r.localClientId}:${r.updatedAt}:${r.bpm}:${r.peers.length}`)
+        .map(
+          (r) =>
+            `${r.id}:${r.name}:${r.localDisplayName}:${r.role}:${r.localClientId}:${r.updatedAt}:${r.bpm}:${r.peers.map((p) => p.displayName).join('/')}:${r.runs?.length ?? 0}`,
+        )
         .join(';');
     if (!force && signature === this._lastRoomsSignature) return;
     this._lastRoomsSignature = signature;
@@ -1177,6 +1460,7 @@ export class JamTabController {
     if (this._updateRoomBtn) {
       this._updateRoomBtn.hidden = !activeRoom;
     }
+    this._updateAutosaveBadge();
     if (this._exportSelectedBtn) {
       this._exportSelectedBtn.disabled = this._selectedRoomIds.size === 0;
     }
@@ -1193,7 +1477,8 @@ export class JamTabController {
     if (rooms.length === 0) {
       const empty = doc.createElement('div');
       empty.className = 'jc-rooms-empty';
-      empty.textContent = 'No hibernated rooms yet. Save your current jam to pick up later or export.';
+      empty.textContent =
+        'No Jam Sessions yet. Start hosting to auto-create a session, or click Save Copy.';
       this._roomsListEl.replaceChildren(empty);
       return;
     }
@@ -1222,7 +1507,13 @@ export class JamTabController {
           const updated = this.roomStore.renameRoom(room.id, input.value);
           this._editingRoomId = null;
           if (updated) {
-            this._showRoomNotice(`Renamed room to "${updated.name}".`);
+            if (isActive) {
+              this.setRoomNameInput(updated.name);
+              if (this.controller.getState().role === 'host') {
+                this.controller.setSessionMeta(updated.id, updated.name);
+              }
+            }
+            this._showRoomNotice(`Renamed Jam Session to "${updated.name}".`);
           }
           this._renderRoomsList(true);
         });
@@ -1261,7 +1552,7 @@ export class JamTabController {
       titleRow.className = 'jc-room-title-row';
       const nameEl = doc.createElement('span');
       nameEl.className = 'jc-room-name';
-      nameEl.textContent = room.name;
+      nameEl.textContent = formatSessionListTitle(room);
       const roleBadge = doc.createElement('span');
       roleBadge.className = room.role === 'host' ? 'jc-badge jc-badge-ok' : 'jc-badge';
       roleBadge.textContent = room.role.toUpperCase();
@@ -1281,10 +1572,11 @@ export class JamTabController {
 
       const apps = Object.keys(room.appSnapshots);
       const appsText = apps.length > 0 ? apps.join(', ') : room.appType;
-      const peerText = `${room.peers.length} ${room.peers.length === 1 ? 'peer' : 'peers'}`;
+      const runCount = room.runs?.length ?? 0;
+      const runPart = runCount > 0 ? ` · ${runCount} ${runCount === 1 ? 'run' : 'runs'}` : '';
       const metaEl = doc.createElement('div');
       metaEl.className = 'jc-room-meta';
-      metaEl.textContent = `${room.bpm} BPM · ${appsText} · ${peerText} · ${room.updatedAt.slice(0, 10)}`;
+      metaEl.textContent = `${room.bpm} BPM · ${appsText}${runPart} · ${room.updatedAt.slice(0, 10)}`;
 
       info.append(titleRow, metaEl);
       main.append(cb, info);
@@ -1336,7 +1628,7 @@ export class JamTabController {
         this.roomStore.deleteRoom(room.id);
         this._selectedRoomIds.delete(room.id);
         if (this._editingRoomId === room.id) this._editingRoomId = null;
-        this._showRoomNotice(`Deleted room "${room.name}".`);
+        this._showRoomNotice(`Deleted Jam Session "${room.name}".`);
         this._renderRoomsList(true);
       });
 
@@ -1558,6 +1850,7 @@ export class JamTabController {
       muteBtn.addEventListener('click', () => {
         const current = this.mixer.getChannelStates().find((x) => x.id === ch.id);
         this.mixer.setChannelMute(ch.id, !current?.muted);
+        this.markSessionDirty();
         this._rebuildMixerStrips(true);
       });
       const soloBtn = document.createElement('button');
@@ -1568,6 +1861,7 @@ export class JamTabController {
       soloBtn.addEventListener('click', () => {
         const current = this.mixer.getChannelStates().find((x) => x.id === ch.id);
         this.mixer.setChannelSolo(ch.id, !current?.solo);
+        this.markSessionDirty();
         this._rebuildMixerStrips(true);
       });
       btns.append(muteBtn, soloBtn);
@@ -1586,6 +1880,7 @@ export class JamTabController {
         this.mixer.setChannelFader(ch.id, Number(faderEl.value));
         const next = this.mixer.getChannelStates().find((x) => x.id === ch.id);
         if (next) dbEl.textContent = next.dbText;
+        this.markSessionDirty();
       });
 
       const vuBox = document.createElement('div');
@@ -1628,11 +1923,13 @@ export class JamTabController {
       delaySliderEl.addEventListener('input', () => {
         const applied = this.mixer.setChannelDelayMs(ch.id, Number(delaySliderEl.value));
         delayResetBtn.textContent = formatDelayMs(applied);
+        this.markSessionDirty();
       });
       delayResetBtn.addEventListener('click', () => {
         const applied = this.mixer.setChannelDelayMs(ch.id, 0);
         delaySliderEl.value = String(applied);
         delayResetBtn.textContent = formatDelayMs(applied);
+        this.markSessionDirty();
       });
       delayBox.append(delayHeader, delaySliderEl);
 

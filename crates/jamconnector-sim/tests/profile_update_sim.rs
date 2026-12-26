@@ -1121,6 +1121,7 @@ fn guest_profile_update_during_handshaking_flushes_on_welcome() {
                 host_time_us: 10_000,
                 roster: Vec::new(),
                 audio_routing: jamconnector_core::AudioRoutingState::default(),
+                session_meta: jamconnector_core::SessionMetadata::default(),
             }),
         })
         .expect("encode welcome");

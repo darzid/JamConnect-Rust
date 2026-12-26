@@ -113,6 +113,8 @@ export class JamConnectApp {
   private _activeAudioStreamTarget: number | null = null;
   private _pendingAudioStreamTarget: number | null = null;
   private _prevRole: ModalViewState['role'] = 'idle';
+  private _isRestoringSnapshot = false;
+  private _lastNotifiedPlaying = false;
 
   constructor(audioGraph: AudioGraphBase, profile: JamAppProfileConfig) {
     this.profile = profile;
@@ -176,6 +178,7 @@ export class JamConnectApp {
           return { ctx, sourceNode, label: `${this.jamTab.getDisplayName()} (Local)` };
         },
         getCurrentBpm: () => (this.isConnected ? this._connector!.getClockReading().bpm : this._offlineBpm),
+        isPlaying: () => this.isSequencerPlaying,
         captureAppSnapshot: () => this.captureAppSnapshot(),
         restoreAppSnapshot: (snapshot) => this.restoreAppSnapshot(snapshot),
       },
@@ -270,6 +273,7 @@ export class JamConnectApp {
   async startHostSession(displayName: string): Promise<void> {
     try {
       await this.audioGraph.initializeAudio();
+      const activeSession = this.jamTab.ensureHostSession();
       const { JamConnector } = await initJamConnector();
       const host = JamConnector.createHost({
         displayName,
@@ -280,6 +284,8 @@ export class JamConnectApp {
         initialBpm: this._offlineBpm,
         defaultGuestPermissions: Permissions.DEFAULT_GUEST | Permissions.CAN_STREAM_AUDIO,
         audioLatencyCompMs: this.controller.getState().audioLatencyCompMs,
+        sessionId: activeSession.id,
+        sessionName: activeSession.name,
       });
       this._attachConnector('host', host);
       await this.controller.createInvite();
@@ -364,6 +370,11 @@ export class JamConnectApp {
         break;
       case 'audioRoutingChanged':
         void this._syncOutboundAudioStream(event.routing);
+        break;
+      case 'sessionMetaChanged':
+        if (this.controller.getState().role === 'guest') {
+          this.jamTab.adoptHostSessionMeta(event.sessionId, event.sessionName);
+        }
         break;
       case 'transportChanged':
         this._mirrorBpmToUiAndTone(event.transport.bpm);
@@ -528,6 +539,9 @@ export class JamConnectApp {
    * Encode and broadcast the current sequencer pattern + swing via `sendPattern`.
    */
   broadcastCurrentPattern(target: TargetPeer = 'broadcast', knownPeer?: PeerInfo): void {
+    if (!this._isRestoringSnapshot) {
+      this.jamTab.markSessionDirty();
+    }
     if (this.isApplyingRemoteUpdate || !this.isConnected || !this.hasSendPatternPermission) return;
     const codec = this.profile.patternCodec;
     if (!codec || !this._sequencer) return;
@@ -572,6 +586,7 @@ export class JamConnectApp {
    */
   restoreAppSnapshot(snapshot: SavedAppSnapshot): void {
     this.isApplyingRemoteUpdate = true;
+    this._isRestoringSnapshot = true;
     if (this._sequencer) {
       this._sequencer.isApplyingRemoteUpdate = true;
     }
@@ -630,6 +645,7 @@ export class JamConnectApp {
       if (this._sequencer) {
         this._sequencer.isApplyingRemoteUpdate = false;
       }
+      this._isRestoringSnapshot = false;
       this.isApplyingRemoteUpdate = false;
     }
 
@@ -777,6 +793,10 @@ export class JamConnectApp {
       this.audioGraph.activeMidiOutput.sendControlChange(def.midiControlMapping, midiVal, 1);
     }
 
+    if (!this._isRestoringSnapshot) {
+      this.jamTab.markSessionDirty();
+    }
+
     if (!this.isApplyingRemoteUpdate && this.isConnected && this.hasSendCcPermission) {
       const encoded = this.ccBridge.encodeParamToCc(parameterId, parameterValue);
       if (encoded) {
@@ -831,6 +851,9 @@ export class JamConnectApp {
     if (this.volumeVal) {
       this.volumeVal.textContent = String(Math.round(numeric));
     }
+    if (!this._isRestoringSnapshot) {
+      this.jamTab.markSessionDirty();
+    }
   }
 
   updateBpm(bpm: number | string): void {
@@ -839,6 +862,10 @@ export class JamConnectApp {
     const clamped = Math.max(30, Math.min(300, Math.round(numeric)));
     this._offlineBpm = clamped;
     this._mirrorBpmToUiAndTone(clamped);
+
+    if (!this._isRestoringSnapshot) {
+      this.jamTab.markSessionDirty();
+    }
 
     if (!this.isApplyingRemoteUpdate && this.isConnected && this.hasTempoPermission) {
       this.controller.setBpm(clamped);
@@ -864,6 +891,9 @@ export class JamConnectApp {
     if (typeof Tone !== 'undefined' && Tone.Transport) {
       Tone.Transport.swing = clamped / 100;
       Tone.Transport.swingSubdivision = '16n';
+    }
+    if (!this._isRestoringSnapshot) {
+      this.jamTab.markSessionDirty();
     }
     if (!this.isApplyingRemoteUpdate) {
       this.broadcastCurrentPattern();
@@ -891,6 +921,10 @@ export class JamConnectApp {
         this.displayStep.textContent = 'STEP: 01/16';
         this.displayStep.classList.remove('highlight');
       }
+    }
+    if (isPlaying !== this._lastNotifiedPlaying) {
+      this._lastNotifiedPlaying = isPlaying;
+      this.jamTab.onPlaybackStateChanged(isPlaying);
     }
   }
 

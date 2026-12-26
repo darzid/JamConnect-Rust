@@ -137,6 +137,8 @@ pub enum WireMessage {
     RosterUpdate(RosterUpdate),
     #[serde(rename = "profile")]
     PeerProfileUpdate(PeerProfileUpdate),
+    #[serde(rename = "session_meta")]
+    SessionMetaUpdate(SessionMetadata),
     #[serde(rename = "kick")]
     KickPeer(KickPeer),
     #[serde(rename = "bye")]
@@ -217,6 +219,56 @@ pub struct CcParameterSpec {
     pub is_14bit: bool,
 }
 
+/// Host-authored Jam Session identity synchronized to Guests over `jam-reliable`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionMetadata {
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub session_name: String,
+}
+
+impl SessionMetadata {
+    /// Maximum length (in Unicode scalar values) of `session_id`.
+    pub const MAX_SESSION_ID_LEN: usize = 80;
+    /// Maximum length (in Unicode scalar values) of `session_name`.
+    pub const MAX_SESSION_NAME_LEN: usize = 64;
+
+    /// Returns `true` when neither `session_id` nor `session_name` is set.
+    pub fn is_empty(&self) -> bool {
+        self.session_id.is_empty() && self.session_name.is_empty()
+    }
+
+    /// Strips control, zero-width, and BiDi formatting characters, trims whitespace,
+    /// and clamps `session_id` (80 chars) and `session_name` (64 chars).
+    pub fn sanitized(&self) -> Self {
+        Self {
+            session_id: sanitize_metadata_str(&self.session_id, Self::MAX_SESSION_ID_LEN),
+            session_name: sanitize_metadata_str(&self.session_name, Self::MAX_SESSION_NAME_LEN),
+        }
+    }
+}
+
+fn sanitize_metadata_str(input: &str, max_len: usize) -> String {
+    input
+        .chars()
+        .filter(|&c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{200B}'..='\u{200F}'
+                        | '\u{202A}'..='\u{202E}'
+                        | '\u{2060}'..='\u{206F}'
+                        | '\u{FEFF}'
+                )
+        })
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(max_len)
+        .collect()
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Welcome {
     pub assigned_peer_id: PeerId,
@@ -226,6 +278,8 @@ pub struct Welcome {
     pub roster: Vec<PeerInfo>,
     #[serde(default)]
     pub audio_routing: AudioRoutingState,
+    #[serde(default, skip_serializing_if = "SessionMetadata::is_empty")]
+    pub session_meta: SessionMetadata,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -802,6 +856,76 @@ mod tests {
         assert_eq!(
             decode_envelope(&min_bytes).expect("decode minimal PeerProfileUpdate"),
             minimal_env
+        );
+    }
+
+    #[test]
+    fn session_metadata_round_trip_and_welcome_backwards_compat() {
+        let meta = SessionMetadata {
+            session_id: "sess-2026-12-25-abc".to_string(),
+            session_name: "Jam Session 2026-12-25 21:30".to_string(),
+        };
+        let env = WireEnvelope {
+            version: PROTOCOL_VERSION,
+            sender: HOST_PEER_ID,
+            message: WireMessage::SessionMetaUpdate(meta.clone()),
+        };
+        let bytes = encode_envelope(&env).expect("encode SessionMetaUpdate");
+        assert!(bytes.len() < 200, "SessionMetaUpdate should stay compact");
+        assert_eq!(
+            decode_envelope(&bytes).expect("decode SessionMetaUpdate"),
+            env
+        );
+
+        let dirty = SessionMetadata {
+            session_id: "  \u{202E}id-1\u{0000}  ".to_string(),
+            session_name: format!("  {}  ", "A".repeat(80)),
+        };
+        let clean = dirty.sanitized();
+        assert_eq!(clean.session_id, "id-1");
+        assert_eq!(clean.session_name.chars().count(), 64);
+
+        // Welcome with empty session_meta omits the field on the wire,
+        // and decoding a Welcome without session_meta defaults to empty.
+        let welcome_env = WireEnvelope {
+            version: PROTOCOL_VERSION,
+            sender: HOST_PEER_ID,
+            message: WireMessage::Welcome(Welcome {
+                assigned_peer_id: 1,
+                permissions: Permissions::DEFAULT_GUEST,
+                transport: TransportState {
+                    revision: 1,
+                    is_playing: false,
+                    bpm: 120.0,
+                    anchor_host_time_us: 0,
+                    anchor_beat: 0.0,
+                    quantum: 4,
+                },
+                host_time_us: 1_000,
+                roster: Vec::new(),
+                audio_routing: AudioRoutingState::default(),
+                session_meta: SessionMetadata::default(),
+            }),
+        };
+        let w_bytes = encode_envelope(&welcome_env).expect("encode Welcome");
+        let w_decoded = decode_envelope(&w_bytes).expect("decode Welcome");
+        assert_eq!(w_decoded, welcome_env);
+        let raw: ciborium::Value =
+            ciborium::from_reader(w_bytes.as_slice()).expect("decode Welcome as Value");
+        let d_map = raw
+            .as_map()
+            .expect("env map")
+            .iter()
+            .find(|(k, _)| k.as_text() == Some("m"))
+            .and_then(|(_, v)| v.as_map())
+            .and_then(|m| m.iter().find(|(k, _)| k.as_text() == Some("d")))
+            .and_then(|(_, v)| v.as_map())
+            .expect("welcome payload map");
+        assert!(
+            !d_map
+                .iter()
+                .any(|(k, _)| k.as_text() == Some("session_meta")),
+            "empty session_meta must be omitted on the wire"
         );
     }
 }

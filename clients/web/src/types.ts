@@ -46,6 +46,8 @@ export interface HostConfig {
   quantum?: number;
   defaultGuestPermissions?: number;
   audioLatencyCompMs?: number;
+  sessionId?: string;
+  sessionName?: string;
   iceServers?: string[];
   iceGatherTimeoutMs?: number;
 }
@@ -153,6 +155,11 @@ export interface AudioRoutingState {
   mixerPeerId?: number | null;
 }
 
+export interface SessionMetadata {
+  sessionId: string;
+  sessionName: string;
+}
+
 export type AudioSignalKind =
   | { kind: 'offer'; sdp: string }
   | { kind: 'answer'; sdp: string }
@@ -182,6 +189,7 @@ export type AppEvent =
   | { type: 'transportChanged'; transport: TransportState }
   | { type: 'permissionsChanged'; peerId: number; permissions: number }
   | { type: 'audioRoutingChanged'; routing: AudioRoutingState }
+  | { type: 'sessionMetaChanged'; sessionId: string; sessionName: string }
   | { type: 'audioSignalReceived'; sender: number; signal: AudioSignalKind }
   | { type: 'paramControlRequested'; requester: number }
   | { type: 'paramControlResponded'; requester: number; target: number; accepted: boolean }
@@ -243,6 +251,8 @@ export interface JamConnectorLike {
   revokeParamControl?(peerId: number): void;
   setAudioRouting(enabled: boolean, mixerPeerId?: number | null): void;
   getAudioRouting(): AudioRoutingState;
+  setSessionMeta?(sessionId: string, sessionName: string): void;
+  getSessionMeta?(): SessionMetadata;
   startAudioStream(stream: MediaStream, targetPeerId?: number): Promise<void>;
   stopAudioStream(targetPeerId?: number): void;
   setRemoteAudioCallback(cb: ((event: RemoteAudioEvent) => void) | null): void;
