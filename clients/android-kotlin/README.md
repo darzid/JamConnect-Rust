@@ -46,3 +46,25 @@ if (showJamSheet) {
     )
 }
 ```
+
+## Oboe Android Test App (`:oboe-testapp`)
+
+Low-latency **Google Oboe `1.10.0`** (`AAudio` / `OpenSL ES`, `LowLatency`, `Exclusive`, stereo float) test app with a lock-free, zero-allocation C++17 DSP engine (303-style acid voice, 909-style sync kick/click, 16-step sequencer, SPSC MIDI trigger queue) connected to `:jamconnect`.
+
+```bash
+# Run host C++ DSP unit tests (zero Android/Oboe dependencies)
+g++ -std=c++17 -O2 -Wall -Wextra -Werror \
+  oboe-testapp/src/main/cpp/dsp_engine.cpp \
+  oboe-testapp/src/test/cpp/dsp_engine_test.cpp \
+  -o /tmp/dsp_engine_test -lm && /tmp/dsp_engine_test
+
+# Run Kotlin controller unit tests & build single-ABI debug APK
+gradle :oboe-testapp:testDebugUnitTest :oboe-testapp:assembleDebug \
+  -PskipRustBuild=true -PabiFilter=arm64-v8a
+
+# Install onto a connected device
+adb install -r oboe-testapp/build/outputs/apk/debug/oboe-testapp-debug.apk
+```
+
+Omit `-PabiFilter=...` to package all three ABIs (`arm64-v8a`, `armeabi-v7a`, `x86_64`). Configure `sdk.dir` (and `cmake.dir` if using system CMake) in the gitignored `local.properties`.
+
