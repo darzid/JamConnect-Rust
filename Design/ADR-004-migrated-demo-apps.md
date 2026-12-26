@@ -8,10 +8,10 @@
 The original `darzid/JamConnectDemoApps` repository hosts **Jam303**, **Jam909**, and **JamFM** (inheriting legacy `JamConnectApp`), plus standalone Tone.js apps **JamBREAKZ** and **JamBASS**, all built on legacy PeerJS, runtime SystemJS + TS4 transpilation, `qrcodejs`, `html5-qrcode`, `eruda`, and `Tone.Transport`-driven sync. Migrating each app independently would duplicate `JamConnector` session wiring, QR/text-blob pairing, latency compensation, parameter control consent, and Audio Mixer UI across five codebases.
 
 ## Decision
-1. **Branch & Deployment Strategy (`rust-dev`):**
-   - Migration PRs target a dedicated `rust-dev` branch branched from `main`.
+1. **Branch & Deployment Strategy (`rust-dev` → merged to `main` and retired):**
+   - Migration PRs targeted a dedicated `rust-dev` branch branched from `main`; now that all five apps and Jam Hibernation are approved, `rust-dev` has been merged into `main` and retired, and future platform integration work proceeds on `rust-android-dev` and `rust-windows-dev`.
    - `darzid/JamConnectDemoApps` remains read-only and untouched.
-   - `.github/workflows/pages-rust-dev.yml` deploys preview builds (including `/apps/` alongside the untouched `/demo/`) straight to GitHub Pages without cutting SemVer release tags or GitHub Releases.
+   - `.github/workflows/release.yml` on `main` now builds and deploys `/apps/` alongside `/demo/` and `/web/latest/` to GitHub Pages (replacing the retired `.github/workflows/pages-rust-dev.yml` preview workflow).
    - `eruda` is removed completely from all migrated HTML files, and legacy service workers are not registered during migration to avoid stale Pages caches.
 
 2. **Unified Shared Shell (`clients/web/apps/shared/`):**
