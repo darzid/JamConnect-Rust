@@ -57,8 +57,8 @@ Legend: ✅ implemented & tested · 🟡 partial · ⛔ not started
 | **`jamconnector-transport-wasm`** | ✅ | Browser `RTCPeerConnection`, ICE gather timeout, audio track send/receive. |
 | **`jamconnector-bindings-wasm`** | ✅ | JS API `JamConnector.createHost/createGuest`, `createInvite`, `acceptInvite`, `completeHandshake`, `play/pause/stop/setBpm`, `getClockState/getClockReading`, `sendMidiNote/CC`, `sendPattern`, permissions + `kickPeer`, audio routing (`setAudioRouting`, `startAudioStream`, `setRemoteAudioCallback`, …), `tick`, `renderQrSvg`, `decodeQrRgba`, `getVersion`. |
 | **`jamconnector-signaling-relay`** | 🟡 | Complete as a standalone crate per [ADR-001](ADR-001-rendezvous-relay-signaling.md): `RelayServer`, `jamconnect-relay` binary (flags/env vars `--bind`, `--ttl-secs`, `--max-sessions`, `--max-payload-bytes`, `--rate-limit-*`, `--trust-forwarded-for`, `JAMCONNECT_RELAY_*`), `RelaySignalingClient`, `RelaySignalingProvider`. **Not wired into the web client, WASM bindings, or native driver** (no references outside the crate). |
-| **`@jamconnect/web-client`** (`clients/web`) | ✅ | `<jam-connect-modal>` Shadow-DOM component, `JamConnectController`, QR scanner (native `BarcodeDetector` + WASM fallback), XSS-safe roster rendering, permission toggles, `AudioMixerEngine` + VU/fader math, ESM + `.d.ts` packaging with `./wasm` and `./pkg/*` exports. |
-| **Browser studio demo** (`clients/web/demo`) | ✅ | 303 and 909 synths, FM synth, dynamic remote controller, visualizer, step pattern editor, WebRTC audio mixer console. Mixer role is decoupled from `app_type` (#54). |
+| **`@jamconnect/web-client`** (`clients/web`) | ✅ | `<jam-connect-modal>` Shadow-DOM component, `JamConnectController`, QR scanner (native `BarcodeDetector` + WASM fallback), XSS-safe roster rendering, permission toggles, `AudioMixerEngine` + VU/fader math, `JamSessionStore` (`jamconnect.sessions.v1`, `#84`), `AutomationRecorder` / `AutomationPlayer` + IndexedDB `RunStore` (`jamconnect-runs-v1`, `#85`), ESM + `.d.ts` packaging with `./wasm` and `./pkg/*` exports. |
+| **Browser studio demo** (`clients/web/demo` & `apps/`) | ✅ | 303 and 909 synths, FM synth, JamBREAKZ, JamBASS, dynamic remote controller, visualizer, step pattern editor, WebRTC audio mixer console. Mixer role is decoupled from `app_type` (#54). Jam Sessions auto-save (`#84`) and Record Arm / full-change automation recording & replay (`#85`) live in all 5 instrument apps on `rust-android-dev`. |
 | **`jamconnector-bindings-uniffi`** (Android Kotlin/Flutter) | ⛔ | Specified only; crate does not exist. |
 | **`jamconnector-bindings-cabi`** (Windows C/C++/C#) | ⛔ | Specified only; crate does not exist. |
 | **`clients/android-*`, `clients/windows`** | ⛔ | Specified only. |
@@ -130,12 +130,10 @@ Not run in this snapshot: `cargo fmt`, `clippy`, the `wasm32` check, `npm run bu
 
 ## 6. Backlog (GitHub Issues)
 
-Closed: #10–#24, #33, #35–#37, #40, #51, #54 (Phases 1 and 3-native, most of Phase 2, relay, audio streaming, mixer).
+Closed: #10–#24, #33, #35–#37, #40, #51, #54, #81, #84 (merged on `rust-android-dev`), #85 (PR on `rust-android-dev`) (Phases 1, 2, 3-native, relay, audio streaming, mixer, Jam Sessions, Record Arm & IndexedDB automation runs).
 
 | Phase | Open issue | Summary |
 |---|---|---|
-| 2 – Web/WASM parity & demo apps | #84 | Jam Sessions UX, persistent username, Host->Guest `SessionMetadata` sync, auto-save (`rust-android-dev`) |
-| | #85 | Record Arm & `JamSessionRun` full-change automation recording/replay in IndexedDB (`rust-android-dev`) |
 | 3 – Native & Windows | #25 | C-ABI library + headers (`jamconnector-bindings-cabi`) |
 | | #26 | C#/.NET wrapper + NuGet |
 | | #27 | Windows client UI (QR display, clipboard, optional webcam) |

@@ -536,3 +536,85 @@ main { margin-top: 0pt; }
   min-width: 96px;
 }
 
+/* Record Arm toggle & Recorded Runs (#85) */
+.jc-rec-arm-btn {
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease, background 0.15s ease;
+}
+.jc-rec-dot {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: 9999px;
+  background: #64748b;
+  border: 1px solid #334155;
+  flex-shrink: 0;
+}
+.jc-rec-arm-btn.jc-rec-armed {
+  border-color: #ef4444 !important;
+  box-shadow: 0 0 10px rgba(239, 68, 68, 0.55);
+  color: #fecaca !important;
+}
+.jc-rec-arm-btn.jc-rec-arm-light.jc-rec-armed {
+  color: #991b1b !important;
+  background: rgba(239, 68, 68, 0.12) !important;
+}
+.jc-rec-arm-btn.jc-rec-armed .jc-rec-dot {
+  background: #ef4444;
+  border-color: #fca5a5;
+  box-shadow: 0 0 8px #ef4444;
+  animation: jc-rec-pulse 1s ease-in-out infinite;
+}
+@keyframes jc-rec-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.4; }
+}
+.jc-runs-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 4px;
+  border-top: 1px dashed #243248;
+}
+.jc-run-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 4px 6px;
+  border-radius: 5px;
+  background: rgba(15, 23, 42, 0.7);
+  border: 1px solid #1e293b;
+  font-size: 10px;
+  color: #cbd5e1;
+}
+.jc-run-row.loaded {
+  border-color: #38bdf8;
+  background: rgba(56, 189, 248, 0.12);
+}
+.jc-run-meta {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 10px;
+  color: #cbd5e1;
+}
+.jc-run-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.jc-run-actions .jc-btn {
+  padding: 2px 6px;
+  font-size: 10px;
+}
+.jc-include-runs-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: #cbd5e1;
+  cursor: pointer;
+}
+
+

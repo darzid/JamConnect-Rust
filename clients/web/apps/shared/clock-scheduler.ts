@@ -92,6 +92,7 @@ export interface ClockLookaheadSchedulerOptions {
   onStep: (stepIdx: number, audioTimeSec: number, sixteenthIdx: number) => void;
   onDrawStep?: (stepIdx: number, audioTimeSec: number) => void;
   onPlayingChanged?: (isPlaying: boolean) => void;
+  onBeatTick?: (currentBeat: number, bpm: number) => void;
   intervalMs?: number;
   lookaheadSec?: number;
 }
@@ -106,6 +107,7 @@ export class ClockLookaheadScheduler {
   private _lastPlaying = false;
   private _lastScheduledSixteenth = -1;
   private _lastMirroredBpm = -1;
+  private _lastBeat = 0;
   private _offlineAnchorPerfMs = 0;
   private _offlineAnchorBeat = 0;
   private _offlineBpm = 120;
@@ -121,6 +123,11 @@ export class ClockLookaheadScheduler {
 
   get isRunning(): boolean {
     return this._timerId !== null;
+  }
+
+  /** Returns the latest continuous beat position (`0` when stopped). */
+  getCurrentBeat(): number {
+    return this._lastPlaying ? this._lastBeat : 0;
   }
 
   start(): void {
@@ -139,6 +146,7 @@ export class ClockLookaheadScheduler {
   /** Reset scheduling cursor (e.g., on transport stop or disconnect). */
   reset(): void {
     this._lastScheduledSixteenth = -1;
+    this._lastBeat = 0;
     this._offlineAnchorBeat = 0;
     this._offlineAnchorPerfMs = this._nowMs();
   }
@@ -200,8 +208,10 @@ export class ClockLookaheadScheduler {
       this._lastPlaying = isPlaying;
       if (!isPlaying) {
         this._lastScheduledSixteenth = -1;
+        this._lastBeat = 0;
       } else {
         this._lastScheduledSixteenth = beatToSixteenthIndex(currentBeat) - 1;
+        this._lastBeat = currentBeat;
       }
       this._opts.onPlayingChanged?.(isPlaying);
     }
@@ -209,6 +219,9 @@ export class ClockLookaheadScheduler {
     if (!isPlaying) {
       return;
     }
+
+    this._lastBeat = currentBeat;
+    this._opts.onBeatTick?.(currentBeat, bpm);
 
     const beatsPerSec = bpm / 60;
     const horizonBeat = currentBeat + lookaheadSec * beatsPerSec;
