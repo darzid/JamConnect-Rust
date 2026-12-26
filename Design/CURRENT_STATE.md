@@ -134,16 +134,14 @@ Closed: #10–#24, #33, #35–#37, #40, #51, #54 (Phases 1 and 3-native, most of
 
 | Phase | Open issue | Summary |
 |---|---|---|
-| 2 – Web/WASM parity & demo apps | #46 | Propagate display-name changes to connected peers |
-| | #47 | Restrict remote parameter changes to Dynamic Remote Controller / matching app type with approval |
-| | #48 | Visualizer per-user parameter mapping, beat glow, parameter broadcasting |
-| | #49 | Propagate app-type switches and re-broadcast available parameters |
+| 2 – Web/WASM parity & demo apps | #84 | Jam Sessions UX, persistent username, Host->Guest `SessionMetadata` sync, auto-save (`rust-android-dev`) |
+| | #85 | Record Arm & `JamSessionRun` full-change automation recording/replay in IndexedDB (`rust-android-dev`) |
 | 3 – Native & Windows | #25 | C-ABI library + headers (`jamconnector-bindings-cabi`) |
 | | #26 | C#/.NET wrapper + NuGet |
 | | #27 | Windows client UI (QR display, clipboard, optional webcam) |
 | | #28 | Browser Host ↔ Windows native cross-platform sync test |
 | 4 – Android, rendezvous & audio | #29 | UniFFI + `cargo-ndk` bindings |
-| | #30 | Android Kotlin client (.aar, Compose, CameraX) |
+| | #30 | Android Kotlin client (.aar, Compose, CameraX) — **Google Oboe** audio I/O decision recorded |
 | | #31 | Android Flutter plugin/widgets, WakeLock/WifiLock |
 | | #32 | Physical-device Wi-Fi jitter / CPU / QR scan / 30-min sync NFR verification |
 | | #34 | LAN discovery `SignalingProvider` |

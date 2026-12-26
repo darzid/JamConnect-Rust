@@ -14,8 +14,8 @@ use jamconnector_core::{
     ClockReading, ClockSnapshot, CoreInput, CoreOutput, GuestConfig, GuestCore, HOST_PEER_ID,
     HostConfig, HostCore, JamCore, LocalCommand, MidiCC, MidiConsumer, MidiNote, MidiProducer,
     PatternChange, PeerId, PeerProfileUpdate, Permissions, QuantizeGrid, SdpCodecError,
-    ServerlessQrSignaling, SignalingProvider, TargetPeer, WebRtcTransport, clock_channel,
-    connector_version, midi_ring_buffer,
+    ServerlessQrSignaling, SessionMetadata, SignalingProvider, TargetPeer, WebRtcTransport,
+    clock_channel, connector_version, midi_ring_buffer,
 };
 use std::fmt;
 use std::future::Future;
@@ -556,6 +556,24 @@ impl NativeJamConnector {
             enabled,
             mixer_peer_id,
         })
+    }
+
+    /// Host-only: update the active Jam Session ID and name broadcast to Guests.
+    pub fn set_session_meta(
+        &self,
+        session_id: impl Into<String>,
+        session_name: impl Into<String>,
+    ) -> Result<(), NativeConnectorError> {
+        if !self.is_host {
+            return Err(NativeConnectorError::InvalidRole {
+                expected: "host",
+                actual: "guest",
+            });
+        }
+        self.dispatch_command(LocalCommand::SetSessionMeta(SessionMetadata {
+            session_id: session_id.into(),
+            session_name: session_name.into(),
+        }))
     }
 
     /// Open an outbound Opus audio stream to `target_peer_id` (or the designated Mixer),

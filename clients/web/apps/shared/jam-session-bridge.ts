@@ -234,6 +234,8 @@ export class JamSessionBridge {
   private _activeAudioStreamTarget: number | null = null;
   private _pendingAudioStreamTarget: number | null = null;
   private _prevRole: ModalViewState['role'] = 'idle';
+  private _isRestoringSnapshot = false;
+  private _lastNotifiedPlaying = false;
   private _getAudioNowSec: () => number;
   private _getNowPerfMs: () => number;
   private _connectorFactory?: JamSessionBridgeOptions['connectorFactory'];
@@ -287,6 +289,7 @@ export class JamSessionBridge {
           return { ctx, sourceNode, label: `${this.jamTab.getDisplayName()} (Local)` };
         },
         getCurrentBpm: () => this.bpm,
+        isPlaying: () => this.isPlaying,
         captureAppSnapshot: () => {
           if (this._callbacks.captureAppSnapshot) {
             return this._callbacks.captureAppSnapshot();
@@ -301,6 +304,7 @@ export class JamSessionBridge {
         },
         restoreAppSnapshot: async (snapshot) => {
           this._isApplyingRemoteUpdate = true;
+          this._isRestoringSnapshot = true;
           try {
             if (typeof snapshot.bpm === 'number' && Number.isFinite(snapshot.bpm)) {
               const clamped = clampBpm(snapshot.bpm);
@@ -318,6 +322,7 @@ export class JamSessionBridge {
               );
             }
           } finally {
+            this._isRestoringSnapshot = false;
             this._isApplyingRemoteUpdate = false;
           }
           if (this.isConnected && this.hasTempoPermission && typeof snapshot.bpm === 'number') {
@@ -343,7 +348,7 @@ export class JamSessionBridge {
       getAudioNowSec: () => this._getAudioNowSec(),
       getNowPerfMs: options.getNowPerfMs,
       onMirrorBpm: (bpm) => this._mirrorBpm(bpm),
-      onPlayingChanged: (isPlaying) => this._callbacks.onPlayingChanged(isPlaying),
+      onPlayingChanged: (isPlaying) => this._notifyPlayingChanged(isPlaying),
       onStep: (stepIdx, audioTimeSec, sixteenthIdx) =>
         this._callbacks.onStep(stepIdx, audioTimeSec, sixteenthIdx),
       onDrawStep: (stepIdx, audioTimeSec) => {
@@ -428,6 +433,7 @@ export class JamSessionBridge {
   async startHostSession(displayName: string): Promise<void> {
     try {
       await this._callbacks.ensureAudioReady();
+      const activeSession = this.jamTab.ensureHostSession();
       const factory = this._connectorFactory ?? (await initJamConnector()).JamConnector;
       const host = factory.createHost({
         displayName,
@@ -438,6 +444,8 @@ export class JamSessionBridge {
         initialBpm: this._offlineBpm,
         defaultGuestPermissions: Permissions.DEFAULT_GUEST | Permissions.CAN_STREAM_AUDIO,
         audioLatencyCompMs: this.controller.getState().audioLatencyCompMs,
+        sessionId: activeSession.id,
+        sessionName: activeSession.name,
       });
       this._attachConnector('host', host);
       await this.controller.createInvite();
@@ -483,7 +491,7 @@ export class JamSessionBridge {
     this.scheduler.reset();
     this.controller.disconnect();
     this.jamTab.resetAudioMixer();
-    this._callbacks.onPlayingChanged(false);
+    this._notifyPlayingChanged(false);
   }
 
   async play(): Promise<void> {
@@ -494,7 +502,7 @@ export class JamSessionBridge {
     } else {
       this._offlinePlaying = true;
       this.scheduler.reset();
-      this._callbacks.onPlayingChanged(true);
+      this._notifyPlayingChanged(true);
     }
   }
 
@@ -505,7 +513,7 @@ export class JamSessionBridge {
     } else {
       this._offlinePlaying = false;
       this.scheduler.reset();
-      this._callbacks.onPlayingChanged(false);
+      this._notifyPlayingChanged(false);
     }
   }
 
@@ -519,6 +527,10 @@ export class JamSessionBridge {
     this._offlineBpm = clamped;
     this._mirrorBpm(clamped);
 
+    if (!this._isRestoringSnapshot) {
+      this.jamTab.markSessionDirty();
+    }
+
     if (!this._isApplyingRemoteUpdate && this.isConnected && this.hasTempoPermission) {
       this.controller.setBpm(clamped);
     }
@@ -529,6 +541,9 @@ export class JamSessionBridge {
    * to peers that have granted this peer `#47` parameter control.
    */
   notifyParameterChanged(parameterId: string, value: unknown): void {
+    if (!this._isRestoringSnapshot) {
+      this.jamTab.markSessionDirty();
+    }
     if (this._isApplyingRemoteUpdate || !this.isConnected || !this.hasSendCcPermission) return;
     const encoded = this.ccBridge.encodeParamToCc(parameterId, value);
     if (!encoded) return;
@@ -546,6 +561,9 @@ export class JamSessionBridge {
    * against cross-app `SchemaMismatch` errors via `isPatternTargetCompatible`.
    */
   notifyPatternChanged(target: TargetPeer = 'broadcast', knownPeer?: PeerInfo): void {
+    if (!this._isRestoringSnapshot) {
+      this.jamTab.markSessionDirty();
+    }
     if (this._isApplyingRemoteUpdate || !this.isConnected || !this.hasSendPatternPermission) {
       return;
     }
@@ -591,15 +609,28 @@ export class JamSessionBridge {
       case 'audioRoutingChanged':
         void this._syncOutboundAudioStream(event.routing);
         break;
+      case 'sessionMetaChanged':
+        if (this.controller.getState().role === 'guest') {
+          this.jamTab.adoptHostSessionMeta(event.sessionId, event.sessionName);
+        }
+        break;
       case 'transportChanged':
         this._mirrorBpm(event.transport.bpm);
-        this._callbacks.onPlayingChanged(event.transport.isPlaying);
+        this._notifyPlayingChanged(event.transport.isPlaying);
         break;
       case 'hostDisconnected':
         this.disconnectSession();
         break;
       default:
         break;
+    }
+  }
+
+  private _notifyPlayingChanged(isPlaying: boolean): void {
+    this._callbacks.onPlayingChanged(isPlaying);
+    if (isPlaying !== this._lastNotifiedPlaying) {
+      this._lastNotifiedPlaying = isPlaying;
+      this.jamTab.onPlaybackStateChanged(isPlaying);
     }
   }
 

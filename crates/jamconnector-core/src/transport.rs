@@ -4,8 +4,8 @@
 use crate::clock::{ScheduledMidiEvent, SyncQuality};
 use crate::protocol::{
     AudioRoutingState, AudioSignal, AudioSignalKind, MidiCC, MidiNote, PatternChange, PeerId,
-    PeerInfo, PeerProfileUpdate, Permissions, ProtocolError, QuantizeGrid, TargetPeer,
-    TransportState,
+    PeerInfo, PeerProfileUpdate, Permissions, ProtocolError, QuantizeGrid, SessionMetadata,
+    TargetPeer, TransportState,
 };
 use core::future::Future;
 
@@ -57,6 +57,8 @@ pub enum LocalCommand {
         enabled: bool,
         mixer_peer_id: Option<PeerId>,
     },
+    /// Host-only: update the active Jam Session ID and name broadcast to Guests.
+    SetSessionMeta(SessionMetadata),
     /// Send an on-demand `jam-audio` WebRTC signaling message to a target peer via the Host.
     SendAudioSignal(AudioSignal),
     /// Request explicit consent to send targeted parameter-change `MidiCC` to `target`.
@@ -107,6 +109,8 @@ pub enum AppEvent {
     },
     /// Host-governed `jam-audio` routing or Mixer assignment changed.
     AudioRoutingChanged(AudioRoutingState),
+    /// Host-authored Jam Session ID or name changed.
+    SessionMetaChanged(SessionMetadata),
     /// On-demand `jam-audio` WebRTC signaling message arrived from `sender`.
     AudioSignalReceived {
         sender: PeerId,

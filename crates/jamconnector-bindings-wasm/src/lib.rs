@@ -7,8 +7,8 @@ use jamconnector_core::{
     ClockReading, ClockSnapshot, CoreInput, CoreOutput, DisconnectReason, GuestConfig, GuestCore,
     HOST_PEER_ID, HostConfig, HostCore, JamCore, LocalCommand, MidiCC, MidiNote, PatternChange,
     PeerConfig, PeerId, PeerInfo, PeerProfileUpdate, Permissions, ProtocolError, QuantizeGrid,
-    ScheduledMidiEvent, ScheduledMidiPayload, ServerlessQrSignaling, SignalingProvider,
-    SyncQuality, TargetPeer, TransportState, WebRtcTransport, clock_channel,
+    ScheduledMidiEvent, ScheduledMidiPayload, ServerlessQrSignaling, SessionMetadata,
+    SignalingProvider, SyncQuality, TargetPeer, TransportState, WebRtcTransport, clock_channel,
 };
 use jamconnector_transport_wasm::{
     DEFAULT_ICE_GATHER_TIMEOUT_MS, WasmAudioEvent, WasmTransportConfig, WasmTransportEvent,
@@ -132,6 +132,10 @@ pub struct JsHostConfig {
     pub default_guest_permissions: u32,
     #[serde(default)]
     pub audio_latency_comp_ms: f64,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub session_name: Option<String>,
     #[serde(default = "default_ice_servers")]
     pub ice_servers: Vec<String>,
     #[serde(default = "default_ice_timeout_ms")]
@@ -305,6 +309,22 @@ impl From<PeerInfo> for JsPeerInfo {
             rtt_us: p.rtt_us,
             pattern_schema: p.pattern_schema,
             supported_cc: p.supported_cc,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JsSessionMetadata {
+    pub session_id: String,
+    pub session_name: String,
+}
+
+impl From<SessionMetadata> for JsSessionMetadata {
+    fn from(m: SessionMetadata) -> Self {
+        Self {
+            session_id: m.session_id,
+            session_name: m.session_name,
         }
     }
 }
@@ -512,6 +532,10 @@ pub enum JsAppEvent {
     AudioRoutingChanged {
         routing: JsAudioRoutingState,
     },
+    SessionMetaChanged {
+        session_id: String,
+        session_name: String,
+    },
     AudioSignalReceived {
         sender: PeerId,
         signal: JsAudioSignalKind,
@@ -583,6 +607,10 @@ impl From<AppEvent> for JsAppEvent {
             },
             AppEvent::AudioRoutingChanged(routing) => Self::AudioRoutingChanged {
                 routing: routing.into(),
+            },
+            AppEvent::SessionMetaChanged(meta) => Self::SessionMetaChanged {
+                session_id: meta.session_id,
+                session_name: meta.session_name,
             },
             AppEvent::AudioSignalReceived { sender, signal } => Self::AudioSignalReceived {
                 sender,
@@ -836,6 +864,10 @@ impl WasmJamConnector {
         host_cfg.default_guest_permissions =
             Permissions::from_bits_truncate(cfg.default_guest_permissions);
         host_cfg.audio_latency_comp_us = (cfg.audio_latency_comp_ms * 1_000.0).round() as i64;
+        host_cfg.session_meta = SessionMetadata {
+            session_id: cfg.session_id.unwrap_or_default(),
+            session_name: cfg.session_name.unwrap_or_default(),
+        };
 
         let now_us = browser_now_us();
         let (writer, reader) = clock_channel(ClockSnapshot::default_stopped());
@@ -1259,6 +1291,22 @@ impl WasmJamConnector {
     pub fn get_audio_routing(&self) -> Result<JsValue, JsValue> {
         let routing: JsAudioRoutingState = self.inner.borrow().core.audio_routing().into();
         serde_wasm_bindgen::to_value(&routing).map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+
+    /// Host-only: update the active Jam Session ID and name broadcast to Guests.
+    #[wasm_bindgen(js_name = setSessionMeta)]
+    pub fn set_session_meta(&self, session_id: String, session_name: String) {
+        self.dispatch_command(LocalCommand::SetSessionMeta(SessionMetadata {
+            session_id,
+            session_name,
+        }));
+    }
+
+    /// Return the current Host-authored Jam Session metadata `{ sessionId, sessionName }`.
+    #[wasm_bindgen(js_name = getSessionMeta)]
+    pub fn get_session_meta(&self) -> Result<JsValue, JsValue> {
+        let meta: JsSessionMetadata = self.inner.borrow().core.session_meta().clone().into();
+        serde_wasm_bindgen::to_value(&meta).map_err(|e| JsValue::from_str(&e.to_string()))
     }
 
     /// Register or clear the callback receiving `{ type: 'added', peerId, stream }` and `{ type: 'removed', peerId }`.
@@ -2065,6 +2113,18 @@ a=candidate:1 1 udp 2122260223 192.168.1.99 61234 typ host\r\n";
             assert!(
                 routing_keys.iter().any(|k| k == required),
                 "missing `{required}` in {routing_keys:?}"
+            );
+        }
+
+        let session_meta_ev = JsAppEvent::from(AppEvent::SessionMetaChanged(SessionMetadata {
+            session_id: "sess-1".to_string(),
+            session_name: "Jam Session 2026-12-25 21:30".to_string(),
+        }));
+        let session_meta_keys = collect_serialized_keys(&session_meta_ev);
+        for required in ["type", "sessionId", "sessionName"] {
+            assert!(
+                session_meta_keys.iter().any(|k| k == required),
+                "missing `{required}` in {session_meta_keys:?}"
             );
         }
 

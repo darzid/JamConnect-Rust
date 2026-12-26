@@ -14,8 +14,8 @@ use crate::protocol::{
     HOST_PEER_ID, KickPeer, LIVENESS_TIMEOUT_US, MAX_AUDIO_SDP_BYTES, MAX_REALTIME_DATAGRAM_BYTES,
     MAX_RELIABLE_MESSAGE_BYTES, MidiCC, MidiNote, PROTOCOL_VERSION, ParamControl, ParamControlKind,
     PatternChange, PeerHello, PeerId, PeerInfo, PeerProfileUpdate, Permissions, PermissionsUpdate,
-    ProtocolError, RosterUpdate, SyncPing, SyncPong, TargetPeer, TransportRequest, TransportState,
-    Welcome, WireEnvelope, WireMessage, decode_envelope, encode_envelope,
+    ProtocolError, RosterUpdate, SessionMetadata, SyncPing, SyncPong, TargetPeer, TransportRequest,
+    TransportState, Welcome, WireEnvelope, WireMessage, decode_envelope, encode_envelope,
 };
 use crate::transport::{
     AppEvent, ChannelKind, CoreInput, CoreOutput, DisconnectReason, LocalCommand,
@@ -76,6 +76,8 @@ pub struct HostConfig {
     pub audio_latency_comp_us: i64,
     /// Per-guest packet rate limit (`0` disables rate limiting).
     pub max_messages_per_second: u32,
+    /// Optional Host-authored Jam Session identity synced to Guests.
+    pub session_meta: SessionMetadata,
 }
 
 impl HostConfig {
@@ -89,6 +91,7 @@ impl HostConfig {
             schedule_lead_time_us: DEFAULT_SCHEDULE_LEAD_TIME_US,
             audio_latency_comp_us: 0,
             max_messages_per_second: DEFAULT_MAX_MESSAGES_PER_SEC,
+            session_meta: SessionMetadata::default(),
         }
     }
 }
@@ -121,6 +124,7 @@ pub const fn expected_channel(msg: &WireMessage) -> ChannelKind {
         | WireMessage::Welcome(_)
         | WireMessage::RosterUpdate(_)
         | WireMessage::PeerProfileUpdate(_)
+        | WireMessage::SessionMetaUpdate(_)
         | WireMessage::KickPeer(_)
         | WireMessage::Goodbye
         | WireMessage::TransportRequest(_)
@@ -151,6 +155,7 @@ pub struct HostCore {
     snapshot: ClockSnapshot,
     clock_writer: Option<ClockWriter>,
     audio_routing: AudioRoutingState,
+    session_meta: SessionMetadata,
     active_audio_senders: BTreeSet<PeerId>,
     param_control_grants: BTreeSet<(PeerId, PeerId)>,
     pending_param_requests: BTreeSet<(PeerId, PeerId)>,
@@ -160,6 +165,7 @@ impl HostCore {
     /// Create a new [`HostCore`] initialized at monotonic timestamp `start_time_us`.
     pub fn new(config: HostConfig, start_time_us: u64) -> Result<Self, ClockError> {
         let transport = initial_transport_state(config.initial_bpm, config.quantum, start_time_us)?;
+        let session_meta = config.session_meta.sanitized();
         let host_info = PeerInfo {
             peer_id: HOST_PEER_ID,
             display_name: sanitize_str(&config.peer.display_name, "Host"),
@@ -183,6 +189,7 @@ impl HostCore {
             snapshot,
             clock_writer: None,
             audio_routing: AudioRoutingState::default(),
+            session_meta,
             active_audio_senders: BTreeSet::new(),
             param_control_grants: BTreeSet::new(),
             pending_param_requests: BTreeSet::new(),
@@ -216,6 +223,11 @@ impl HostCore {
     /// Current Host-governed `jam-audio` routing & Mixer designation.
     pub const fn audio_routing(&self) -> AudioRoutingState {
         self.audio_routing
+    }
+
+    /// Current Host-authored Jam Session identity synced to Guests.
+    pub fn session_meta(&self) -> &SessionMetadata {
+        &self.session_meta
     }
 
     /// Active approved `(requester, target)` remote parameter-control grants.
@@ -456,6 +468,7 @@ impl HostCore {
             | WireMessage::TransportState(_)
             | WireMessage::PermissionsUpdate(_)
             | WireMessage::AudioRoutingUpdate(_)
+            | WireMessage::SessionMetaUpdate(_)
             | WireMessage::KickPeer(_)
             | WireMessage::SyncPong(_) => {
                 self.send_error(
@@ -508,6 +521,7 @@ impl HostCore {
                 host_time_us: now_us,
                 roster: roster.clone(),
                 audio_routing: self.audio_routing,
+                session_meta: self.session_meta.clone(),
             }),
             out,
         );
@@ -908,6 +922,9 @@ impl HostCore {
             } => {
                 self.set_audio_routing(enabled, mixer_peer_id, out);
             }
+            LocalCommand::SetSessionMeta(meta) => {
+                self.set_session_meta(meta, out);
+            }
             LocalCommand::SendAudioSignal(signal) => {
                 self.handle_audio_signal(HOST_PEER_ID, signal, out);
             }
@@ -1014,6 +1031,23 @@ impl HostCore {
                 }
             }
         }
+    }
+
+    fn set_session_meta(&mut self, meta: SessionMetadata, out: &mut Vec<CoreOutput>) {
+        let sanitized = meta.sanitized();
+        if sanitized == self.session_meta {
+            return;
+        }
+        self.session_meta = sanitized.clone();
+        self.broadcast_except(
+            HOST_PEER_ID,
+            HOST_PEER_ID,
+            WireMessage::SessionMetaUpdate(sanitized.clone()),
+            out,
+        );
+        out.push(CoreOutput::AppEvent(AppEvent::SessionMetaChanged(
+            sanitized,
+        )));
     }
 
     fn set_audio_routing(
@@ -1741,6 +1775,7 @@ pub struct GuestCore {
     permissions: Permissions,
     roster: Vec<PeerInfo>,
     audio_routing: AudioRoutingState,
+    session_meta: SessionMetadata,
     param_control_grants: BTreeSet<(PeerId, PeerId)>,
     pending_param_requests: BTreeSet<(PeerId, PeerId)>,
     clock_sync: ClockSync,
@@ -1762,6 +1797,7 @@ impl GuestCore {
             permissions: Permissions::NONE,
             roster: Vec::new(),
             audio_routing: AudioRoutingState::default(),
+            session_meta: SessionMetadata::default(),
             param_control_grants: BTreeSet::new(),
             pending_param_requests: BTreeSet::new(),
             clock_sync: ClockSync::new(0),
@@ -1797,6 +1833,11 @@ impl GuestCore {
     /// Current session `jam-audio` routing configuration.
     pub const fn audio_routing(&self) -> AudioRoutingState {
         self.audio_routing
+    }
+
+    /// Current Host-authored Jam Session identity synced from the Host.
+    pub fn session_meta(&self) -> &SessionMetadata {
+        &self.session_meta
     }
 
     /// Active approved `(requester, target)` remote parameter-control grants involving this Guest.
@@ -1845,6 +1886,7 @@ impl GuestCore {
                 if peer_id == HOST_PEER_ID && self.phase != GuestPhase::Disconnected {
                     self.phase = GuestPhase::Disconnected;
                     self.audio_routing = AudioRoutingState::default();
+                    self.session_meta = SessionMetadata::default();
                     self.pending_profile_update = false;
                     self.clear_param_control_state();
                     out.push(CoreOutput::AppEvent(AppEvent::HostDisconnected {
@@ -1879,6 +1921,7 @@ impl GuestCore {
         self.assigned_peer_id = None;
         self.permissions = Permissions::NONE;
         self.audio_routing = AudioRoutingState::default();
+        self.session_meta = SessionMetadata::default();
         self.pending_profile_update = false;
         self.clear_param_control_state();
         self.last_host_seen_us = now_us;
@@ -1899,6 +1942,7 @@ impl GuestCore {
         if now_us.saturating_sub(self.last_host_seen_us) >= LIVENESS_TIMEOUT_US {
             self.phase = GuestPhase::Disconnected;
             self.audio_routing = AudioRoutingState::default();
+            self.session_meta = SessionMetadata::default();
             self.pending_profile_update = false;
             self.clear_param_control_state();
             out.push(CoreOutput::ClosePeer {
@@ -1960,6 +2004,7 @@ impl GuestCore {
                 self.permissions = welcome.permissions;
                 self.roster = welcome.roster.clone();
                 self.audio_routing = welcome.audio_routing;
+                self.session_meta = welcome.session_meta.sanitized();
                 self.phase = GuestPhase::Connected;
                 self.snapshot.previous_transport = None;
                 self.snapshot.transport = welcome.transport;
@@ -1983,6 +2028,11 @@ impl GuestCore {
                 if welcome.audio_routing != AudioRoutingState::default() {
                     out.push(CoreOutput::AppEvent(AppEvent::AudioRoutingChanged(
                         welcome.audio_routing,
+                    )));
+                }
+                if !self.session_meta.is_empty() {
+                    out.push(CoreOutput::AppEvent(AppEvent::SessionMetaChanged(
+                        self.session_meta.clone(),
                     )));
                 }
 
@@ -2068,6 +2118,15 @@ impl GuestCore {
                 self.audio_routing = routing;
                 out.push(CoreOutput::AppEvent(AppEvent::AudioRoutingChanged(routing)));
             }
+            WireMessage::SessionMetaUpdate(meta) => {
+                if envelope.sender == HOST_PEER_ID {
+                    let sanitized = meta.sanitized();
+                    self.session_meta = sanitized.clone();
+                    out.push(CoreOutput::AppEvent(AppEvent::SessionMetaChanged(
+                        sanitized,
+                    )));
+                }
+            }
             WireMessage::AudioSignal(audio_signal) => {
                 out.push(CoreOutput::AppEvent(AppEvent::AudioSignalReceived {
                     sender: envelope.sender,
@@ -2080,6 +2139,7 @@ impl GuestCore {
             WireMessage::KickPeer(kick) => {
                 self.phase = GuestPhase::Disconnected;
                 self.audio_routing = AudioRoutingState::default();
+                self.session_meta = SessionMetadata::default();
                 self.pending_profile_update = false;
                 self.clear_param_control_state();
                 out.push(CoreOutput::ClosePeer {
@@ -2092,6 +2152,7 @@ impl GuestCore {
             WireMessage::Goodbye => {
                 self.phase = GuestPhase::Disconnected;
                 self.audio_routing = AudioRoutingState::default();
+                self.session_meta = SessionMetadata::default();
                 self.pending_profile_update = false;
                 self.clear_param_control_state();
                 out.push(CoreOutput::ClosePeer {
@@ -2186,6 +2247,7 @@ impl GuestCore {
                 self.send_to_host(WireMessage::Goodbye, out);
                 self.phase = GuestPhase::Disconnected;
                 self.audio_routing = AudioRoutingState::default();
+                self.session_meta = SessionMetadata::default();
                 self.pending_profile_update = false;
                 self.clear_param_control_state();
                 out.push(CoreOutput::ClosePeer {
@@ -2245,7 +2307,7 @@ impl GuestCore {
                     out,
                 );
             }
-            LocalCommand::SetAudioRouting { .. } => {
+            LocalCommand::SetAudioRouting { .. } | LocalCommand::SetSessionMeta(_) => {
                 let peer_id = self.assigned_peer_id.unwrap_or(0);
                 out.push(CoreOutput::AppEvent(AppEvent::ProtocolError {
                     peer_id,
@@ -2522,6 +2584,14 @@ impl JamCore {
         match self {
             Self::Host(host) => host.audio_routing(),
             Self::Guest(guest) => guest.audio_routing(),
+        }
+    }
+
+    /// Return the current Host-authored Jam Session metadata.
+    pub fn session_meta(&self) -> &SessionMetadata {
+        match self {
+            Self::Host(host) => host.session_meta(),
+            Self::Guest(guest) => guest.session_meta(),
         }
     }
 }

@@ -10,6 +10,7 @@ import {
   type PeerInfo,
   type PeerProfileUpdate,
   type QrFrameDecoder,
+  type SessionMetadata,
   type SyncQuality,
   type TargetPeer,
   type TransportState,
@@ -31,6 +32,7 @@ export interface ModalViewState {
   assignedPeerId: number | null;
   localPermissions: number;
   audioRouting: AudioRoutingState;
+  sessionMeta: SessionMetadata | null;
   paramControl: ParamControlState;
   transport: TransportState;
   peers: PeerInfo[];
@@ -78,6 +80,7 @@ export class JamConnectController {
       assignedPeerId: null,
       localPermissions: Permissions.NONE,
       audioRouting: { enabled: false, mixerPeerId: null },
+      sessionMeta: null,
       paramControl: emptyParamControlState(),
       transport: { ...DEFAULT_TRANSPORT },
       peers: [],
@@ -94,6 +97,7 @@ export class JamConnectController {
     return {
       ...this.state,
       audioRouting: { ...this.state.audioRouting },
+      sessionMeta: this.state.sessionMeta ? { ...this.state.sessionMeta } : null,
       paramControl: {
         incomingRequests: [...this.state.paramControl.incomingRequests],
         outgoingPending: [...this.state.paramControl.outgoingPending],
@@ -122,6 +126,7 @@ export class JamConnectController {
     this.state.assignedPeerId = role === 'host' ? 0 : null;
     this.state.localPermissions = role === 'host' ? Permissions.ALL : Permissions.NONE;
     this.state.audioRouting = this.readConnectorAudioRouting();
+    this.state.sessionMeta = this.readConnectorSessionMeta();
     this.state.paramControl = emptyParamControlState();
     this.state.pendingInvite = null;
     this.state.pendingAnswer = null;
@@ -166,6 +171,16 @@ export class JamConnectController {
     this.connector.setAudioRouting(enabled, enabled ? mixerPeerId : null);
   }
 
+  setSessionMeta(sessionId: string, sessionName: string): void {
+    if (!this.connector || this.state.role !== 'host') {
+      return;
+    }
+    const next: SessionMetadata = { sessionId, sessionName };
+    this.state.sessionMeta = next;
+    this.connector.setSessionMeta?.(sessionId, sessionName);
+    this.emit();
+  }
+
   assignMixerRole(peerId: number | null): void {
     if (peerId === null) {
       this.setAudioRouting(false, null);
@@ -182,6 +197,17 @@ export class JamConnectController {
     return {
       enabled: Boolean(routing.enabled),
       mixerPeerId: routing.mixerPeerId ?? null,
+    };
+  }
+
+  private readConnectorSessionMeta(): SessionMetadata | null {
+    const meta = this.connector?.getSessionMeta?.();
+    if (!meta || (!meta.sessionId && !meta.sessionName)) {
+      return null;
+    }
+    return {
+      sessionId: meta.sessionId,
+      sessionName: meta.sessionName,
     };
   }
 
@@ -326,6 +352,7 @@ export class JamConnectController {
     this.state.assignedPeerId = null;
     this.state.localPermissions = Permissions.NONE;
     this.state.audioRouting = { enabled: false, mixerPeerId: null };
+    this.state.sessionMeta = null;
     this.state.paramControl = emptyParamControlState();
     this.state.peers = [];
     this.state.pendingInvite = null;
@@ -342,6 +369,7 @@ export class JamConnectController {
         this.state.assignedPeerId = event.assignedPeerId;
         this.state.localPermissions = event.permissions;
         this.state.audioRouting = this.readConnectorAudioRouting();
+        this.state.sessionMeta = this.readConnectorSessionMeta() ?? this.state.sessionMeta;
         this.state.transport = { ...event.transport };
         this.state.pendingAnswer = null;
         this.state.statusText = `Connected as Guest #${event.assignedPeerId}`;
@@ -364,6 +392,12 @@ export class JamConnectController {
         this.state.audioRouting = {
           enabled: Boolean(event.routing?.enabled),
           mixerPeerId: event.routing?.mixerPeerId ?? null,
+        };
+        break;
+      case 'sessionMetaChanged':
+        this.state.sessionMeta = {
+          sessionId: event.sessionId,
+          sessionName: event.sessionName,
         };
         break;
       case 'paramControlRequested':
@@ -432,6 +466,7 @@ export class JamConnectController {
       case 'hostDisconnected':
         this.state.connected = false;
         this.state.audioRouting = { enabled: false, mixerPeerId: null };
+        this.state.sessionMeta = null;
         this.state.paramControl = emptyParamControlState();
         this.state.statusText =
           event.reason.type === 'kicked'

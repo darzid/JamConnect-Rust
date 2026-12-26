@@ -639,6 +639,7 @@ test('JamTabController offline role selection, reopen role overrides, imported-r
   } as unknown as Document;
 
   const startedRoles: Array<{ role: 'host' | 'guest'; displayName: string }> = [];
+  store.setLocalUsername('LocalCharles');
   const ctrl = new JamConnectController();
   const tab = new JamTabController({
     container: makeMockEl('div'),
