@@ -888,6 +888,7 @@ The Host **always overwrites `envelope.sender`** with the authenticated `PeerId`
     * **Export / Import With Runs:** Optional `"Include Runs"` checkbox bundles full IndexedDB runs alongside `jamconnect.sessions.v1` JSON exports and imports up to `MAX_IMPORT_BUNDLE_WITH_RUNS_BYTES` (`16 MiB`), sanitized against prototype pollution and malformed events.
 
 ### 7.3 `JamConnect Android Client`
+* **Rust Bindings (`jamconnector-bindings-uniffi`, `#29`):** Pure proc-macro **Mozilla UniFFI `0.33`** crate (`cdylib` + `rlib`, Kotlin package `com.jamconnect.uniffi`, `android = true`, `android_cleaner = true`, `java_8_compatible = true`, `generate_immutable_records = true`) wrapping `jamconnector-core` + `jamconnector-transport-native`. Exposes `JamConnector`, lock-free `JamClockHandle` (sharing the driver's monotonic epoch for Oboe audio callbacks), `JamAudioTrackHandle`, foreign traits `JamEventListener` and `AudioPacketListener`, `render_qr_svg`, `decode_qr_rgba`, `permission_flags`, and `get_version`. Built for `arm64-v8a`, `armeabi-v7a`, and `x86_64` (API 24+) via `scripts/build-android-uniffi.sh` (`cargo-ndk` + `uniffi-bindgen`).
 * **Delivery:**
   * **Kotlin:** Android Archive (`.aar`) compiled with `cargo-ndk` (ARM64-v8a + ARMv7a + x86_64 for emulators) and `UniFFI` bindings.
   * **Flutter:** Flutter Plugin package calling the same Rust library via FFI (`flutter_rust_bridge` or Dart `dart:ffi`).

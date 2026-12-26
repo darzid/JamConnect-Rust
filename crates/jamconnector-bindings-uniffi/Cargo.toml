@@ -1,0 +1,29 @@
+[package]
+name = "jamconnector-bindings-uniffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Mozilla UniFFI + cargo-ndk bindings exposing JamConnector to Android Kotlin (and future Swift)"
+
+[lib]
+name = "jamconnector_bindings_uniffi"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+cli = ["uniffi/cli"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+required-features = ["cli"]
+
+[dependencies]
+bytes.workspace = true
+jamconnector-core = { path = "../jamconnector-core" }
+jamconnector-transport-native = { path = "../jamconnector-transport-native" }
+qrcode.workspace = true
+rqrr.workspace = true
+tokio.workspace = true
+uniffi = { workspace = true, features = ["tokio"] }

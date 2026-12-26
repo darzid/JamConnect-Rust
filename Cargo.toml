@@ -7,6 +7,7 @@ members = [
     "crates/jamconnector-transport-native",
     "crates/jamconnector-transport-wasm",
     "crates/jamconnector-bindings-wasm",
+    "crates/jamconnector-bindings-uniffi",
 ]
 
 [workspace.package]
@@ -32,3 +33,4 @@ web-sys = "0.3"
 serde-wasm-bindgen = "0.6"
 qrcode = { version = "0.15", default-features = false, features = ["svg"] }
 rqrr = { version = "0.11", default-features = false }
+uniffi = "0.33"

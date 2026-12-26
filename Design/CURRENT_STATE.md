@@ -59,7 +59,7 @@ Legend: ✅ implemented & tested · 🟡 partial · ⛔ not started
 | **`jamconnector-signaling-relay`** | 🟡 | Complete as a standalone crate per [ADR-001](ADR-001-rendezvous-relay-signaling.md): `RelayServer`, `jamconnect-relay` binary (flags/env vars `--bind`, `--ttl-secs`, `--max-sessions`, `--max-payload-bytes`, `--rate-limit-*`, `--trust-forwarded-for`, `JAMCONNECT_RELAY_*`), `RelaySignalingClient`, `RelaySignalingProvider`. **Not wired into the web client, WASM bindings, or native driver** (no references outside the crate). |
 | **`@jamconnect/web-client`** (`clients/web`) | ✅ | `<jam-connect-modal>` Shadow-DOM component, `JamConnectController`, QR scanner (native `BarcodeDetector` + WASM fallback), XSS-safe roster rendering, permission toggles, `AudioMixerEngine` + VU/fader math, `JamSessionStore` (`jamconnect.sessions.v1`, `#84`), `AutomationRecorder` / `AutomationPlayer` + IndexedDB `RunStore` (`jamconnect-runs-v1`, `#85`), ESM + `.d.ts` packaging with `./wasm` and `./pkg/*` exports. |
 | **Browser studio demo** (`clients/web/demo` & `apps/`) | ✅ | 303 and 909 synths, FM synth, JamBREAKZ, JamBASS, dynamic remote controller, visualizer, step pattern editor, WebRTC audio mixer console. Mixer role is decoupled from `app_type` (#54). Jam Sessions auto-save (`#84`) and Record Arm / full-change automation recording & replay (`#85`) live in all 5 instrument apps on `rust-android-dev`. |
-| **`jamconnector-bindings-uniffi`** (Android Kotlin/Flutter) | ⛔ | Specified only; crate does not exist. |
+| **`jamconnector-bindings-uniffi`** (Android Kotlin/Flutter) | ✅ | UniFFI `0.33` proc-macro bindings (`com.jamconnect.uniffi`), `cargo-ndk` builds for `arm64-v8a`, `armeabi-v7a`, `x86_64` via `scripts/build-android-uniffi.sh`, full `JamConnector` + `JamClockHandle` + `JamEventListener` + `AudioPacketListener` + QR SVG/RGBA API (#29 on `rust-android-dev`). |
 | **`jamconnector-bindings-cabi`** (Windows C/C++/C#) | ⛔ | Specified only; crate does not exist. |
 | **`clients/android-*`, `clients/windows`** | ⛔ | Specified only. |
 | **LAN discovery (mDNS/UDP) provider** | ⛔ | Specified only (#34). |
@@ -130,7 +130,7 @@ Not run in this snapshot: `cargo fmt`, `clippy`, the `wasm32` check, `npm run bu
 
 ## 6. Backlog (GitHub Issues)
 
-Closed: #10–#24, #33, #35–#37, #40, #51, #54, #81, #84 (merged on `rust-android-dev`), #85 (PR on `rust-android-dev`) (Phases 1, 2, 3-native, relay, audio streaming, mixer, Jam Sessions, Record Arm & IndexedDB automation runs).
+Closed: #10–#24, #29 (PR on `rust-android-dev`), #33, #35–#37, #40, #51, #54, #81, #84, #85 (Phases 1, 2, 3-native, relay, audio streaming, mixer, Jam Sessions, Record Arm & IndexedDB automation runs, UniFFI Android bindings).
 
 | Phase | Open issue | Summary |
 |---|---|---|
@@ -138,8 +138,7 @@ Closed: #10–#24, #33, #35–#37, #40, #51, #54, #81, #84 (merged on `rust-andr
 | | #26 | C#/.NET wrapper + NuGet |
 | | #27 | Windows client UI (QR display, clipboard, optional webcam) |
 | | #28 | Browser Host ↔ Windows native cross-platform sync test |
-| 4 – Android, rendezvous & audio | #29 | UniFFI + `cargo-ndk` bindings |
-| | #30 | Android Kotlin client (.aar, Compose, CameraX) — **Google Oboe** audio I/O decision recorded |
+| 4 – Android, rendezvous & audio | #30 | Android Kotlin client (.aar, Compose, CameraX) — **Google Oboe** audio I/O decision recorded |
 | | #31 | Android Flutter plugin/widgets, WakeLock/WifiLock |
 | | #32 | Physical-device Wi-Fi jitter / CPU / QR scan / 30-min sync NFR verification |
 | | #34 | LAN discovery `SignalingProvider` |
