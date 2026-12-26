@@ -1,0 +1,33 @@
+{
+  "type": "psy-bass-voice",
+  "version": 1,
+  "name": "Full-on Deep 2",
+  "params": {
+    "waveform": "sawtooth",
+    "fatSpread": 18,
+    "subMix": 28,
+    "phaseRetrig": true,
+    "cutoff": 249,
+    "resonance": 0.5,
+    "envAmt": 0,
+    "fltDecay": 15,
+    "accentBoost": 73,
+    "ampAttack": 2,
+    "ampDecay": 321,
+    "ampSustain": 0.38,
+    "ampRelease": 152,
+    "drive": 20,
+    "hpf": 37,
+    "midCut": -2,
+    "bassVol": -0.5,
+    "scEnabled": true,
+    "scDepth": 85,
+    "scAttack": 0.5,
+    "scHold": 91,
+    "scRelease": 10,
+    "scCurve": "exponential",
+    "startPhase": 0,
+    "microDelay": 0,
+    "phaseInvert": false
+  }
+}

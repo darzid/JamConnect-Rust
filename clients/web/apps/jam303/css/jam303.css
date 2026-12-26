@@ -1,0 +1,240 @@
+/* Base resets to override ../shared/styles.css for the Tactile Studio theme */
+html, body {
+  height: auto;
+  min-height: 100%;
+  font-size: 16px;
+  font-family: 'Recursive', sans-serif;
+}
+
+.material-symbols-outlined {
+  display: inline-block;
+  width: 1em;
+  height: 1em;
+  line-height: 1 !important;
+  box-sizing: content-box;
+  overflow: hidden;
+  white-space: nowrap;
+  direction: ltr;
+  vertical-align: middle;
+}
+
+/* Brushed Aluminum Faceplate & Recessed Deck */
+.brushed-silver {
+  background-image:
+    repeating-linear-gradient(
+      0deg,
+      rgba(255, 255, 255, 0.08) 0px,
+      rgba(255, 255, 255, 0.08) 1px,
+      rgba(15, 23, 42, 0.03) 1px,
+      rgba(15, 23, 42, 0.03) 2px
+    ),
+    linear-gradient(165deg, #E4E9F0 0%, #CFD7E2 50%, #B4BECC 100%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.75),
+    inset 0 -1px 0 rgba(15, 23, 42, 0.18),
+    0 8px 24px rgba(0, 0, 0, 0.45);
+}
+
+.brushed-silver-recess {
+  background-image:
+    repeating-linear-gradient(
+      0deg,
+      rgba(255, 255, 255, 0.05) 0px,
+      rgba(255, 255, 255, 0.05) 1px,
+      rgba(15, 23, 42, 0.03) 1px,
+      rgba(15, 23, 42, 0.03) 2px
+    ),
+    linear-gradient(180deg, #C3CCD8 0%, #D4DCE6 100%);
+  box-shadow:
+    inset 0 1px 2px rgba(15, 23, 42, 0.18),
+    0 1px 0 rgba(255, 255, 255, 0.6);
+}
+
+/* OLED Bezel */
+.oled-bezel {
+  box-shadow:
+    inset 0 2px 8px rgba(0, 0, 0, 0.85),
+    0 1px 0 rgba(255, 255, 255, 0.12);
+}
+
+/* Tactile Hardware Keys */
+.tactile-key {
+  background: linear-gradient(180deg, #F8FAFC 0%, #E2E8F0 100%);
+  box-shadow:
+    0 2px 0 rgba(15, 23, 42, 0.35),
+    inset 0 1px 0 rgba(255, 255, 255, 0.9);
+  transition: transform 90ms ease-out, box-shadow 90ms ease-out;
+}
+.tactile-key:active,
+.tactile-key.active {
+  transform: translateY(1px);
+  box-shadow:
+    0 1px 0 rgba(15, 23, 42, 0.35),
+    inset 0 1px 2px rgba(15, 23, 42, 0.15);
+}
+.tactile-key:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.tactile-key-active {
+  background: linear-gradient(180deg, #1E293B 0%, #0F172A 100%);
+  box-shadow:
+    inset 0 1px 3px rgba(0, 0, 0, 0.6),
+    0 1px 0 rgba(255, 255, 255, 0.45);
+}
+
+/* Override TabControl's generated buttons to match Tactile Studio tabs */
+.tab-strip button.synth-btn {
+  width: 100%;
+  padding: 8px 6px;
+  border-radius: 6px;
+  font-family: 'Recursive', sans-serif;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.6px;
+  text-transform: uppercase;
+  color: #1B1C1A;
+  border: 1px solid #8E99A8;
+  background: linear-gradient(180deg, #F8FAFC 0%, #E2E8F0 100%);
+  box-shadow:
+    0 2px 0 rgba(15, 23, 42, 0.35),
+    inset 0 1px 0 rgba(255, 255, 255, 0.9);
+}
+
+.tab-strip button.synth-btn.active-led {
+  color: #E6ECF5;
+  border: 1px solid #283242;
+  border-top: 2px solid #62DF7D;
+  background: linear-gradient(180deg, #1E293B 0%, #0F172A 100%);
+  box-shadow:
+    inset 0 1px 3px rgba(0, 0, 0, 0.6),
+    0 1px 0 rgba(255, 255, 255, 0.45);
+}
+
+/* Brushed Metal Rotary Knobs */
+.metal-knob-bezel {
+  background: conic-gradient(from 135deg, #F1F5F9, #8E99A8, #E4E9F0, #64748B, #F1F5F9);
+  box-shadow:
+    0 3px 6px rgba(15, 23, 42, 0.35),
+    inset 0 1px 1px rgba(255, 255, 255, 0.8);
+}
+
+.knob-dial {
+  cursor: ns-resize;
+  touch-action: none;
+  user-select: none;
+}
+
+/* Segmented Switch Active State (used by Switch class) */
+.studio-switch-btn.active-led {
+  background: #0A0E14 !important;
+  color: #62DF7D !important;
+  border-color: #62DF7D !important;
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.6) !important;
+}
+
+/* Studio Range Sliders */
+.studio-range {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 6px;
+  border-radius: 9999px;
+  background: #1E293B;
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.6);
+  outline: none;
+}
+.studio-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 16px;
+  height: 16px;
+  border-radius: 9999px;
+  background: linear-gradient(180deg, #F8FAFC 0%, #94A3B8 100%);
+  border: 2px solid #0F172A;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.45);
+  cursor: pointer;
+}
+.studio-range::-moz-range-thumb {
+  width: 16px;
+  height: 16px;
+  border-radius: 9999px;
+  background: linear-gradient(180deg, #F8FAFC 0%, #94A3B8 100%);
+  border: 2px solid #0F172A;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.45);
+  cursor: pointer;
+}
+
+/* Piano Keyboard */
+.piano-note {
+  font-family: 'Spline Sans Mono', monospace;
+  font-size: 10px;
+  font-weight: 600;
+  justify-content: center;
+  align-items: flex-end;
+  padding-bottom: 4px;
+  border-radius: 0 0 4px 4px;
+  display: inline-flex;
+  transition: transform 60ms ease;
+}
+
+.piano-note:active, .piano-note.active {
+  transform: translateY(2px);
+}
+
+.piano-note-white {
+  height: 76px;
+  background: linear-gradient(180deg, #FFFFFF 0%, #E2E8F0 100%);
+  color: #1B1C1A;
+  border: 1px solid #8E99A8;
+}
+
+.piano-note-white.current {
+  background: #7DD3FC;
+  color: #003049;
+}
+
+.piano-note-black {
+  height: 54px;
+  background: linear-gradient(180deg, #1E293B 0%, #0A0E14 100%);
+  color: #E6ECF5;
+  border: 1px solid #0A0E14;
+}
+
+.piano-note-black.current {
+  background: #62DF7D;
+  color: #003914;
+}
+
+.toggle-btn.active {
+  background: #0A0E14;
+  color: #62DF7D;
+  border-color: #62DF7D;
+}
+
+#rec-step-btn.active {
+  background: #9F3D00;
+  color: #FFFFFF;
+  border-color: #F26411;
+}
+
+#display-step.highlight {
+  color: #FBBF24;
+}
+
+
+/* The animation code */
+@keyframes blink-animation {
+  0% { color: yellow;}
+  50% { color: yellow; }
+  100% { color: black; }
+}
+
+#tempo-label {
+  color: black;
+}
+
+/* The element to apply the animation to */
+#tempo-label.beat {
+  animation: blink-animation 0.2s steps(1, start);
+}

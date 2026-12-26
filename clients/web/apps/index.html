@@ -1,0 +1,212 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>JamConnect-Rust — Apps</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #020617;
+      --panel: #0f172a;
+      --panel-2: #1e293b;
+      --border: #334155;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --emerald: #10b981;
+      --amber: #f59e0b;
+      --cyan: #38bdf8;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background: radial-gradient(circle at top, #0f172a 0%, #020617 65%);
+      color: var(--text);
+      font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      line-height: 1.55;
+    }
+    .wrap {
+      max-width: 960px;
+      margin: 0 auto;
+      padding: 40px 20px 64px;
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 16px;
+      padding-bottom: 24px;
+      border-bottom: 1px solid var(--border);
+    }
+    h1 {
+      margin: 0 0 6px;
+      font-size: 2rem;
+      letter-spacing: -0.02em;
+    }
+    .subtitle {
+      margin: 0;
+      color: var(--muted);
+      max-width: 600px;
+      font-size: 0.95rem;
+    }
+    .nav-links {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+    }
+    .nav-link {
+      display: inline-block;
+      padding: 7px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--panel-2);
+      color: var(--text);
+      text-decoration: none;
+      font-size: 13px;
+      font-weight: 600;
+    }
+    .nav-link:hover {
+      border-color: var(--emerald);
+      color: #fff;
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+      gap: 16px;
+      margin-top: 28px;
+    }
+    .app-card {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      padding: 20px;
+      border-radius: 14px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      text-decoration: none;
+      color: inherit;
+      transition: border-color 140ms ease, transform 140ms ease;
+    }
+    .app-card:hover {
+      transform: translateY(-2px);
+    }
+    .app-card.emerald:hover { border-color: var(--emerald); }
+    .app-card.amber:hover { border-color: var(--amber); }
+    .app-card.cyan:hover { border-color: var(--cyan); }
+    .app-card.violet:hover { border-color: #a78bfa; }
+    .app-card.rose:hover { border-color: #fb7185; }
+    .tag {
+      align-self: flex-start;
+      padding: 2px 9px;
+      border-radius: 999px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+    }
+    .emerald .tag { background: rgba(16, 185, 129, 0.14); color: #6ee7b7; border: 1px solid var(--emerald); }
+    .amber .tag { background: rgba(245, 158, 11, 0.14); color: #fcd34d; border: 1px solid var(--amber); }
+    .cyan .tag { background: rgba(56, 189, 248, 0.14); color: #7dd3fc; border: 1px solid var(--cyan); }
+    .violet .tag { background: rgba(167, 139, 250, 0.14); color: #c4b5fd; border: 1px solid #a78bfa; }
+    .rose .tag { background: rgba(251, 113, 133, 0.14); color: #fda4af; border: 1px solid #fb7185; }
+    .app-card h2 {
+      margin: 0;
+      font-size: 1.35rem;
+      letter-spacing: -0.01em;
+    }
+    .app-card p {
+      margin: 0;
+      color: var(--muted);
+      font-size: 0.9rem;
+      flex: 1;
+    }
+    .launch {
+      font-size: 0.85rem;
+      font-weight: 700;
+    }
+    .emerald .launch { color: #6ee7b7; }
+    .amber .launch { color: #fcd34d; }
+    .cyan .launch { color: #7dd3fc; }
+    .violet .launch { color: #c4b5fd; }
+    .rose .launch { color: #fda4af; }
+    footer {
+      margin-top: 40px;
+      padding-top: 16px;
+      border-top: 1px solid var(--border);
+      color: var(--muted);
+      font-size: 12px;
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.9em;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div>
+        <h1>JamConnect-Rust Apps</h1>
+        <p class="subtitle">
+          Migrated collaborative instruments powered by the Sans-IO Rust/WASM
+          <code>JamConnector</code> core and <code>@jamconnect/web-client</code>.
+          Zero PeerJS, zero SystemJS — serverless WebRTC sync with shared mixer &amp; latency compensation.
+        </p>
+      </div>
+      <div class="nav-links">
+        <a class="nav-link" href="../demo/">Studio Demo</a>
+        <a class="nav-link" href="../">Release Index</a>
+      </div>
+    </header>
+
+    <main class="grid">
+      <a class="app-card emerald" href="./jam303/">
+        <span class="tag">jam303</span>
+        <h2>Jam303</h2>
+        <p>TB-303 acid bassline synthesizer with LFOs, delay, distortion, compressor/limiter meters, 16-step sequencer, piano step-record, presets, and MIDI tab.</p>
+        <span class="launch">Launch Jam303 &rarr;</span>
+      </a>
+
+      <a class="app-card amber" href="./jam909/">
+        <span class="tag">jam909</span>
+        <h2>Jam909</h2>
+        <p>TR-909 drum machine with 10 synthesized voices (BD, SD, CP, LT, MT, HT, RS, CH, OH, RC), live drum pads, hi-hat choke, 10-track sequencer, and presets.</p>
+        <span class="launch">Launch Jam909 &rarr;</span>
+      </a>
+
+      <a class="app-card cyan" href="./jamFM/">
+        <span class="tag">jam-fm</span>
+        <h2>JamFM</h2>
+        <p>FM synthesizer with ADSR, mod envelope, filter LFO, distortion, chorus, delay, reverb, 16-step sequencer with per-step duration, and piano step-record.</p>
+        <span class="launch">Launch JamFM &rarr;</span>
+      </a>
+
+      <a class="app-card violet" href="./jamBREAKZ/">
+        <span class="tag">jam-breakz</span>
+        <h2>JamBREAKZ</h2>
+        <p>6-track breakbeat synthesizer and drum sampler with per-step P-Locks, fills, dub delay, reverb, wave shaper, compressor, oscilloscope, and JamSessionBridge sync.</p>
+        <span class="launch">Launch JamBREAKZ &rarr;</span>
+      </a>
+
+      <a class="app-card rose" href="./jamBASS/">
+        <span class="tag">jam-bass</span>
+        <h2>JamBASS</h2>
+        <p>Psytrance rolling bassline &amp; kick synthesizer with dynamic sidechain EQ, dual-trace oscilloscope, phase meter, stereo WAV export, presets, and JamSessionBridge sync.</p>
+        <span class="launch">Launch JamBASS &rarr;</span>
+      </a>
+    </main>
+
+    <footer>
+      <span>All apps run locally in your browser via Web Audio, WebRTC, and WebAssembly.</span>
+      <span>Built on <code>JamConnect-Rust</code> (<code>rust-dev</code>)</span>
+    </footer>
+  </div>
+</body>
+</html>

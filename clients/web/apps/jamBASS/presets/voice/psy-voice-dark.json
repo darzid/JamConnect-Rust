@@ -1,0 +1,33 @@
+{
+  "type": "psy-bass-voice",
+  "version": 1,
+  "name": "Dark",
+  "params": {
+    "waveform": "sawtooth",
+    "fatSpread": 18,
+    "subMix": 5,
+    "phaseRetrig": true,
+    "cutoff": 200,
+    "resonance": 0.5,
+    "envAmt": 0,
+    "fltDecay": 15,
+    "accentBoost": 66,
+    "ampAttack": 1,
+    "ampDecay": 283,
+    "ampSustain": 0.35,
+    "ampRelease": 148,
+    "drive": 54,
+    "hpf": 40,
+    "midCut": -4.5,
+    "bassVol": 4,
+    "scEnabled": true,
+    "scDepth": 100,
+    "scAttack": 9.5,
+    "scHold": 40,
+    "scRelease": 39,
+    "scCurve": "exponential",
+    "startPhase": 17,
+    "microDelay": 0.95,
+    "phaseInvert": true
+  }
+}

@@ -12,14 +12,34 @@ const MIME_TYPES = {
   '.mjs': 'text/javascript; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
   '.json': 'application/json; charset=utf-8',
+  '.webmanifest': 'application/manifest+json; charset=utf-8',
   '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.ico': 'image/x-icon',
   '.wasm': 'application/wasm',
 };
 
+const TRAILING_SLASH_REDIRECTS = new Set([
+  '/demo',
+  '/apps',
+  '/apps/jam303',
+  '/apps/jam909',
+  '/apps/jamFM',
+  '/apps/jamBREAKZ',
+  '/apps/jamBASS',
+]);
+
 const server = http.createServer(async (req, res) => {
   const urlPath = (req.url || '/').split('?')[0];
-  if (urlPath === '/' || urlPath === '/demo') {
+  if (urlPath === '/') {
     res.writeHead(302, { Location: '/demo/' });
+    res.end();
+    return;
+  }
+  if (TRAILING_SLASH_REDIRECTS.has(urlPath)) {
+    res.writeHead(302, { Location: `${urlPath}/` });
     res.end();
     return;
   }
@@ -48,5 +68,6 @@ const server = http.createServer(async (req, res) => {
 
 server.listen(PORT, () => {
   console.log(`JamConnect Web Demo running at http://localhost:${PORT}/demo/`);
+  console.log(`JamConnect Migrated Apps running at http://localhost:${PORT}/apps/`);
   console.log('Open two browser tabs to test Host <-> Guest WebRTC sync via JC1:/JA1: copy/paste or QR.');
 });

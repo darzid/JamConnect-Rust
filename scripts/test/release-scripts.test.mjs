@@ -218,6 +218,7 @@ test('generate-pages renders escaped HTML, manifest URLs, and artifact rows', ()
   });
 
   assert.equal(manifest.demoUrl, 'https://darzid.github.io/JamConnect-Rust/demo/');
+  assert.equal(manifest.appsUrl, 'https://darzid.github.io/JamConnect-Rust/apps/');
   assert.equal(
     manifest.web.latestEntryUrl,
     'https://darzid.github.io/JamConnect-Rust/web/latest/index.js',
@@ -230,6 +231,7 @@ test('generate-pages renders escaped HTML, manifest URLs, and artifact rows', ()
   const html = renderPagesHtml(manifest);
   assert.ok(html.includes('Release v0.4.2'));
   assert.ok(html.includes('href="./demo/"'));
+  assert.ok(html.includes('href="./apps/"'));
   assert.ok(html.includes('https://darzid.github.io/JamConnect-Rust/web/latest/index.js'));
   assert.ok(html.includes('downloads/jamconnect-web-v0.4.2.tgz'));
   assert.ok(html.includes('@jamconnect/web-client &lt;safe&gt;'));

@@ -1,0 +1,33 @@
+{
+  "type": "psy-bass-voice",
+  "version": 1,
+  "name": "Dark shorter",
+  "params": {
+    "waveform": "sawtooth",
+    "fatSpread": 18,
+    "subMix": 5,
+    "phaseRetrig": true,
+    "cutoff": 200,
+    "resonance": 0.5,
+    "envAmt": 2690,
+    "fltDecay": 15,
+    "accentBoost": 66,
+    "ampAttack": 1,
+    "ampDecay": 182,
+    "ampSustain": 0.68,
+    "ampRelease": 126,
+    "drive": 65,
+    "hpf": 56,
+    "midCut": -2,
+    "bassVol": 4,
+    "scEnabled": true,
+    "scDepth": 100,
+    "scAttack": 0.5,
+    "scHold": 79,
+    "scRelease": 10,
+    "scCurve": "linear",
+    "startPhase": 9,
+    "microDelay": 0.4,
+    "phaseInvert": false
+  }
+}

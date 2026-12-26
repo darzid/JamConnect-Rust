@@ -1,0 +1,33 @@
+{
+  "type": "psy-bass-voice",
+  "version": 1,
+  "name": "Psy Voice Deep2",
+  "params": {
+    "waveform": "sawtooth",
+    "fatSpread": 18,
+    "subMix": 32,
+    "phaseRetrig": true,
+    "cutoff": 133,
+    "resonance": 0.5,
+    "envAmt": 0,
+    "fltDecay": 15,
+    "accentBoost": 78,
+    "ampAttack": 2,
+    "ampDecay": 184,
+    "ampSustain": 0.47,
+    "ampRelease": 200,
+    "drive": 29,
+    "hpf": 38,
+    "midCut": -1,
+    "bassVol": 0.5,
+    "scEnabled": true,
+    "scDepth": 85,
+    "scAttack": 0.5,
+    "scHold": 94,
+    "scRelease": 10,
+    "scCurve": "linear",
+    "startPhase": 0,
+    "microDelay": 0,
+    "phaseInvert": false
+  }
+}

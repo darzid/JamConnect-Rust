@@ -1,0 +1,412 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+
+  <title>JAM303 Acid Synthesizer &amp; Sequencer</title>
+
+  <link rel="icon" type="image/png" href="./images/favicon-192x192.png">
+
+  <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+  <script id="tailwind-config">
+    globalThis.tailwind = globalThis.tailwind || {};
+    globalThis.tailwind.config = {
+      darkMode: 'class',
+      theme: {
+        extend: {
+          colors: {
+            'accent': '#F26411',
+            'rack-bg': '#0F131A',
+            'metal-silver-light': '#E4E9F0',
+            'metal-silver': '#CFD7E2',
+            'metal-silver-dark': '#B4BECC',
+            'metal-silver-border': '#8E99A8',
+            'metal-gunmetal-light': '#7E858E',
+            'metal-gunmetal': '#636972',
+            'metal-gunmetal-dark': '#4B5058',
+            'metal-gunmetal-border': '#363A40',
+            'oled-surface': '#0A0E14',
+            'oled-surface-elevated': '#151B24',
+            'oled-on-surface': '#E6ECF5',
+            'oled-outline': '#283242',
+            'oled-green': '#62DF7D',
+            'oled-on-green': '#003914',
+            'oled-gold': '#FBBF24',
+            'oled-on-gold': '#3B2800',
+            'oled-amber': '#FF8C56',
+            'oled-on-amber': '#360F00',
+            'oled-blue': '#7DD3FC',
+            'oled-on-blue': '#003049',
+            'oled-purple': '#C084FC',
+            'oled-on-purple': '#2E0B52',
+            'light-primary': '#9F3D00',
+            'light-secondary': '#006E2D',
+            'light-on-surface': '#1B1C1A',
+          },
+          borderRadius: {
+            'xs': '4px',
+            'sm': '6px',
+            'DEFAULT': '8px',
+            'md': '10px',
+            'lg': '12px',
+            'full': '9999px',
+          },
+          spacing: {
+            'gutter-xs': '4px',
+            'gutter-sm': '8px',
+            'gutter-md': '12px',
+            'gutter-lg': '16px',
+            'gutter-xl': '24px',
+          },
+          fontFamily: {
+            'display': ['"Archivo"', 'sans-serif'],
+            'body': ['"Recursive"', 'sans-serif'],
+            'label': ['"Recursive"', 'sans-serif'],
+            'mono': ['"Spline Sans Mono"', 'monospace'],
+          },
+          fontSize: {
+            'headline-lg': ['24px', { lineHeight: '28px', letterSpacing: '-0.25px', fontWeight: '700' }],
+            'headline-md': ['18px', { lineHeight: '24px', letterSpacing: '0px', fontWeight: '700' }],
+            'body-md': ['14px', { lineHeight: '20px', letterSpacing: '0px', fontWeight: '500' }],
+            'body-sm': ['12px', { lineHeight: '16px', letterSpacing: '0.1px', fontWeight: '400' }],
+            'label-lg': ['13px', { lineHeight: '18px', letterSpacing: '0.4px', fontWeight: '600' }],
+            'label-sm': ['11px', { lineHeight: '14px', letterSpacing: '0.6px', fontWeight: '600' }],
+            'mono-lg': ['22px', { lineHeight: '26px', letterSpacing: '-0.25px', fontWeight: '700' }],
+            'mono-md': ['13px', { lineHeight: '18px', letterSpacing: '0px', fontWeight: '600' }],
+            'mono-sm': ['11px', { lineHeight: '14px', letterSpacing: '0.25px', fontWeight: '500' }],
+          },
+        },
+      },
+    };
+  </script>
+
+  <link href="https://fonts.googleapis.com/css2?family=Archivo:wght@600;700&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Recursive:wght@400;500;600&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Spline+Sans+Mono:wght@500;600;700&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&display=block" rel="stylesheet">
+
+  <link rel="stylesheet" href="../shared/styles.css">
+  <link rel="stylesheet" href="./css/jam303.css">
+
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/tone/15.1.22/Tone.js"></script>
+  <script src="https://unpkg.com/lucide@latest"></script>
+</head>
+
+<body class="bg-rack-bg text-light-on-surface font-body antialiased">
+
+  <div class="min-h-screen w-full max-w-md sm:max-w-xl mx-auto px-gutter-md py-gutter-md flex flex-col gap-gutter-md">
+
+    <!-- 1. OLED TELEMETRY HEADER -->
+    <header id="header" class="rounded-lg bg-oled-surface text-oled-on-surface border border-oled-outline p-gutter-md oled-bezel flex flex-col gap-gutter-sm">
+      <div class="flex items-center justify-between gap-gutter-sm">
+        <div class="flex items-center gap-gutter-sm">
+          <div id="play-led" class="w-2.5 h-2.5 rounded-full bg-slate-800 border border-slate-700 shrink-0"></div>
+          <span class="font-label text-label-sm uppercase tracking-wider text-oled-on-surface">SEQ STATUS</span>
+          <span class="font-mono text-mono-sm px-gutter-xs py-0.5 rounded-xs bg-oled-surface-elevated border border-oled-outline text-oled-green">JAM303</span>
+          <span id="jam-badge" class="hidden font-mono text-mono-sm px-gutter-xs py-0.5 rounded-xs bg-emerald-950 text-oled-green border border-oled-green">LIVE JAM</span>
+          <a href="../" class="font-mono text-mono-sm text-oled-on-surface/60 hover:text-oled-green transition-colors" title="Back to Apps">&larr; Apps</a>
+        </div>
+
+        <span id="display-tempo" class="font-mono text-mono-lg tabular-nums text-oled-green">124 BPM</span>
+      </div>
+
+      <!-- Oscilloscope / Visualizer Canvas -->
+      <div class="relative w-full h-12 rounded-sm bg-oled-surface-elevated border border-oled-outline overflow-hidden flex items-center justify-center">
+        <canvas id="visualizer-canvas" class="w-full h-full block"></canvas>
+        <div id="vis-placeholder" class="absolute inset-0 flex items-center justify-center text-xs text-oled-green/50 font-mono pointer-events-none">
+          [AUDIO ENGINE INACTIVE]
+        </div>
+      </div>
+
+      <!-- Level Meter & Step Counter -->
+      <div class="flex items-center justify-between gap-gutter-md">
+        <div class="flex-1 h-3 rounded-xs bg-oled-surface-elevated border border-oled-outline overflow-hidden p-0.5 flex items-center">
+          <canvas id="vu-meter-canvas" class="w-full h-full block"></canvas>
+        </div>
+        <span id="display-step" class="font-mono text-mono-sm tabular-nums text-oled-on-surface shrink-0">STEP: 01/16</span>
+      </div>
+    </header>
+
+    <!-- 2. BRUSHED-SILVER HARDWARE CHASSIS -->
+    <main class="rounded-lg brushed-silver border border-metal-silver-border p-gutter-md flex flex-col gap-gutter-md">
+
+      <!-- Transport & Master Strip -->
+      <section id="transport-bar" aria-label="Transport and master controls" class="rounded brushed-silver-recess border border-metal-silver-border p-gutter-md grid grid-cols-[auto_1fr] items-center gap-gutter-md">
+
+        <div class="flex items-center">
+          <button id="play-btn" type="button" class="tactile-key inline-flex flex-col items-center justify-center gap-gutter-xs w-24 h-20 rounded text-light-on-surface border border-metal-silver-border uppercase tracking-wider">
+            <span class="material-symbols-outlined text-headline-lg text-light-secondary" aria-hidden="true" style="font-variation-settings: 'FILL' 1;">play_arrow</span>
+            <span class="font-label text-label-lg">PLAY</span>
+          </button>
+
+          <button id="stop-btn" type="button" class="tactile-key inline-flex flex-col items-center justify-center gap-gutter-xs w-24 h-20 rounded text-light-on-surface border border-metal-silver-border uppercase tracking-wider">
+            <span class="material-symbols-outlined text-headline-lg text-light-primary" aria-hidden="true" style="font-variation-settings: 'FILL' 1;">stop</span>
+            <span class="font-label text-label-lg">STOP</span>
+          </button>
+        </div>
+
+        <div class="flex flex-col gap-gutter-sm">
+          <div id="volume" class="grid grid-cols-[54px_1fr_40px] items-center gap-gutter-sm">
+            <label for="volume-slider" class="font-label text-label-sm uppercase tracking-wider text-light-on-surface">LEVEL</label>
+            <input type="range" id="volume-slider" min="0" max="100" value="100" class="studio-range w-full">
+            <span id="volume-val" class="font-mono text-mono-sm tabular-nums text-right text-light-on-surface">100</span>
+          </div>
+
+          <div id="tempo" class="grid grid-cols-[54px_1fr_40px] items-center gap-gutter-sm">
+            <label id="tempo-label" for="tempo-slider" class="font-label text-label-sm uppercase tracking-wider text-light-on-surface cursor-pointer" title="Tap to set tempo">TEMPO</label>
+            <input type="range" id="tempo-slider" min="60" max="180" value="124" class="studio-range w-full">
+            <input type="number" id="tempo-val" readonly="true" class="font-mono text-mono-sm tabular-nums text-right text-light-on-surface bg-transparent border-0 p-0 w-10 focus:ring-0" min="60" max="180" value="124">
+          </div>
+
+          <div id="swing" class="grid grid-cols-[54px_1fr_40px] items-center gap-gutter-sm">
+            <label for="swing-slider" class="font-label text-label-sm uppercase tracking-wider text-light-on-surface">SWING</label>
+            <input type="range" id="swing-slider" min="0" max="50" value="0" class="studio-range w-full">
+            <span id="swing-val" class="font-mono text-mono-sm tabular-nums text-right text-light-on-surface">0%</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tabbed Module Deck -->
+      <div id="tab-control" class="hidden flex flex-col gap-gutter-md">
+        <div class="tab-strip grid grid-cols-4 gap-gutter-xs"></div>
+
+        <div class="tab-container">
+
+          <!-- PANEL 1: SOUND -->
+          <div title="SOUND" class="tab flex flex-col gap-gutter-md">
+
+            <!-- TB-303 Module -->
+            <div id="tb303" class="rounded brushed-silver-recess border border-metal-silver-border p-gutter-md flex flex-col gap-gutter-md mb-gutter-md">
+              <div class="rounded-sm bg-oled-surface border border-oled-outline px-gutter-md py-gutter-xs flex items-center justify-between">
+                <span class="font-mono text-mono-md text-oled-gold tracking-widest">TB-303 BASS LINE</span>
+                <span class="font-mono text-mono-sm text-oled-green">ANALOG</span>
+              </div>
+
+              <div id="tb303-switches" class="pb-gutter-sm border-b border-metal-silver-border"></div>
+              <div id="tb303-knobs" class="grid grid-cols-3 gap-x-gutter-md gap-y-gutter-lg pt-gutter-xs"></div>
+            </div>
+
+            <!-- Modulators (LFOs) -->
+            <div id="modulators" class="grid grid-cols-1 sm:grid-cols-2 gap-gutter-md mb-gutter-md">
+              <div id="cutoffLfo" class="rounded brushed-silver-recess border border-metal-silver-border p-gutter-md flex flex-col gap-gutter-sm">
+                <div class="rounded-sm bg-oled-surface border border-oled-outline px-gutter-sm py-gutter-xs flex items-center justify-between">
+                  <span class="font-mono text-mono-sm text-oled-amber tracking-widest uppercase">Cutoff LFO</span>
+                  <span class="font-mono text-[10px] text-oled-on-surface/60">MOD</span>
+                </div>
+                <div id="cutoffLfo-knobs" class="grid grid-cols-2 gap-gutter-sm pt-gutter-xs"></div>
+                <div id="cutoffLfo-switches" class="pt-gutter-xs border-t border-metal-silver-border"></div>
+              </div>
+
+              <div id="resonanceLfo" class="rounded brushed-silver-recess border border-metal-silver-border p-gutter-md flex flex-col gap-gutter-sm">
+                <div class="rounded-sm bg-oled-surface border border-oled-outline px-gutter-sm py-gutter-xs flex items-center justify-between">
+                  <span class="font-mono text-mono-sm text-oled-amber tracking-widest uppercase">Resonance LFO</span>
+                  <span class="font-mono text-[10px] text-oled-on-surface/60">MOD</span>
+                </div>
+                <div id="resonanceLfo-knobs" class="grid grid-cols-2 gap-gutter-sm pt-gutter-xs"></div>
+                <div id="resonanceLfo-switches" class="pt-gutter-xs border-t border-metal-silver-border"></div>
+              </div>
+            </div>
+
+            <!-- Effects (Delay, Distortion, Compressor, Limiter) -->
+            <div id="effects" class="grid grid-cols-1 sm:grid-cols-2 gap-gutter-md">
+              <div id="delay" class="rounded brushed-silver-recess border border-metal-silver-border p-gutter-md flex flex-col gap-gutter-sm">
+                <div class="rounded-sm bg-oled-surface border border-oled-outline px-gutter-sm py-gutter-xs flex items-center justify-between">
+                  <span class="font-mono text-mono-sm text-oled-purple tracking-widest uppercase">Delay</span>
+                  <span class="font-mono text-[10px] text-oled-on-surface/60">FX</span>
+                </div>
+                <div id="delay-knobs" class="grid grid-cols-2 gap-gutter-sm pt-gutter-xs"></div>
+                <div id="delay-switches" class="pt-gutter-xs border-t border-metal-silver-border"></div>
+              </div>
+
+              <div id="distortion" class="rounded brushed-silver-recess border border-metal-silver-border p-gutter-md flex flex-col gap-gutter-sm">
+                <div class="rounded-sm bg-oled-surface border border-oled-outline px-gutter-sm py-gutter-xs flex items-center justify-between">
+                  <span class="font-mono text-mono-sm text-oled-purple tracking-widest uppercase">Distortion</span>
+                  <span class="font-mono text-[10px] text-oled-on-surface/60">FX</span>
+                </div>
+                <div id="distortion-knobs" class="grid grid-cols-2 gap-gutter-sm pt-gutter-xs"></div>
+                <div id="distortion-switches" class="pt-gutter-xs border-t border-metal-silver-border"></div>
+              </div>
+
+              <div id="compressor" class="rounded brushed-silver-recess border border-metal-silver-border p-gutter-md flex flex-col gap-gutter-sm">
+                <div class="rounded-sm bg-oled-surface border border-oled-outline px-gutter-sm py-gutter-xs flex items-center justify-between">
+                  <span class="font-mono text-mono-sm text-oled-purple tracking-widest uppercase">Compressor</span>
+                  <canvas id="comp-reductionmeter-canvas" style="background: black; border: 2pt solid black; border-radius: 2pt; margin-left: 30px; margin-right: 10px" class="w-full h-3 block"></canvas>
+                  <span class="font-mono text-[10px] text-oled-on-surface/60">FX</span>
+                </div>
+                <div id="compressor-knobs" class="w-full grid grid-cols-3 gap-gutter-sm pt-gutter-xs"></div>
+              </div>
+
+              <div id="limiter" class="rounded brushed-silver-recess border border-metal-silver-border p-gutter-md flex flex-col gap-gutter-sm">
+                <div class="rounded-sm bg-oled-surface border border-oled-outline px-gutter-sm py-gutter-xs flex items-center justify-between">
+                  <span class="font-mono text-mono-sm text-oled-purple tracking-widest uppercase">Limiter</span>
+                  <canvas id="limiter-reductionmeter-canvas" style="background: black; border: 2pt solid black; border-radius: 2pt; margin-left: 30px; margin-right: 10px" class="w-full h-3 block"></canvas>
+                  <span class="font-mono text-[10px] text-oled-on-surface/60">FX</span>
+                </div>
+                <div id="limiter-knobs" class="w-full grid grid-cols-2 gap-gutter-sm pt-gutter-xs"></div>
+              </div>
+            </div>
+
+            <div id="sound-hints" class="mt-gutter-sm text-center font-body text-body-sm text-light-on-surface/70">
+              Drag knobs vertically to adjust parameters (synced live in Jam Sessions)
+            </div>
+          </div>
+
+          <!-- PANEL 2: SEQUENCER -->
+          <div title="SEQUENCER" class="tab">
+            <div class="rounded brushed-silver-recess border border-metal-silver-border p-gutter-md flex flex-col gap-gutter-md">
+
+              <!-- Preset Selector -->
+              <div id="preset-selector" class="flex flex-col gap-gutter-xs">
+                <label for="preset-select" class="font-label text-label-sm uppercase tracking-wider text-light-on-surface">PRESET PATTERNS</label>
+                <select id="preset-select" class="w-full rounded bg-oled-surface text-oled-green border border-oled-outline px-gutter-md py-gutter-sm font-mono text-mono-md focus:border-oled-green focus:ring-1 focus:ring-oled-green cursor-pointer"></select>
+              </div>
+
+              <!-- Save / Load Dialogs -->
+              <div id="save-preset-dialog" class="preset-dialog rounded bg-oled-surface text-oled-on-surface border border-oled-outline p-gutter-sm flex-wrap items-center gap-gutter-sm">
+                <span class="font-label text-label-sm uppercase">Name:</span>
+                <input id="preset-name-input" class="flex-1 rounded-xs bg-oled-surface-elevated border border-oled-outline text-oled-on-surface font-mono text-mono-sm px-2 py-1">
+                <div class="save-preset-dialog-buttons flex gap-gutter-xs">
+                  <button id="save-preset-ok-btn" type="button" title="OK" class="tactile-key inline-flex items-center justify-center w-9 h-9 rounded text-light-secondary border border-metal-silver-border">
+                    <i data-lucide="check" class="w-4 h-4"></i>
+                  </button>
+                  <button id="save-preset-cancel-btn" type="button" title="Cancel" class="tactile-key inline-flex items-center justify-center w-9 h-9 rounded text-light-primary border border-metal-silver-border">
+                    <i data-lucide="x" class="w-4 h-4"></i>
+                  </button>
+                </div>
+              </div>
+
+              <div id="load-preset-dialog" class="preset-dialog rounded">
+                <input id="preset-file-input" type="file" accept=".json">
+              </div>
+
+              <!-- Pattern Utility Toolbar -->
+              <div class="flex flex-wrap items-center gap-gutter-sm">
+                <button id="randomize-pattern-btn" type="button" title="Randomize Sequence" class="tactile-key inline-flex items-center justify-center w-10 h-10 rounded text-light-on-surface border border-metal-silver-border">
+                  <span class="material-symbols-outlined text-headline-md" aria-hidden="true">casino</span>
+                </button>
+                <button id="clear-pattern-btn" type="button" title="Clear Pattern" class="tactile-key inline-flex items-center justify-center w-10 h-10 rounded text-light-on-surface border border-metal-silver-border">
+                  <span class="material-symbols-outlined text-headline-md" aria-hidden="true">backspace</span>
+                </button>
+                <button id="save-preset-btn" type="button" title="Save Preset" class="tactile-key inline-flex items-center justify-center w-10 h-10 rounded text-light-on-surface border border-metal-silver-border">
+                  <span class="material-symbols-outlined text-headline-md" aria-hidden="true">save</span>
+                </button>
+                <button id="export-preset-btn" type="button" title="Export Preset" class="tactile-key inline-flex items-center justify-center w-10 h-10 rounded text-light-on-surface border border-metal-silver-border">
+                  <span class="material-symbols-outlined text-headline-md" aria-hidden="true">download</span>
+                </button>
+                <button id="import-preset-btn" type="button" title="Import Preset" class="tactile-key inline-flex items-center justify-center w-10 h-10 rounded text-light-on-surface border border-metal-silver-border">
+                  <span class="material-symbols-outlined text-headline-md" aria-hidden="true">upload</span>
+                </button>
+              </div>
+
+              <!-- 16-Step OLED Matrix -->
+              <div id="sequencer-grid" class="rounded bg-oled-surface text-oled-on-surface border border-oled-outline p-gutter-sm oled-bezel overflow-x-auto">
+                <div class="min-w-[700px]">
+                  <div id="grid" class="flex flex-row gap-1.5 text-center"></div>
+                </div>
+              </div>
+
+              <!-- Step Record & Piano Input -->
+              <div class="flex flex-col gap-gutter-sm pt-gutter-xs border-t border-metal-silver-border">
+                <div class="flex items-center gap-gutter-sm">
+                  <button id="rec-step-btn" type="button" title="Step Record" class="tactile-key inline-flex items-center justify-center px-3 py-1.5 rounded text-light-primary border border-metal-silver-border font-label text-label-sm">
+                    <i data-lucide="circle" class="w-4 h-4 fill-current"></i>
+                  </button>
+                  <button id="prev-step-btn" type="button" class="tactile-key px-3 py-1.5 rounded border border-metal-silver-border font-label text-label-sm uppercase">PREV</button>
+                  <span class="font-mono text-mono-sm px-2 py-1 rounded-xs bg-oled-surface text-oled-green border border-oled-outline">STEP <span id="piano-step">1</span></span>
+                  <button id="next-step-btn" type="button" class="tactile-key px-3 py-1.5 rounded border border-metal-silver-border font-label text-label-sm uppercase">NEXT</button>
+                </div>
+
+                <div id="piano" class="grid grid-cols-12 gap-0.5">
+                  <button type="button" class="piano-note piano-note-white">C</button>
+                  <button type="button" class="piano-note piano-note-black">C#</button>
+                  <button type="button" class="piano-note piano-note-white">D</button>
+                  <button type="button" class="piano-note piano-note-black">D#</button>
+                  <button type="button" class="piano-note piano-note-white">E</button>
+                  <button type="button" class="piano-note piano-note-white">F</button>
+                  <button type="button" class="piano-note piano-note-black">F#</button>
+                  <button type="button" class="piano-note piano-note-white">G</button>
+                  <button type="button" class="piano-note piano-note-black">G#</button>
+                  <button type="button" class="piano-note piano-note-white">A</button>
+                  <button type="button" class="piano-note piano-note-black">A#</button>
+                  <button type="button" class="piano-note piano-note-white">B</button>
+                </div>
+
+                <div class="piano-step-buttons grid grid-cols-5 gap-gutter-xs">
+                  <button id="rest-step-btn" type="button" class="tactile-key px-1 py-1.5 rounded border border-metal-silver-border font-label text-label-sm toggle-btn">Rest</button>
+                  <button id="slide-step-btn" type="button" class="tactile-key px-1 py-1.5 rounded border border-metal-silver-border font-label text-label-sm toggle-btn">Slide</button>
+                  <button id="accent-step-btn" type="button" class="tactile-key px-1 py-1.5 rounded border border-metal-silver-border font-label text-label-sm toggle-btn">Accnt</button>
+                  <button id="oct-up-step-btn" type="button" class="tactile-key px-1 py-1.5 rounded border border-metal-silver-border font-label text-label-sm toggle-btn">Oct 🔺</button>
+                  <button id="oct-down-step-btn" type="button" class="tactile-key px-1 py-1.5 rounded border border-metal-silver-border font-label text-label-sm toggle-btn">Oct 🔻</button>
+                </div>
+              </div>
+
+              <!-- Legend -->
+              <div id="sequencer-hints" class="flex flex-wrap items-center gap-gutter-md font-body text-body-sm text-light-on-surface/80 pt-gutter-xs">
+                <div class="flex items-center gap-1.5"><span class="w-2 h-2 rounded-full bg-oled-green inline-block"></span> Gate = Play Note</div>
+                <div class="flex items-center gap-1.5"><span class="w-2 h-2 rounded-full bg-oled-amber inline-block"></span> Accent = Filter Spike + Louder</div>
+                <div class="flex items-center gap-1.5"><span class="w-2 h-2 rounded-full bg-oled-purple inline-block"></span> Slide = Portamento Glide</div>
+              </div>
+
+            </div>
+          </div>
+
+          <!-- PANEL 3: JAM -->
+          <div title="JAM" class="tab">
+            <div class="rounded brushed-silver-recess border border-metal-silver-border p-gutter-md flex flex-col gap-gutter-md">
+              <div id="jam-tab-root"></div>
+            </div>
+          </div>
+
+          <!-- PANEL 4: MIDI -->
+          <div title="MIDI" class="tab">
+            <div class="rounded brushed-silver-recess border border-metal-silver-border p-gutter-md flex flex-col gap-gutter-md">
+
+              <!-- Web MIDI Selector -->
+              <label class="flex flex-col gap-gutter-xs">
+                <span class="flex items-center gap-2 font-label text-label-sm uppercase tracking-wider text-light-on-surface">
+                  <span id="midi-input-dot" class="w-2 h-2 rounded-full bg-slate-500"></span>
+                  MIDI INPUT
+                </span>
+                <select id="midi-input-select" class="w-full rounded bg-oled-surface text-oled-green border border-oled-outline px-gutter-md py-gutter-sm font-mono text-mono-md">
+                  <option value="">No Input</option>
+                </select>
+              </label>
+
+              <label class="flex flex-col gap-gutter-xs">
+                <span class="flex items-center gap-2 font-label text-label-sm uppercase tracking-wider text-light-on-surface">
+                  <span id="midi-output-dot" class="w-2 h-2 rounded-full bg-slate-500"></span>
+                  MIDI OUTPUT
+                </span>
+                <select id="midi-output-select" class="w-full rounded bg-oled-surface text-oled-green border border-oled-outline px-gutter-md py-gutter-sm font-mono text-mono-md">
+                  <option value="">No Output</option>
+                </select>
+              </label>
+
+              <label class="flex flex-col gap-gutter-xs">
+                <span class="flex items-center gap-2 font-label text-label-sm uppercase tracking-wider text-light-on-surface">
+                  LATENCY COMPENSATION:
+                  <output id="latency-compensation-value">0</output> ms
+                </span>
+                <input type="range" id="latency-compensation" min="-100" max="100" value="0" step="1">
+              </label>
+            </div>
+          </div>
+        </div>
+      </div>
+
+    </main>
+
+    <!-- 3. FOOTER -->
+    <footer class="pt-gutter-xs pb-gutter-sm text-center">
+      <p class="font-body text-body-sm text-oled-on-surface/70">
+        TB-303 Web Synthesizer Simulator &bull; Built with Tone.js, JamConnect-Rust WebRTC &amp; Web MIDI API
+        &bull; <a href="../" class="underline hover:text-oled-green">All Apps</a>
+      </p>
+    </footer>
+
+  </div>
+
+  <script type="module" src="../dist/apps/jam303/jam303-app.js"></script>
+</body>
+</html>
