@@ -32,6 +32,7 @@ pub const MIDI_RING_BUFFER_CAPACITY: usize = 1024;
 const EVENT_BROADCAST_CAPACITY: usize = 2048;
 
 type EventCallback = Arc<dyn Fn(AppEvent) + Send + Sync>;
+type AudioPacketCallback = Arc<dyn Fn(ReceivedAudioPacket) + Send + Sync>;
 
 /// Errors returned by [`NativeJamConnector`].
 #[derive(Debug)]
@@ -130,6 +131,7 @@ pub struct NativeJamConnector {
     audio: NativeAudioManager,
     audio_routing: Arc<Mutex<AudioRoutingState>>,
     audio_packet_subscribers: Arc<Mutex<Vec<mpsc::UnboundedSender<ReceivedAudioPacket>>>>,
+    audio_packet_callback: Arc<Mutex<Option<AudioPacketCallback>>>,
     signaling: ServerlessQrSignaling,
     handle: Handle,
     cmd_tx: mpsc::UnboundedSender<DriverCommand>,
@@ -234,6 +236,8 @@ impl NativeJamConnector {
         let audio_routing = Arc::new(Mutex::new(core.audio_routing()));
         let audio_packet_subscribers: Arc<Mutex<Vec<mpsc::UnboundedSender<ReceivedAudioPacket>>>> =
             Arc::new(Mutex::new(Vec::new()));
+        let audio_packet_callback: Arc<Mutex<Option<AudioPacketCallback>>> =
+            Arc::new(Mutex::new(None));
 
         let transport = NativeWebRtcTransport::with_handle(
             transport_config.clone(),
@@ -247,6 +251,7 @@ impl NativeJamConnector {
         let audio_cmd_tx = cmd_tx.clone();
         let audio_routing_cb = Arc::clone(&audio_routing);
         let audio_subs_cb = Arc::clone(&audio_packet_subscribers);
+        let audio_cb_slot = Arc::clone(&audio_packet_callback);
         let audio = NativeAudioManager::new(transport_config, handle.clone(), move |ev| match ev {
             NativeAudioEvent::IceCandidate {
                 peer_id,
@@ -269,6 +274,13 @@ impl NativeJamConnector {
                 }
             }
             NativeAudioEvent::PacketReceived(pkt) => {
+                let cb = audio_cb_slot
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                if let Some(callback) = cb {
+                    callback(pkt.clone());
+                }
                 let mut subs = audio_subs_cb.lock().unwrap_or_else(|e| e.into_inner());
                 subs.retain(|tx| tx.send(pkt.clone()).is_ok());
             }
@@ -314,6 +326,7 @@ impl NativeJamConnector {
             audio,
             audio_routing,
             audio_packet_subscribers,
+            audio_packet_callback,
             signaling: ServerlessQrSignaling,
             handle,
             cmd_tx,
@@ -334,6 +347,11 @@ impl NativeJamConnector {
     /// **Audio-thread safe:** zero heap allocations, zero mutex locks.
     pub fn now_us(&self) -> u64 {
         self.clock.now_us()
+    }
+
+    /// Return a copy of the shared [`MonotonicClock`] epoch used by this driver.
+    pub const fn clock(&self) -> MonotonicClock {
+        self.clock
     }
 
     /// Clone a lock-free, zero-allocation [`ClockReader`] handle for the audio thread.
@@ -651,6 +669,28 @@ impl NativeJamConnector {
             .unwrap_or_else(|e| e.into_inner())
             .push(tx);
         rx
+    }
+
+    /// Register (or replace) a synchronous callback invoked for every incoming remote
+    /// `jam-audio` Opus RTP packet.
+    ///
+    /// Useful for FFI bindings (`jamconnector-bindings-cabi`, `jamconnector-bindings-uniffi`).
+    pub fn set_audio_packet_callback<F>(&self, callback: F)
+    where
+        F: Fn(ReceivedAudioPacket) + Send + Sync + 'static,
+    {
+        *self
+            .audio_packet_callback
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(callback));
+    }
+
+    /// Remove any registered synchronous `jam-audio` packet callback.
+    pub fn clear_audio_packet_callback(&self) {
+        *self
+            .audio_packet_callback
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     /// Host-only: update the permissions bitmask for a specific Guest.

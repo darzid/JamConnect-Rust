@@ -437,6 +437,12 @@ FodyWeavers.xsd
 /release-artifacts/
 *.tgz
 
+# Android / UniFFI generated build outputs
+/clients/android-kotlin/.gradle/
+/clients/android-kotlin/**/build/
+**/jniLibs/**/*.so
+**/generated/uniffi/
+
 # Secrets, local env files, and signing keys (store as environment secrets, never in repo)
 .env
 .env.*
