@@ -442,6 +442,11 @@ FodyWeavers.xsd
 /clients/android-kotlin/**/build/
 **/jniLibs/**/*.so
 **/generated/uniffi/
+/clients/android-flutter/.dart_tool/
+/clients/android-flutter/build/
+/clients/android-flutter/android/build/
+/clients/android-flutter/android/.gradle/
+/clients/android-flutter/pubspec.lock
 
 # Secrets, local env files, and signing keys (store as environment secrets, never in repo)
 .env

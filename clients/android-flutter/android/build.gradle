@@ -1,0 +1,75 @@
+group 'com.jamconnect.flutter'
+version '0.1.0'
+
+buildscript {
+    ext.kotlin_version = '2.0.21'
+    repositories {
+        google()
+        mavenCentral()
+    }
+    dependencies {
+        classpath 'com.android.tools.build:gradle:8.5.2'
+        classpath "org.jetbrains.kotlin:kotlin-gradle-plugin:$kotlin_version"
+    }
+}
+
+apply plugin: 'com.android.library'
+apply plugin: 'kotlin-android'
+
+def generatedJniLibsDir = layout.buildDirectory.dir("generated/jniLibs")
+def generatedUniffiDir = layout.buildDirectory.dir("generated/uniffi")
+def skipRustBuild = (project.findProperty("skipRustBuild") ?: "false").toString().toBoolean()
+
+tasks.register('buildRustUniFFI', Exec) {
+    group = 'build'
+    description = 'Builds jamconnector-bindings-uniffi for Android ABIs and generates UniFFI Kotlin bindings.'
+    def scriptFile = file("${projectDir}/../../../scripts/build-android-uniffi.sh")
+    def jniOut = generatedJniLibsDir.get().asFile
+    def ktOut = generatedUniffiDir.get().asFile
+
+    onlyIf {
+        if (!skipRustBuild) {
+            return true
+        }
+        def expectedSo = new File(jniOut, "arm64-v8a/libjamconnector_bindings_uniffi.so")
+        def expectedKt = new File(ktOut, "com/jamconnect/uniffi/jamconnector_bindings_uniffi.kt")
+        return !(expectedSo.exists() && expectedKt.exists())
+    }
+
+    commandLine 'bash', scriptFile.absolutePath, jniOut.absolutePath, ktOut.absolutePath
+}
+
+android {
+    namespace 'com.jamconnect.flutter'
+    compileSdk 35
+
+    defaultConfig {
+        minSdk 24
+        consumerProguardFiles 'consumer-rules.pro'
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    kotlinOptions {
+        jvmTarget = '17'
+    }
+
+    sourceSets {
+        main {
+            java.srcDir generatedUniffiDir
+            jniLibs.srcDir generatedJniLibsDir
+        }
+    }
+}
+
+tasks.named('preBuild').configure {
+    dependsOn 'buildRustUniFFI'
+}
+
+dependencies {
+    implementation 'net.java.dev.jna:jna:5.15.0@aar'
+    implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0'
+}
