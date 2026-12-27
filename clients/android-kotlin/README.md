@@ -68,3 +68,8 @@ adb install -r oboe-testapp/build/outputs/apk/debug/oboe-testapp-debug.apk
 
 Omit `-PabiFilter=...` to package all three ABIs (`arm64-v8a`, `armeabi-v7a`, `x86_64`). Configure `sdk.dir` (and `cmake.dir` if using system CMake) in the gitignored `local.properties`.
 
+### Pre-built Preview APK (GitHub Actions)
+
+The **Android Oboe Preview APK** workflow (`.github/workflows/android-apk.yml`) builds the debug APK on `rust-android-dev` pushes (or via manual `workflow_dispatch` with `arm64-v8a` or `all` ABIs) and publishes it to the `android-oboe-preview` GitHub Pre-release as well as a workflow artifact.
+
+
