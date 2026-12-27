@@ -439,6 +439,8 @@ FodyWeavers.xsd
 
 # Android / UniFFI generated build outputs
 /clients/android-kotlin/.gradle/
+/clients/android-kotlin/.kotlin/
+/clients/android-kotlin/**/.cxx/
 /clients/android-kotlin/**/build/
 **/jniLibs/**/*.so
 **/generated/uniffi/
