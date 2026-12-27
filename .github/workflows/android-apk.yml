@@ -63,7 +63,7 @@ jobs:
           key: android-uniffi-${{ steps.abis.outputs.csv }}
 
       - name: Install cargo-ndk
-        uses: taiki-e/install-action@cargo-ndk
+        run: cargo install cargo-ndk
 
       - name: Setup Java 17
         uses: actions/setup-java@v4
