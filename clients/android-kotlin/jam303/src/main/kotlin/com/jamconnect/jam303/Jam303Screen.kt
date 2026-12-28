@@ -158,7 +158,11 @@ fun Jam303Screen(controller: Jam303Controller) {
                             .background(OledElevated)
                             .padding(8.dp),
                     ) {
-                        JamConnectPanel(controller = controller.jamController)
+                        JamConnectPanel(
+                            controller = controller.jamController,
+                            modifier = Modifier.fillMaxWidth(),
+                            scrollable = false,
+                        )
                     }
                     3 -> AudioTab(controller = controller, ui = ui)
                 }
