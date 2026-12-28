@@ -56,6 +56,8 @@ class JamSessionController(
     val clockHandle: JamClockHandle?
         get() = activeBridge?.clockHandle()
 
+    var onPatternReceived: ((UniffiAppEvent.PatternReceived) -> Unit)? = null
+
     fun clearError() {
         _state.update { it.copy(errorMessage = null) }
     }
@@ -293,6 +295,44 @@ class JamSessionController(
     fun pollMidiEvents(maxEvents: UInt = 64u): List<UniffiScheduledMidiEvent> =
         activeBridge?.pollMidiEvents(maxEvents) ?: emptyList()
 
+    fun sendMidiNote(
+        channel: UByte,
+        note: UByte,
+        velocity: UByte,
+        isOn: Boolean,
+        target: UniffiTargetPeer = UniffiTargetPeer.Broadcast,
+        scheduledBeat: Double? = null,
+    ) {
+        runSafely {
+            activeBridge?.sendMidiNote(target, channel, note, velocity, isOn, scheduledBeat)
+        }
+    }
+
+    fun sendMidiCc(
+        channel: UByte,
+        cc: UByte,
+        value: UShort,
+        is14bit: Boolean = false,
+        target: UniffiTargetPeer = UniffiTargetPeer.Broadcast,
+    ) {
+        runSafely {
+            activeBridge?.sendMidiCc(target, channel, cc, value, is14bit)
+        }
+    }
+
+    fun sendPattern(
+        payload: ByteArray,
+        schemaVersion: String = patternSchema ?: "",
+        appTypeOverride: String = appType,
+        target: UniffiTargetPeer = UniffiTargetPeer.Broadcast,
+        applyAtBeat: Double? = null,
+    ) {
+        if (schemaVersion.isEmpty()) return
+        runSafely {
+            activeBridge?.sendPattern(target, appTypeOverride, schemaVersion, payload, applyAtBeat)
+        }
+    }
+
     fun disconnect() {
         val bridge = activeBridge
         activeBridge = null
@@ -408,9 +448,9 @@ class JamSessionController(
             is UniffiAppEvent.ProtocolError -> _state.update {
                 it.copy(errorMessage = "${event.error.code}: ${event.error.detail}")
             }
+            is UniffiAppEvent.PatternReceived -> onPatternReceived?.invoke(event)
             is UniffiAppEvent.AudioSignalReceived,
             is UniffiAppEvent.MidiReceived,
-            is UniffiAppEvent.PatternReceived,
             -> Unit
         }
     }

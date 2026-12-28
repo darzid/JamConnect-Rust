@@ -17,3 +17,4 @@ dependencyResolutionManagement {
 rootProject.name = "jamconnect-android"
 include(":jamconnect")
 include(":oboe-testapp")
+include(":jam303")

@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
     inputs:
       abi_filter:
-        description: "Android ABIs to bundle in the debug APK"
+        description: "Android ABIs to bundle in the debug APKs"
         required: false
         default: "arm64-v8a"
         type: choice
@@ -31,7 +31,7 @@ env:
 
 jobs:
   build-apk:
-    name: Build & Publish Oboe Preview APK
+    name: Build & Publish Android Preview APKs
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -96,7 +96,7 @@ jobs:
           echo "NDK_VERSION=${NDK_VER}" >> "$GITHUB_ENV"
           echo "Using NDK ${NDK_VER} at ${SDK_ROOT}/ndk/${NDK_VER}"
 
-      - name: Run host C++ DSP unit tests
+      - name: Run host C++ DSP unit tests (oboe-testapp & jam303)
         run: |
           g++ -std=c++17 -O2 -Wall -Wextra -Werror \
             clients/android-kotlin/oboe-testapp/src/main/cpp/dsp_engine.cpp \
@@ -104,6 +104,13 @@ jobs:
             -o /tmp/dsp_engine_test -lm
           /tmp/dsp_engine_test
           rm -f /tmp/dsp_engine_test
+
+          g++ -std=c++17 -O2 -Wall -Wextra -Werror \
+            clients/android-kotlin/jam303/src/main/cpp/jam303_dsp.cpp \
+            clients/android-kotlin/jam303/src/test/cpp/jam303_dsp_test.cpp \
+            -o /tmp/jam303_dsp_test -lm
+          /tmp/jam303_dsp_test
+          rm -f /tmp/jam303_dsp_test
 
       - name: Build UniFFI native library and Kotlin bindings
         env:
@@ -113,33 +120,54 @@ jobs:
             clients/android-kotlin/jamconnect/build/generated/jniLibs \
             clients/android-kotlin/jamconnect/build/generated/uniffi
 
-      - name: Test and assemble Oboe test app debug APK
+      - name: Test and assemble Oboe test app & JAM303 debug APKs
         working-directory: clients/android-kotlin
         run: |
-          gradle :oboe-testapp:testDebugUnitTest :oboe-testapp:assembleDebug \
+          gradle \
+            :jamconnect:testDebugUnitTest \
+            :oboe-testapp:testDebugUnitTest \
+            :jam303:testDebugUnitTest \
+            :oboe-testapp:assembleDebug \
+            :jam303:assembleDebug \
             -PskipRustBuild=true \
             -PabiFilter="${{ steps.abis.outputs.csv }}" \
             -PndkVersion="${NDK_VERSION}" \
             --no-daemon
 
-      - name: Stage and verify debug APK
+      - name: Stage and verify debug APKs
         run: |
           mkdir -p dist
-          APK_NAME="jamconnect-oboe-testapp-${{ steps.abis.outputs.suffix }}-debug.apk"
-          cp clients/android-kotlin/oboe-testapp/build/outputs/apk/debug/oboe-testapp-debug.apk "dist/${APK_NAME}"
-          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME}}"
-          "${SDK_ROOT}/build-tools/35.0.0/apksigner" verify --verbose "dist/${APK_NAME}"
-          unzip -l "dist/${APK_NAME}" | grep -E "lib/.*\.so"
-          SHA256="$(sha256sum "dist/${APK_NAME}" | awk '{print $1}')"
-          SIZE="$(ls -lh "dist/${APK_NAME}" | awk '{print $5}')"
-          echo "APK_NAME=${APK_NAME}" >> "$GITHUB_ENV"
-          echo "APK_SHA256=${SHA256}" >> "$GITHUB_ENV"
-          echo "APK_SIZE=${SIZE}" >> "$GITHUB_ENV"
+          SUFFIX="${{ steps.abis.outputs.suffix }}"
+          TEST_APK="jamconnect-oboe-testapp-${SUFFIX}-debug.apk"
+          JAM303_APK="jamconnect-jam303-${SUFFIX}-debug.apk"
 
-      - name: Upload APK workflow artifact
+          cp clients/android-kotlin/oboe-testapp/build/outputs/apk/debug/oboe-testapp-debug.apk "dist/${TEST_APK}"
+          cp clients/android-kotlin/jam303/build/outputs/apk/debug/jam303-debug.apk "dist/${JAM303_APK}"
+
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME}}"
+          APKSIGNER="${SDK_ROOT}/build-tools/35.0.0/apksigner"
+
+          "${APKSIGNER}" verify --verbose "dist/${TEST_APK}"
+          unzip -l "dist/${TEST_APK}" | grep -E "lib/.*\.so"
+          "${APKSIGNER}" verify --verbose "dist/${JAM303_APK}"
+          unzip -l "dist/${JAM303_APK}" | grep -E "lib/.*\.so"
+
+          TEST_SHA="$(sha256sum "dist/${TEST_APK}" | awk '{print $1}')"
+          TEST_SIZE="$(ls -lh "dist/${TEST_APK}" | awk '{print $5}')"
+          J303_SHA="$(sha256sum "dist/${JAM303_APK}" | awk '{print $1}')"
+          J303_SIZE="$(ls -lh "dist/${JAM303_APK}" | awk '{print $5}')"
+
+          echo "TEST_APK=${TEST_APK}" >> "$GITHUB_ENV"
+          echo "TEST_SHA=${TEST_SHA}" >> "$GITHUB_ENV"
+          echo "TEST_SIZE=${TEST_SIZE}" >> "$GITHUB_ENV"
+          echo "JAM303_APK=${JAM303_APK}" >> "$GITHUB_ENV"
+          echo "JAM303_SHA=${J303_SHA}" >> "$GITHUB_ENV"
+          echo "JAM303_SIZE=${J303_SIZE}" >> "$GITHUB_ENV"
+
+      - name: Upload APK workflow artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: jamconnect-oboe-testapp-apk
+          name: jamconnect-android-preview-apks
           path: dist/*.apk
           retention-days: 30
 
@@ -149,36 +177,35 @@ jobs:
         run: |
           SHORT_SHA="${GITHUB_SHA:0:7}"
           NOTES=$(cat <<EOF
-          Installable debug APK of the **JamConnect Google Oboe Android Test App** (\`clients/android-kotlin/oboe-testapp/\`), built from \`${GITHUB_REF_NAME}\` @ \`${SHORT_SHA}\`.
+          Installable debug APKs of the **JamConnect Android Oboe Apps** (\`clients/android-kotlin/\`), built from \`${GITHUB_REF_NAME}\` @ \`${SHORT_SHA}\`.
 
-          ### Artifact Details
-          - **File:** \`${APK_NAME}\` (${APK_SIZE}, APK Signature Scheme v2)
-          - **ABIs:** \`${{ steps.abis.outputs.csv }}\`
-          - **Min Android version:** Android 7.0 (API 24+)
-          - **SHA-256:** \`${APK_SHA256}\`
+          ### Artifacts (ABIs: \`${{ steps.abis.outputs.csv }}\`, Android 7.0+ / API 24+, v2-signed)
+          - **JAM303 Acid Synth:** \`${JAM303_APK}\` (${JAM303_SIZE}) — SHA-256: \`${JAM303_SHA}\`
+          - **Oboe Test App:** \`${TEST_APK}\` (${TEST_SIZE}) — SHA-256: \`${TEST_SHA}\`
 
           ### Install
-          - **Direct on phone:** Download the APK below and tap it to install (enable *Install unknown apps* for your browser/file manager if prompted).
+          - **Direct on phone:** Download an APK below and tap it to install (enable *Install unknown apps* for your browser/file manager if prompted).
           - **Via ADB:**
             \`\`\`bash
-            adb install -r ${APK_NAME}
+            adb install -r ${JAM303_APK}
             \`\`\`
 
           > Note: Uses non-SemVer tag \`android-oboe-preview\` so the \`Latest\` release and \`scripts/release-version.mjs\` remain unaffected.
           EOF
           )
           if gh release view android-oboe-preview >/dev/null 2>&1; then
-            gh release upload android-oboe-preview "dist/${APK_NAME}" --clobber
+            gh release upload android-oboe-preview "dist/${JAM303_APK}" "dist/${TEST_APK}" --clobber
             gh release edit android-oboe-preview \
               --target "${GITHUB_SHA}" \
               --prerelease \
-              --title "Android Oboe Test App (Preview APK)" \
+              --title "Android Oboe Apps (Preview APKs)" \
               --notes "${NOTES}"
           else
             gh release create android-oboe-preview \
               --target "${GITHUB_SHA}" \
               --prerelease \
-              --title "Android Oboe Test App (Preview APK)" \
+              --title "Android Oboe Apps (Preview APKs)" \
               --notes "${NOTES}" \
-              "dist/${APK_NAME}"
+              "dist/${JAM303_APK}" \
+              "dist/${TEST_APK}"
           fi

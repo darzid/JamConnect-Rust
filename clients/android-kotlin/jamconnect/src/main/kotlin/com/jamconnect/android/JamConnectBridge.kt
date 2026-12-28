@@ -53,6 +53,31 @@ interface JamConnectBridge {
     fun clockHandle(): JamClockHandle?
     fun pollMidiEvents(maxEvents: UInt = 64u): List<UniffiScheduledMidiEvent>
 
+    fun sendMidiNote(
+        target: UniffiTargetPeer,
+        channel: UByte,
+        note: UByte,
+        velocity: UByte,
+        isOn: Boolean,
+        scheduledBeat: Double? = null,
+    ) {}
+
+    fun sendMidiCc(
+        target: UniffiTargetPeer,
+        channel: UByte,
+        cc: UByte,
+        value: UShort,
+        is14bit: Boolean = false,
+    ) {}
+
+    fun sendPattern(
+        target: UniffiTargetPeer,
+        appType: String,
+        schemaVersion: String,
+        payload: ByteArray,
+        applyAtBeat: Double? = null,
+    ) {}
+
     fun disconnect()
     suspend fun shutdown()
 }
@@ -131,6 +156,31 @@ class UniFFIJamConnectBridge(
     override fun clockHandle(): JamClockHandle = connector.clockHandle()
     override fun pollMidiEvents(maxEvents: UInt): List<UniffiScheduledMidiEvent> =
         connector.pollMidiEvents(maxEvents)
+
+    override fun sendMidiNote(
+        target: UniffiTargetPeer,
+        channel: UByte,
+        note: UByte,
+        velocity: UByte,
+        isOn: Boolean,
+        scheduledBeat: Double?,
+    ) = connector.sendMidiNote(target, channel, note, velocity, isOn, scheduledBeat)
+
+    override fun sendMidiCc(
+        target: UniffiTargetPeer,
+        channel: UByte,
+        cc: UByte,
+        value: UShort,
+        is14bit: Boolean,
+    ) = connector.sendMidiCc(target, channel, cc, value, is14bit)
+
+    override fun sendPattern(
+        target: UniffiTargetPeer,
+        appType: String,
+        schemaVersion: String,
+        payload: ByteArray,
+        applyAtBeat: Double?,
+    ) = connector.sendPattern(target, appType, schemaVersion, payload, applyAtBeat)
 
     override fun disconnect() = connector.disconnect()
 
