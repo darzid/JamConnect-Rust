@@ -197,6 +197,9 @@ main { margin-top: 0pt; }
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 12px;
 }
+.jc-input {
+  color: black;
+}
 .jc-textarea { min-height: 62px; resize: vertical; }
 .jc-btn {
   display: inline-flex;
