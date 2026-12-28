@@ -79,6 +79,7 @@ fun JamConnectBottomSheet(
 fun JamConnectPanel(
     controller: JamSessionController,
     modifier: Modifier = Modifier,
+    scrollable: Boolean = true,
 ) {
     val state by controller.state.collectAsState()
     val scope = rememberCoroutineScope()
@@ -89,8 +90,14 @@ fun JamConnectPanel(
     var displayNameDraft by remember(state.displayName) { mutableStateOf(state.displayName) }
     var sessionNameDraft by remember(state.sessionName) { mutableStateOf(state.sessionName) }
 
+    val columnModifier = if (scrollable) {
+        modifier.verticalScroll(rememberScrollState())
+    } else {
+        modifier
+    }
+
     Column(
-        modifier = modifier.verticalScroll(rememberScrollState()),
+        modifier = columnModifier,
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         // Header status row
