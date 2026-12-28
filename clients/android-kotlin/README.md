@@ -68,8 +68,28 @@ adb install -r oboe-testapp/build/outputs/apk/debug/oboe-testapp-debug.apk
 
 Omit `-PabiFilter=...` to package all three ABIs (`arm64-v8a`, `armeabi-v7a`, `x86_64`). Configure `sdk.dir` (and `cmake.dir` if using system CMake) in the gitignored `local.properties`.
 
-### Pre-built Preview APK (GitHub Actions)
+### Pre-built Preview APKs (GitHub Actions)
 
-The **Android Oboe Preview APK** workflow (`.github/workflows/android-apk.yml`) builds the debug APK on `rust-android-dev` pushes (or via manual `workflow_dispatch` with `arm64-v8a` or `all` ABIs) and publishes it to the `android-oboe-preview` GitHub Pre-release as well as a workflow artifact.
+The **Android Oboe Preview APK** workflow (`.github/workflows/android-apk.yml`) builds and verifies both debug APKs (`jamconnect-jam303-arm64-debug.apk` and `jamconnect-oboe-testapp-arm64-debug.apk`) on `rust-android-dev` pushes (or via manual `workflow_dispatch` with `arm64-v8a` or `all` ABIs) and publishes them to the `android-oboe-preview` GitHub Pre-release and as workflow artifacts.
+
+## Full Android JAM303 App (`:jam303`)
+
+Native **Google Oboe `1.10.0`** TB-303 acid synthesizer & 16-step sequencer with full parity to the web Jam303 app:
+- C++17 real-time DSP: PolyBLEP Saw/Square oscillator, detune, 80 ms slide portamento, 4-pole resonant ladder filter, Cutoff & Resonance LFOs (17 musical divisions), 1x/2x/4x oversampled distortion, tempo-synced stereo ping-pong delay, soft-knee compressor, master limiter, 0–50% swing, 128-sample oscilloscope.
+- Exact 35-byte `jam303.full.v1` binary codec & all 7 MIDI CCs (`94, 74, 71, 1, 80, 11, 77`).
+- 7 factory presets (`Phuture Acid`, `Higher State Drive`, `Da Funk Bounce`, `Hypnotic Squelch`, `Emotional Acid`, `Lows`, `Slider`) + custom `SharedPreferences` presets & JSON round-trip.
+- 4-tab brushed-silver/OLED Compose UI (`SOUND`, `SEQUENCER`, `JAM` with `JamConnectPanel`, `AUDIO` with Oboe telemetry + keep-screen-on).
+
+```bash
+# Host C++ DSP unit tests
+g++ -std=c++17 -O2 -Wall -Wextra -Werror \
+  jam303/src/main/cpp/jam303_dsp.cpp \
+  jam303/src/test/cpp/jam303_dsp_test.cpp \
+  -o /tmp/jam303_dsp_test -lm && /tmp/jam303_dsp_test
+
+# Targeted Kotlin unit tests & arm64-v8a debug APK
+gradle :jamconnect:testDebugUnitTest :jam303:testDebugUnitTest :jam303:assembleDebug \
+  -PskipRustBuild=true -PabiFilter=arm64-v8a
+```
 
 
