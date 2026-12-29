@@ -192,7 +192,12 @@ export class JamConnectController {
     this.state.errorText = null;
     const invite = await this.connector.createInvite();
     this.state.pendingInvite = invite;
-    this.state.statusText = `Invite ready for Guest #${invite.peerId}`;
+    const summarySuffix = invite.candidateSummary ? ` · ICE: ${invite.candidateSummary}` : '';
+    this.state.statusText = `Invite ready for Guest #${invite.peerId}${summarySuffix}`;
+    if (invite.candidateSummary === 'no ICE candidates') {
+      this.state.errorText =
+        'No ICE candidates gathered. Check browser WebRTC settings (e.g., Brave Shields / VPN) and create a fresh invite.';
+    }
     this.emit();
     return invite;
   }
@@ -216,7 +221,12 @@ export class JamConnectController {
     this.state.errorText = null;
     const answer = await this.connector.acceptInvite(invitePayload.trim());
     this.state.pendingAnswer = answer;
-    this.state.statusText = 'Show or send Answer QR to Host';
+    const summarySuffix = answer.candidateSummary ? ` · ICE: ${answer.candidateSummary}` : '';
+    this.state.statusText = `Show or send Answer QR to Host${summarySuffix}`;
+    if (answer.candidateSummary === 'no ICE candidates') {
+      this.state.errorText =
+        'No ICE candidates gathered. Check browser WebRTC settings (e.g., Brave Shields / VPN) and retry.';
+    }
     this.emit();
     return answer;
   }
@@ -441,7 +451,48 @@ export class JamConnectController {
       case 'protocolError':
         this.state.errorText = `${event.code}: ${event.detail}`;
         break;
+      case 'connectionStateChanged': {
+        const failed = event.iceState === 'failed' || event.connectionState === 'failed';
+        const connected =
+          event.iceState === 'connected' ||
+          event.iceState === 'completed' ||
+          event.connectionState === 'connected';
+        const checking =
+          event.iceState === 'checking' || event.connectionState === 'connecting';
+
+        if (failed) {
+          this.state.statusText =
+            this.state.role === 'host'
+              ? `Guest #${event.peerId} ICE connection failed`
+              : 'ICE connection failed';
+          this.state.errorText =
+            this.state.role === 'host'
+              ? `WebRTC ICE connection failed for Guest #${event.peerId}. Keep both browsers in the foreground (QR scan works best on mobile), disable Brave Shields / VPN if enabled, and create a fresh invite.`
+              : 'WebRTC ICE connection failed or timed out waiting for Host. Make sure Host applies your JA1 answer promptly while both browsers stay in the foreground, and check Shields / VPN / firewall settings.';
+        } else if (connected) {
+          if (this.state.errorText?.startsWith('WebRTC ICE connection')) {
+            this.state.errorText = null;
+          }
+          if (this.state.role === 'host' && !this.state.peers.some((p) => p.peerId === event.peerId)) {
+            this.state.statusText = `Guest #${event.peerId} ICE connected — finishing handshake...`;
+          } else if (this.state.role === 'guest' && !this.state.connected) {
+            this.state.statusText = 'ICE connected — finishing handshake with Host...';
+          }
+        } else if (checking) {
+          if (this.state.role === 'host' && !this.state.pendingInvite) {
+            this.state.statusText = `Connecting Guest #${event.peerId} (ICE checking)...`;
+          } else if (this.state.role === 'guest' && !this.state.connected && !this.state.pendingAnswer) {
+            this.state.statusText = 'Connecting to Host (ICE checking)...';
+          }
+        }
+        break;
+      }
       case 'peerJoined':
+        if (this.state.errorText?.startsWith('WebRTC ICE connection')) {
+          this.state.errorText = null;
+        }
+        this.state.statusText = `Hosting session (${event.peer.displayName} joined)`;
+        break;
       case 'audioSignalReceived':
       case 'midiReceived':
       case 'patternReceived':

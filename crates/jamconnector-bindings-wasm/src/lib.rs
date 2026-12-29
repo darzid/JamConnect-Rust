@@ -4,15 +4,16 @@
 
 use jamconnector_core::{
     AppEvent, AudioRoutingState, AudioSignal, AudioSignalKind, CcParameterSpec, ClockReader,
-    ClockReading, ClockSnapshot, CoreInput, CoreOutput, DisconnectReason, GuestConfig, GuestCore,
-    HOST_PEER_ID, HostConfig, HostCore, JamCore, LocalCommand, MidiCC, MidiNote, PatternChange,
-    PeerConfig, PeerId, PeerInfo, PeerProfileUpdate, Permissions, ProtocolError, QuantizeGrid,
-    ScheduledMidiEvent, ScheduledMidiPayload, ServerlessQrSignaling, SignalingProvider,
-    SyncQuality, TargetPeer, TransportState, WebRtcTransport, clock_channel,
+    ClockReading, ClockSnapshot, CompactSdpKind, CoreInput, CoreOutput, DisconnectReason,
+    GuestConfig, GuestCore, HOST_PEER_ID, HostConfig, HostCore, JamCore, LocalCommand, MidiCC,
+    MidiNote, PatternChange, PeerConfig, PeerId, PeerInfo, PeerProfileUpdate, Permissions,
+    ProtocolError, QuantizeGrid, ScheduledMidiEvent, ScheduledMidiPayload, ServerlessQrSignaling,
+    SignalingProvider, SyncQuality, TargetPeer, TransportState, WebRtcTransport, clock_channel,
+    encode_compact_sdp, sdp_to_compact,
 };
 use jamconnector_transport_wasm::{
     DEFAULT_ICE_GATHER_TIMEOUT_MS, WasmAudioEvent, WasmTransportConfig, WasmTransportEvent,
-    WasmWebRtcTransport, browser_now_us,
+    WasmWebRtcTransport, browser_now_us, default_ice_servers as transport_default_ice_servers,
 };
 use qrcode::{EcLevel, QrCode, render::svg};
 use serde::{Deserialize, Serialize};
@@ -207,6 +208,7 @@ pub struct JsInvitePayload {
     pub peer_id: PeerId,
     pub payload: String,
     pub qr_svg: String,
+    pub candidate_summary: String,
 }
 
 /// Returned by `acceptInvite()` on a Guest connector.
@@ -215,6 +217,7 @@ pub struct JsInvitePayload {
 pub struct JsAnswerPayload {
     pub payload: String,
     pub qr_svg: String,
+    pub candidate_summary: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -545,6 +548,11 @@ pub enum JsAppEvent {
         peer_id: PeerId,
         code: String,
         detail: String,
+    },
+    ConnectionStateChanged {
+        peer_id: PeerId,
+        ice_state: String,
+        connection_state: String,
     },
 }
 
@@ -910,6 +918,24 @@ impl WasmJamConnector {
                     WasmTransportEvent::PeerDisconnected { peer_id, now_us } => {
                         CoreInput::PeerDisconnected { peer_id, now_us }
                     }
+                    WasmTransportEvent::ConnectionStateChanged {
+                        peer_id,
+                        ice_state,
+                        connection_state,
+                    } => {
+                        let callback = strong.borrow().on_event.clone();
+                        if let Some(cb) = callback {
+                            let js_ev = JsAppEvent::ConnectionStateChanged {
+                                peer_id,
+                                ice_state,
+                                connection_state,
+                            };
+                            if let Ok(js_val) = serde_wasm_bindgen::to_value(&js_ev) {
+                                let _ = cb.call1(&JsValue::NULL, &js_val);
+                            }
+                        }
+                        return;
+                    }
                 };
                 drive_input(&strong, core_input);
             }
@@ -1015,19 +1041,17 @@ impl WasmJamConnector {
         self.inner.borrow().core.version().to_string()
     }
 
-    /// Host: create a WebRTC Offer, compress it to `JC1:...`, and return `{ peerId, payload, qrSvg }`.
+    /// Host: create a WebRTC Offer, compress it to `JC1:...`, and return `{ peerId, payload, qrSvg, candidateSummary }`.
     #[wasm_bindgen(js_name = createInvite)]
     pub async fn create_invite(&self) -> Result<JsValue, JsValue> {
-        let (mut transport, signaling) = {
-            let inner = self.inner.borrow();
-            (inner.transport.clone(), inner.signaling)
-        };
+        let mut transport = self.inner.borrow().transport.clone();
         let (peer_id, raw_sdp) = transport
             .create_offer()
             .await
             .map_err(|e| JsValue::from_str(&e.to_string()))?;
-        let payload = signaling
-            .encode_invite(&raw_sdp)
+        let compact = sdp_to_compact(&raw_sdp).map_err(|e| JsValue::from_str(&e.to_string()))?;
+        let candidate_summary = compact.candidate_summary();
+        let payload = encode_compact_sdp(&compact, CompactSdpKind::Offer)
             .map_err(|e| JsValue::from_str(&e.to_string()))?;
         let qr_svg = render_qr_svg_str(&payload).map_err(|e| JsValue::from_str(&e))?;
 
@@ -1035,11 +1059,12 @@ impl WasmJamConnector {
             peer_id,
             payload,
             qr_svg,
+            candidate_summary,
         })
         .map_err(|e| JsValue::from_str(&e.to_string()))
     }
 
-    /// Guest: accept a `JC1:...` invite, create a WebRTC Answer, and return `{ payload, qrSvg }` (`JA1:...`).
+    /// Guest: accept a `JC1:...` invite, create a WebRTC Answer, and return `{ payload, qrSvg, candidateSummary }` (`JA1:...`).
     #[wasm_bindgen(js_name = acceptInvite)]
     pub async fn accept_invite(&self, invite_payload: String) -> Result<JsValue, JsValue> {
         let (mut transport, signaling) = {
@@ -1053,13 +1078,18 @@ impl WasmJamConnector {
             .accept_offer(&remote_sdp)
             .await
             .map_err(|e| JsValue::from_str(&e.to_string()))?;
-        let payload = signaling
-            .encode_answer(&raw_answer)
+        let compact = sdp_to_compact(&raw_answer).map_err(|e| JsValue::from_str(&e.to_string()))?;
+        let candidate_summary = compact.candidate_summary();
+        let payload = encode_compact_sdp(&compact, CompactSdpKind::Answer)
             .map_err(|e| JsValue::from_str(&e.to_string()))?;
         let qr_svg = render_qr_svg_str(&payload).map_err(|e| JsValue::from_str(&e))?;
 
-        serde_wasm_bindgen::to_value(&JsAnswerPayload { payload, qr_svg })
-            .map_err(|e| JsValue::from_str(&e.to_string()))
+        serde_wasm_bindgen::to_value(&JsAnswerPayload {
+            payload,
+            qr_svg,
+            candidate_summary,
+        })
+        .map_err(|e| JsValue::from_str(&e.to_string()))
     }
 
     /// Host: apply a Guest's `JA1:...` Answer payload to complete the WebRTC handshake for `peerId`.
@@ -1423,7 +1453,7 @@ const fn default_guest_permissions_bits() -> u32 {
 }
 
 fn default_ice_servers() -> Vec<String> {
-    vec!["stun:stun.l.google.com:19302".to_string()]
+    transport_default_ice_servers()
 }
 
 const fn default_ice_timeout_ms() -> u32 {
@@ -2196,6 +2226,46 @@ a=candidate:1 1 udp 2122260223 192.168.1.99 61234 typ host\r\n";
             );
         }
 
+        let conn_state_ev = JsAppEvent::ConnectionStateChanged {
+            peer_id: 1,
+            ice_state: "checking".to_string(),
+            connection_state: "connecting".to_string(),
+        };
+        let conn_state_keys = collect_serialized_keys(&conn_state_ev);
+        for required in ["type", "peerId", "iceState", "connectionState"] {
+            assert!(
+                conn_state_keys.iter().any(|k| k == required),
+                "missing `{required}` in {conn_state_keys:?}"
+            );
+        }
+
+        let invite_payload = JsInvitePayload {
+            peer_id: 1,
+            payload: "JC1:TEST".to_string(),
+            qr_svg: "<svg/>".to_string(),
+            candidate_summary: "2 candidates (1 LAN host, 1 STUN)".to_string(),
+        };
+        let invite_keys = collect_serialized_keys(&invite_payload);
+        for required in ["peerId", "payload", "qrSvg", "candidateSummary"] {
+            assert!(
+                invite_keys.iter().any(|k| k == required),
+                "missing `{required}` in {invite_keys:?}"
+            );
+        }
+
+        let answer_payload = JsAnswerPayload {
+            payload: "JA1:TEST".to_string(),
+            qr_svg: "<svg/>".to_string(),
+            candidate_summary: "1 candidate (1 LAN host)".to_string(),
+        };
+        let answer_keys = collect_serialized_keys(&answer_payload);
+        for required in ["payload", "qrSvg", "candidateSummary"] {
+            assert!(
+                answer_keys.iter().any(|k| k == required),
+                "missing `{required}` in {answer_keys:?}"
+            );
+        }
+
         let all_keys = [
             welcome_keys,
             peer_left_keys,
@@ -2209,12 +2279,29 @@ a=candidate:1 1 udp 2122260223 192.168.1.99 61234 typ host\r\n";
             param_revoke_keys,
             pattern_keys,
             err_keys,
+            conn_state_keys,
+            invite_keys,
+            answer_keys,
         ]
         .concat();
         assert!(
             all_keys.iter().all(|k| !k.contains('_')),
             "found non-camelCase serialized key containing `_`: {all_keys:?}"
         );
+    }
+
+    #[test]
+    fn default_wasm_ice_config_uses_redundant_stun_servers_and_3000ms_timeout() {
+        let servers = default_ice_servers();
+        assert_eq!(
+            servers,
+            vec![
+                "stun:stun.l.google.com:19302",
+                "stun:stun1.l.google.com:19302",
+                "stun:stun2.l.google.com:19302",
+            ]
+        );
+        assert_eq!(default_ice_timeout_ms(), 3_000);
     }
 
     #[test]

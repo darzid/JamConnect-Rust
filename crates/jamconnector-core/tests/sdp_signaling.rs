@@ -69,11 +69,13 @@ fn chrome_offer_sdp_filters_prioritizes_compresses_and_reconstructs_idempotently
     assert_eq!(compact.fingerprint[0], 0xAA);
     assert_eq!(compact.fingerprint[31], 0x01);
 
-    // Filtered & prioritized to at most 4 UDP candidates:
+    // Filtered & prioritized to at most 6 UDP candidates:
     // 1. Private IPv4 host (deduplicated keeping higher priority 2122260223)
     // 2. mDNS UUID host
     // 3. IPv4 srflx
-    // 4. IPv6 host (displacing relay and loopback)
+    // 4. IPv6 host
+    // 5. IPv4 relay
+    // 6. IPv4 loopback fallback
     assert_eq!(compact.candidates.len(), MAX_COMPACT_CANDIDATES);
     assert_eq!(
         compact.candidates[0],
@@ -96,6 +98,16 @@ fn chrome_offer_sdp_filters_prioritizes_compresses_and_reconstructs_idempotently
     assert_eq!(compact.candidates[2].cand_type, 1); // srflx
     assert_eq!(compact.candidates[3].address.to_sdp_host(), "2001:db8::42");
     assert_eq!(compact.candidates[3].cand_type, 0);
+    assert_eq!(
+        compact.candidates[4].address,
+        CompactAddress::V4([198, 51, 100, 5])
+    );
+    assert_eq!(compact.candidates[4].cand_type, 2); // relay
+    assert_eq!(
+        compact.candidates[5].address,
+        CompactAddress::V4([127, 0, 0, 1])
+    );
+    assert_eq!(compact.candidates[5].cand_type, 0);
 
     // Encode to QR string and verify Base45 + QR size budget (< 600 chars)
     let qr = encode_compact_sdp(&compact, CompactSdpKind::Offer).expect("encode QR");
@@ -345,4 +357,160 @@ a=setup:passive\r\n";
     assert_eq!(kind, CompactSdpKind::Answer);
     assert!(sdp.contains("a=setup:passive\r\n"));
     assert!(sdp.contains("a=end-of-candidates\r\n"));
+}
+
+#[test]
+fn multi_nic_host_candidates_preserve_diverse_srflx_ipv6_and_relay_routes() {
+    // 6 LAN/mDNS host interfaces + srflx + global IPv6 + relay.
+    // Diversity reservation must prevent the host NICs from crowding out srflx, global IPv6, or relay.
+    let sdp = "\
+v=0\r\n\
+m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n\
+a=ice-ufrag:host6\r\n\
+a=ice-pwd:passwordOfAtLeast22Chars\r\n\
+a=fingerprint:sha-256 AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:10:20:30:40:50:60:70:80:90:A0:B0:C0:D0:E0:F0:01\r\n\
+a=setup:actpass\r\n\
+a=candidate:1 1 udp 2122260223 192.168.68.101 50001 typ host\r\n\
+a=candidate:2 1 udp 2122260222 172.17.0.1 50002 typ host\r\n\
+a=candidate:3 1 udp 2122260221 172.18.0.1 50003 typ host\r\n\
+a=candidate:4 1 udp 2122260220 10.0.0.10 50004 typ host\r\n\
+a=candidate:5 1 udp 2122260219 10.8.0.2 50005 typ host\r\n\
+a=candidate:6 1 udp 2113937151 550e8400-e29b-41d4-a716-446655440000.local 50006 typ host\r\n\
+a=candidate:7 1 udp 1686052607 77.251.148.233 50007 typ srflx raddr 192.168.68.101 rport 50001\r\n\
+a=candidate:8 1 udp 2122063615 2a02:a420:10::42 50008 typ host\r\n\
+a=candidate:9 1 udp 41885439 198.51.100.9 50009 typ relay raddr 77.251.148.233 rport 50007\r\n";
+
+    let compact = sdp_to_compact(sdp).expect("parse multi-NIC SDP");
+    assert_eq!(compact.candidates.len(), MAX_COMPACT_CANDIDATES);
+
+    // Must retain the top LAN host AND one srflx, one global IPv6 host, and one relay.
+    assert!(
+        compact
+            .candidates
+            .iter()
+            .any(|c| c.address == CompactAddress::V4([192, 168, 68, 101]) && c.cand_type == 0)
+    );
+    assert!(
+        compact
+            .candidates
+            .iter()
+            .any(|c| c.address == CompactAddress::V4([77, 251, 148, 233]) && c.cand_type == 1)
+    );
+    assert!(
+        compact
+            .candidates
+            .iter()
+            .any(|c| c.address.to_sdp_host() == "2a02:a420:10::42" && c.cand_type == 0)
+    );
+    assert!(
+        compact
+            .candidates
+            .iter()
+            .any(|c| c.address == CompactAddress::V4([198, 51, 100, 9]) && c.cand_type == 2)
+    );
+
+    // Rebuilding and re-parsing must remain strictly idempotent.
+    let rebuilt = compact_to_sdp(&compact).expect("rebuild SDP");
+    let reparsed = sdp_to_compact(&rebuilt).expect("reparse rebuilt SDP");
+    assert_eq!(reparsed, compact);
+}
+
+#[test]
+fn rfc4193_undefined_fc00_is_filtered_and_local_fd00_is_demoted_below_relay() {
+    // Mirrors real Android Wi-Fi/tethering SDPs containing fc00::/8 virtual addresses alongside
+    // LAN IPv4, global IPv6, relay, fd00::/8 ULA, and loopback.
+    let sdp = "\
+v=0\r\n\
+m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n\
+a=ice-ufrag:andr\r\n\
+a=ice-pwd:passwordOfAtLeast22Chars\r\n\
+a=fingerprint:sha-256 AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:10:20:30:40:50:60:70:80:90:A0:B0:C0:D0:E0:F0:01\r\n\
+a=setup:active\r\n\
+a=candidate:1 1 udp 2122260223 192.168.68.120 40001 typ host\r\n\
+a=candidate:2 1 udp 2122194687 fc00:a51a:40e:a301::1 40002 typ host\r\n\
+a=candidate:3 1 udp 2122129151 fc00:a51a:40e:a301::12 40003 typ host\r\n\
+a=candidate:4 1 udp 2122063615 fd12:3456:789a::1 40004 typ host\r\n\
+a=candidate:5 1 udp 2121998079 2a02:498:1::99 40005 typ host\r\n\
+a=candidate:6 1 udp 41885439 198.51.100.8 40006 typ relay raddr 203.0.113.5 rport 40001\r\n\
+a=candidate:7 1 udp 1677729535 127.0.0.1 40007 typ host\r\n";
+
+    let compact = sdp_to_compact(sdp).expect("parse Android SDP");
+
+    // Both fc00::/8 addresses must be dropped completely.
+    assert!(
+        compact
+            .candidates
+            .iter()
+            .all(|c| !c.address.to_sdp_host().starts_with("fc00:"))
+    );
+    assert_eq!(compact.candidates.len(), 5);
+
+    // Ordering: IPv4 LAN host -> global IPv6 host -> relay -> fd00::/8 ULA -> loopback.
+    assert_eq!(
+        compact.candidates[0].address,
+        CompactAddress::V4([192, 168, 68, 120])
+    );
+    assert_eq!(
+        compact.candidates[1].address.to_sdp_host(),
+        "2a02:498:1::99"
+    );
+    assert_eq!(compact.candidates[2].cand_type, 2); // relay
+    assert_eq!(
+        compact.candidates[3].address.to_sdp_host(),
+        "fd12:3456:789a::1"
+    );
+    assert_eq!(
+        compact.candidates[4].address,
+        CompactAddress::V4([127, 0, 0, 1])
+    );
+}
+
+#[test]
+fn candidate_summary_formats_empty_and_mixed_candidates() {
+    let empty = CompactSdp {
+        ufrag: "ufrg".to_string(),
+        pwd: "passwordOfAtLeast22Chars".to_string(),
+        fingerprint: [0x22; 32],
+        setup: 0,
+        candidates: vec![],
+    };
+    assert_eq!(empty.candidate_summary(), "no ICE candidates");
+
+    let mixed = sdp_to_compact(SAMPLE_CHROME_OFFER_SDP).expect("parse Chrome offer");
+    assert_eq!(
+        mixed.candidate_summary(),
+        "2 LAN host, 1 mDNS host, 1 srflx, 1 IPv6, 1 relay"
+    );
+}
+
+#[test]
+fn six_worst_case_ipv6_and_mdns_candidates_fit_within_qr_budget() {
+    // 6 full-entropy 16-byte addresses (IPv6 / mDNS UUIDs) with max-length ICE credentials.
+    let sdp = "\
+v=0\r\n\
+m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n\
+a=ice-ufrag:1234567890abcdef\r\n\
+a=ice-pwd:ABCDEFGHIJKLMNOPQRSTUVWXYZ012345\r\n\
+a=fingerprint:sha-256 1F:2E:3D:4C:5B:6A:79:88:97:A6:B5:C4:D3:E2:F1:0A:1B:2C:3D:4E:5F:60:71:82:93:A4:B5:C6:D7:E8:F9:01\r\n\
+a=setup:actpass\r\n\
+a=candidate:1 1 udp 2113937151 550e8400-e29b-41d4-a716-446655440000.local 51234 typ host\r\n\
+a=candidate:2 1 udp 2113937150 6ba7b810-9dad-11d1-80b4-00c04fd430c8.local 51235 typ host\r\n\
+a=candidate:3 1 udp 2122063615 2a02:a420:8f1c:3b9d:1a2b:3c4d:5e6f:7890 51236 typ host\r\n\
+a=candidate:4 1 udp 2122063614 2001:4860:4860:1234:5678:9abc:def0:8888 51237 typ host\r\n\
+a=candidate:5 1 udp 1686052607 2606:4700:4700:abcd:ef01:2345:6789:1111 51238 typ srflx raddr :: rport 0\r\n\
+a=candidate:6 1 udp 41885439 2a00:1450:4001:829:dead:beef:cafe:200e 51239 typ relay raddr :: rport 0\r\n";
+
+    let compact = sdp_to_compact(sdp).expect("parse 6 worst-case candidates");
+    assert_eq!(compact.candidates.len(), MAX_COMPACT_CANDIDATES);
+
+    let qr = encode_compact_sdp(&compact, CompactSdpKind::Offer).expect("encode QR");
+    assert!(
+        qr.len() < MAX_QR_PAYLOAD_CHARS,
+        "worst-case 6-candidate QR exceeded {MAX_QR_PAYLOAD_CHARS} chars: {} chars",
+        qr.len()
+    );
+
+    let (kind, decoded) = decode_compact_sdp(&qr).expect("decode QR");
+    assert_eq!(kind, CompactSdpKind::Offer);
+    assert_eq!(decoded, compact);
 }

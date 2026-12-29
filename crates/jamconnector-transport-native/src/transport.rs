@@ -4,7 +4,7 @@
 //! * `jam-realtime`: `ordered: false`, `maxRetransmits: 0` (clock pings/pongs, MIDI)
 //! * `jam-reliable`: `ordered: true`, reliable (handshake, transport, patterns, permissions, roster)
 //!
-//! ICE gathering waits for completion up to [`DEFAULT_ICE_GATHER_TIMEOUT_MS`] (1,500 ms) so
+//! ICE gathering waits for completion up to [`DEFAULT_ICE_GATHER_TIMEOUT_MS`] (3,000 ms) so
 //! serverless QR Offers and Answers (`JC1:`/`JA1:`) contain gathered candidates without stalling.
 
 use bytes::Bytes;
@@ -34,8 +34,8 @@ use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
 pub const REALTIME_CHANNEL_LABEL: &str = "jam-realtime";
 /// DataChannel label for ordered, reliable session and transport packets.
 pub const RELIABLE_CHANNEL_LABEL: &str = "jam-reliable";
-/// Default ICE gathering timeout before returning the local SDP (1,500 ms per Section 3).
-pub const DEFAULT_ICE_GATHER_TIMEOUT_MS: u32 = 1_500;
+/// Default ICE gathering timeout before returning the local SDP (3,000 ms; resolves early on complete).
+pub const DEFAULT_ICE_GATHER_TIMEOUT_MS: u32 = 3_000;
 
 /// Maximum number of packets buffered on one DataChannel while waiting for the sibling
 /// DataChannel to finish opening.
@@ -108,7 +108,11 @@ pub struct NativeTransportConfig {
 impl Default for NativeTransportConfig {
     fn default() -> Self {
         Self {
-            ice_servers: vec!["stun:stun.l.google.com:19302".to_string()],
+            ice_servers: vec![
+                "stun:stun.l.google.com:19302".to_string(),
+                "stun:stun1.l.google.com:19302".to_string(),
+                "stun:stun2.l.google.com:19302".to_string(),
+            ],
             ice_gather_timeout_ms: DEFAULT_ICE_GATHER_TIMEOUT_MS,
         }
     }
@@ -849,10 +853,10 @@ mod tests {
     };
 
     #[test]
-    fn default_config_uses_spec_1500ms_ice_timeout() {
+    fn default_config_uses_3000ms_ice_timeout_and_redundant_stun_servers() {
         let cfg = NativeTransportConfig::default();
-        assert_eq!(cfg.ice_gather_timeout_ms, 1_500);
-        assert!(!cfg.ice_servers.is_empty());
+        assert_eq!(cfg.ice_gather_timeout_ms, 3_000);
+        assert_eq!(cfg.ice_servers.len(), 3);
     }
 
     #[test]

@@ -1689,6 +1689,17 @@ function handleAppEvent(event) {
       appendLog(`Sync locked: RTT ${rttMs} ms, offset ${offsetMs} ms`);
       break;
     }
+    case 'connectionStateChanged': {
+      const summary = `Peer #${event.peerId} WebRTC state: ice=${event.iceState}, conn=${event.connectionState}`;
+      if (event.iceState === 'failed' || event.connectionState === 'failed') {
+        showError(
+          `WebRTC ICE connection failed (${summary}). Keep both browsers in the foreground, check Shields/VPN/firewall, and retry with a fresh invite.`,
+        );
+      } else {
+        appendLog(summary, event.iceState === 'connected' || event.iceState === 'completed' ? 'highlight' : '');
+      }
+      break;
+    }
     case 'midiReceived': {
       const ev = event.event;
       if (ev.kind === 'note' && ev.isOn) {
@@ -2122,14 +2133,15 @@ $('create-invite-btn').addEventListener('click', async () => {
   if (!connector || role !== 'host') return;
   showError('');
   try {
-    appendLog('Gathering ICE candidates (up to 1500 ms)...');
+    appendLog('Gathering ICE candidates (up to 3000 ms)...');
     const invite = await connector.createInvite();
     pendingInvitePeerId = invite.peerId;
     $('host-invite-out').value = invite.payload;
     mountQrSvg($('host-qr-box'), invite.qrSvg);
     $('host-qr-wrap').hidden = false;
+    const candInfo = invite.candidateSummary ? `, ICE: ${invite.candidateSummary}` : '';
     appendLog(
-      `Invite ready for Guest #${invite.peerId} (${invite.payload.length} chars)`,
+      `Invite ready for Guest #${invite.peerId} (${invite.payload.length} chars${candInfo})`,
       'highlight',
     );
   } catch (err) {
@@ -2177,12 +2189,16 @@ $('accept-invite-btn').addEventListener('click', async () => {
   if (!invite) return;
   showError('');
   try {
-    appendLog('Accepting Host invite & gathering ICE candidates...');
+    appendLog('Accepting Host invite & gathering ICE candidates (up to 3000 ms)...');
     const answer = await connector.acceptInvite(invite);
     $('guest-answer-out').value = answer.payload;
     mountQrSvg($('guest-qr-box'), answer.qrSvg);
     $('guest-qr-wrap').hidden = false;
-    appendLog(`Answer ready (${answer.payload.length} chars) — share JA1: with Host`, 'highlight');
+    const candInfo = answer.candidateSummary ? `, ICE: ${answer.candidateSummary}` : '';
+    appendLog(
+      `Answer ready (${answer.payload.length} chars${candInfo}) — share JA1: with Host`,
+      'highlight',
+    );
   } catch (err) {
     showError(String(err));
   }

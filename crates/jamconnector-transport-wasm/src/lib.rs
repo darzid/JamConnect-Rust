@@ -4,8 +4,9 @@
 //! * `jam-realtime`: `ordered: false`, `maxRetransmits: 0` (clock pings/pongs, MIDI)
 //! * `jam-reliable`: `ordered: true`, reliable (handshake, transport, patterns, permissions, roster)
 //!
-//! ICE gathering waits for completion up to [`DEFAULT_ICE_GATHER_TIMEOUT_MS`] (1,500 ms) so
-//! serverless QR Offers and Answers contain gathered candidates without stalling.
+//! ICE gathering waits for completion up to [`DEFAULT_ICE_GATHER_TIMEOUT_MS`] (3,000 ms) so
+//! serverless QR Offers and Answers contain gathered candidates (including STUN `srflx` on
+//! mobile/Android networks) without stalling.
 
 use jamconnector_core::{
     ChannelKind, HOST_PEER_ID, PeerId, WebRtcTransport, prefer_musical_opus_sdp,
@@ -22,16 +23,31 @@ use wasm_bindgen_futures::JsFuture;
 use web_sys::{
     MediaStream, MediaStreamTrack, MessageEvent, RtcConfiguration, RtcDataChannel,
     RtcDataChannelEvent, RtcDataChannelInit, RtcDataChannelState, RtcDataChannelType,
-    RtcIceCandidateInit, RtcIceGatheringState, RtcPeerConnection, RtcPeerConnectionIceEvent,
-    RtcSdpType, RtcSessionDescriptionInit, RtcTrackEvent,
+    RtcIceCandidateInit, RtcIceConnectionState, RtcIceGatheringState, RtcPeerConnection,
+    RtcPeerConnectionIceEvent, RtcPeerConnectionState, RtcSdpType, RtcSessionDescriptionInit,
+    RtcTrackEvent,
 };
 
 /// DataChannel label for unordered, zero-retransmit real-time packets.
 pub const REALTIME_CHANNEL_LABEL: &str = "jam-realtime";
 /// DataChannel label for ordered, reliable session and transport packets.
 pub const RELIABLE_CHANNEL_LABEL: &str = "jam-reliable";
-/// Default ICE gathering timeout before returning the local SDP (1,500 ms per Section 3).
-pub const DEFAULT_ICE_GATHER_TIMEOUT_MS: u32 = 1_500;
+/// Default ICE gathering timeout before returning the local SDP (3,000 ms; resolves early on `Complete`).
+pub const DEFAULT_ICE_GATHER_TIMEOUT_MS: u32 = 3_000;
+/// Default public STUN servers used when callers do not pass custom `iceServers`.
+pub const DEFAULT_STUN_SERVERS: &[&str] = &[
+    "stun:stun.l.google.com:19302",
+    "stun:stun1.l.google.com:19302",
+    "stun:stun2.l.google.com:19302",
+];
+
+/// Return the default STUN server list as owned `String`s.
+pub fn default_ice_servers() -> Vec<String> {
+    DEFAULT_STUN_SERVERS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect()
+}
 
 /// Configuration for [`WasmWebRtcTransport`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,7 +61,7 @@ pub struct WasmTransportConfig {
 impl Default for WasmTransportConfig {
     fn default() -> Self {
         Self {
-            ice_servers: vec!["stun:stun.l.google.com:19302".to_string()],
+            ice_servers: default_ice_servers(),
             ice_gather_timeout_ms: DEFAULT_ICE_GATHER_TIMEOUT_MS,
         }
     }
@@ -65,6 +81,12 @@ pub enum WasmTransportEvent {
     },
     /// Peer connection or DataChannel closed.
     PeerDisconnected { peer_id: PeerId, now_us: u64 },
+    /// Underlying `RTCPeerConnection` ICE or connection state changed (diagnostics / failure surfacing).
+    ConnectionStateChanged {
+        peer_id: PeerId,
+        ice_state: String,
+        connection_state: String,
+    },
 }
 
 /// Asynchronous browser `jam-audio` events forwarded to `WasmJamConnector`.
@@ -216,7 +238,12 @@ struct PeerHandle {
     reliable: Option<ChannelHandles>,
     readiness: Rc<RefCell<DualChannelReadiness>>,
     _on_data_channel: Option<Closure<dyn FnMut(RtcDataChannelEvent)>>,
+    _on_ice_connection_state_change: Option<StateChangeClosure>,
+    _on_connection_state_change: Option<StateChangeClosure>,
 }
+
+type StateChangeClosure = Closure<dyn FnMut()>;
+type ConnectionStateClosures = (StateChangeClosure, StateChangeClosure);
 
 impl PeerHandle {
     fn close_and_detach(&mut self) {
@@ -236,8 +263,12 @@ impl PeerHandle {
         self.pc.set_ondatachannel(None);
         self.pc.set_onicecandidate(None);
         self.pc.set_onicegatheringstatechange(None);
+        self.pc.set_oniceconnectionstatechange(None);
+        self.pc.set_onconnectionstatechange(None);
         self.pc.close();
         self._on_data_channel = None;
+        self._on_ice_connection_state_change = None;
+        self._on_connection_state_change = None;
     }
 }
 
@@ -401,6 +432,79 @@ impl WasmWebRtcTransport {
             already_open,
         )
     }
+
+    fn attach_connection_state_listeners(
+        pc: &RtcPeerConnection,
+        peer_id: PeerId,
+        on_event: EventHandler,
+    ) -> ConnectionStateClosures {
+        let last_state: Rc<RefCell<Option<(&'static str, &'static str)>>> =
+            Rc::new(RefCell::new(None));
+
+        fn emit_if_changed(
+            peer_id: PeerId,
+            pc: &RtcPeerConnection,
+            last: &Rc<RefCell<Option<(&'static str, &'static str)>>>,
+            cb: &EventHandler,
+        ) {
+            let ice = ice_connection_state_str(pc.ice_connection_state());
+            let conn = peer_connection_state_str(pc.connection_state());
+            let mut prev = last.borrow_mut();
+            if *prev == Some((ice, conn)) {
+                return;
+            }
+            *prev = Some((ice, conn));
+            drop(prev);
+            cb(WasmTransportEvent::ConnectionStateChanged {
+                peer_id,
+                ice_state: ice.to_string(),
+                connection_state: conn.to_string(),
+            });
+        }
+
+        let pc_ice = pc.clone();
+        let last_ice = Rc::clone(&last_state);
+        let cb_ice = Rc::clone(&on_event);
+        let on_ice_state = Closure::<dyn FnMut()>::new(move || {
+            emit_if_changed(peer_id, &pc_ice, &last_ice, &cb_ice);
+        });
+        pc.set_oniceconnectionstatechange(Some(on_ice_state.as_ref().unchecked_ref()));
+
+        let pc_conn = pc.clone();
+        let last_conn = Rc::clone(&last_state);
+        let cb_conn = Rc::clone(&on_event);
+        let on_conn_state = Closure::<dyn FnMut()>::new(move || {
+            emit_if_changed(peer_id, &pc_conn, &last_conn, &cb_conn);
+        });
+        pc.set_onconnectionstatechange(Some(on_conn_state.as_ref().unchecked_ref()));
+
+        (on_ice_state, on_conn_state)
+    }
+}
+
+fn ice_connection_state_str(state: RtcIceConnectionState) -> &'static str {
+    match state {
+        RtcIceConnectionState::New => "new",
+        RtcIceConnectionState::Checking => "checking",
+        RtcIceConnectionState::Connected => "connected",
+        RtcIceConnectionState::Completed => "completed",
+        RtcIceConnectionState::Failed => "failed",
+        RtcIceConnectionState::Disconnected => "disconnected",
+        RtcIceConnectionState::Closed => "closed",
+        _ => "unknown",
+    }
+}
+
+fn peer_connection_state_str(state: RtcPeerConnectionState) -> &'static str {
+    match state {
+        RtcPeerConnectionState::New => "new",
+        RtcPeerConnectionState::Connecting => "connecting",
+        RtcPeerConnectionState::Connected => "connected",
+        RtcPeerConnectionState::Disconnected => "disconnected",
+        RtcPeerConnectionState::Failed => "failed",
+        RtcPeerConnectionState::Closed => "closed",
+        _ => "unknown",
+    }
 }
 
 impl WebRtcTransport for WasmWebRtcTransport {
@@ -412,6 +516,8 @@ impl WebRtcTransport for WasmWebRtcTransport {
 
         let pc = self.build_peer_connection()?;
         let readiness = Rc::new(RefCell::new(DualChannelReadiness::default()));
+        let (on_ice_state, on_conn_state) =
+            Self::attach_connection_state_listeners(&pc, peer_id, Rc::clone(&self.on_event));
 
         // Create `jam-realtime`: ordered = false, maxRetransmits = 0
         let rt_init = RtcDataChannelInit::new();
@@ -467,6 +573,8 @@ impl WebRtcTransport for WasmWebRtcTransport {
                 reliable: Some(reliable),
                 readiness,
                 _on_data_channel: None,
+                _on_ice_connection_state_change: Some(on_ice_state),
+                _on_connection_state_change: Some(on_conn_state),
             },
         );
 
@@ -498,6 +606,8 @@ impl WebRtcTransport for WasmWebRtcTransport {
 
         let pc = self.build_peer_connection()?;
         let readiness = Rc::new(RefCell::new(DualChannelReadiness::default()));
+        let (on_ice_state, on_conn_state) =
+            Self::attach_connection_state_listeners(&pc, peer_id, Rc::clone(&self.on_event));
 
         let peers_ref = Rc::clone(&self.peers);
         let readiness_ref = Rc::clone(&readiness);
@@ -555,6 +665,8 @@ impl WebRtcTransport for WasmWebRtcTransport {
                 reliable: None,
                 readiness,
                 _on_data_channel: Some(on_dc),
+                _on_ice_connection_state_change: Some(on_ice_state),
+                _on_connection_state_change: Some(on_conn_state),
             },
         );
 
@@ -1046,8 +1158,9 @@ async fn apply_audio_ice(
     Ok(())
 }
 
-/// Wait until ICE gathering reaches `Complete`, receives a `null` end-of-candidates event,
-/// or hits `timeout_ms` (default 1,500 ms).
+/// Wait until ICE gathering reaches `Complete`, receives a `null` or empty end-of-candidates
+/// event (including Firefox's empty `candidate: ""` sentinel), or hits `timeout_ms`
+/// (default 3,000 ms).
 async fn wait_for_ice_gathering(
     pc: &RtcPeerConnection,
     timeout_ms: u32,
@@ -1055,6 +1168,9 @@ async fn wait_for_ice_gathering(
     if pc.ice_gathering_state() == RtcIceGatheringState::Complete {
         return Ok(());
     }
+
+    let timeout_handle: Rc<Cell<Option<i32>>> = Rc::new(Cell::new(None));
+    let timeout_handle_clear = Rc::clone(&timeout_handle);
 
     let pc_clone = pc.clone();
     let promise = Promise::new(&mut |resolve, _reject| {
@@ -1079,7 +1195,8 @@ async fn wait_for_ice_gathering(
         let resolve_cand = Rc::clone(&resolve_rc);
         let on_cand = Closure::<dyn FnMut(RtcPeerConnectionIceEvent)>::new(
             move |ev: RtcPeerConnectionIceEvent| {
-                if ev.candidate().is_none() && !*settled_cand.borrow() {
+                let is_end_of_candidates = ev.candidate().is_none_or(|c| c.candidate().is_empty());
+                if is_end_of_candidates && !*settled_cand.borrow() {
                     *settled_cand.borrow_mut() = true;
                     let _ = resolve_cand.call0(&JsValue::NULL);
                 }
@@ -1097,15 +1214,22 @@ async fn wait_for_ice_gathering(
                     let _ = resolve_timer.call0(&JsValue::NULL);
                 }
             });
-            let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(
+            if let Ok(id) = window.set_timeout_with_callback_and_timeout_and_arguments_0(
                 on_timeout.as_ref().unchecked_ref(),
                 timeout_ms as i32,
-            );
+            ) {
+                timeout_handle.set(Some(id));
+            }
             on_timeout.forget();
         }
     });
 
     let _ = JsFuture::from(promise).await;
+    if let Some(id) = timeout_handle_clear.take()
+        && let Some(window) = web_sys::window()
+    {
+        window.clear_timeout_with_handle(id);
+    }
     pc.set_onicegatheringstatechange(None);
     pc.set_onicecandidate(None);
     Ok(())
@@ -1116,10 +1240,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_config_uses_spec_1500ms_ice_timeout() {
+    fn default_config_uses_3000ms_ice_timeout_and_redundant_stun_servers() {
         let cfg = WasmTransportConfig::default();
-        assert_eq!(cfg.ice_gather_timeout_ms, 1_500);
-        assert!(!cfg.ice_servers.is_empty());
+        assert_eq!(cfg.ice_gather_timeout_ms, 3_000);
+        assert_eq!(cfg.ice_servers.len(), 3);
+        assert_eq!(cfg.ice_servers[0], "stun:stun.l.google.com:19302");
+        assert_eq!(cfg.ice_servers[1], "stun:stun1.l.google.com:19302");
+        assert_eq!(cfg.ice_servers[2], "stun:stun2.l.google.com:19302");
     }
 
     #[test]

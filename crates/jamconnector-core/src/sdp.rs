@@ -18,7 +18,7 @@ pub const ANSWER_PREFIX: &str = "JA1:";
 /// Maximum allowed QR payload length (characters) per Section 3.1 & Section 8.
 pub const MAX_QR_PAYLOAD_CHARS: usize = 600;
 /// Maximum number of UDP ICE candidates retained in a [`CompactSdp`].
-pub const MAX_COMPACT_CANDIDATES: usize = 4;
+pub const MAX_COMPACT_CANDIDATES: usize = 6;
 
 /// Maximum permitted inflated CBOR size (bytes) to protect against Deflate zip-bombs.
 const MAX_INFLATED_CBOR_BYTES: usize = 4_096;
@@ -67,7 +67,7 @@ pub enum CompactAddress {
 impl CompactAddress {
     /// Parse an SDP candidate host field into a [`CompactAddress`], filtering out
     /// unroutable addresses (unspecified, IPv4 `169.254.x.x` link-local, IPv6 `fe80::/10`
-    /// link-local, and non-UUID hostnames).
+    /// link-local, RFC 4193 undefined `fc00::/8`, and non-UUID hostnames).
     pub fn parse_sdp_host(host: &str) -> Option<Self> {
         if let Ok(v4) = host.parse::<Ipv4Addr>() {
             if v4.is_link_local() || v4.is_unspecified() {
@@ -77,7 +77,7 @@ impl CompactAddress {
         }
 
         if let Ok(v6) = host.parse::<Ipv6Addr>() {
-            if v6.is_unspecified() || is_ipv6_link_local(v6) {
+            if v6.is_unspecified() || is_ipv6_link_local(v6) || is_ipv6_undefined_ula(v6) {
                 return None;
             }
             return Some(Self::V6(v6.octets()));
@@ -128,6 +128,54 @@ pub struct CompactSdp {
     /// `0` = actpass, `1` = active, `2` = passive.
     pub setup: u8,
     pub candidates: Vec<CompactCandidate>,
+}
+
+impl CompactSdp {
+    /// Produce a concise, human-readable summary of the ICE candidate classes included in this
+    /// compact SDP (e.g., `"1 LAN host, 1 srflx, 1 IPv6"` or `"no ICE candidates"`).
+    pub fn candidate_summary(&self) -> String {
+        if self.candidates.is_empty() {
+            return "no ICE candidates".to_string();
+        }
+        let mut lan_host = 0usize;
+        let mut mdns_host = 0usize;
+        let mut srflx = 0usize;
+        let mut ipv6_host = 0usize;
+        let mut relay = 0usize;
+
+        for cand in &self.candidates {
+            match (&cand.address, cand.cand_type) {
+                (CompactAddress::V4(_), CAND_TYPE_HOST) => lan_host += 1,
+                (CompactAddress::MdnsUuid(_), CAND_TYPE_HOST) => mdns_host += 1,
+                (CompactAddress::V6(_), CAND_TYPE_HOST) => ipv6_host += 1,
+                (_, CAND_TYPE_SRFLX) => srflx += 1,
+                (_, CAND_TYPE_RELAY) => relay += 1,
+                _ => {}
+            }
+        }
+
+        let mut parts = Vec::new();
+        if lan_host > 0 {
+            parts.push(format!("{lan_host} LAN host"));
+        }
+        if mdns_host > 0 {
+            parts.push(format!("{mdns_host} mDNS host"));
+        }
+        if srflx > 0 {
+            parts.push(format!("{srflx} srflx"));
+        }
+        if ipv6_host > 0 {
+            parts.push(format!("{ipv6_host} IPv6"));
+        }
+        if relay > 0 {
+            parts.push(format!("{relay} relay"));
+        }
+        if parts.is_empty() {
+            format!("{} candidate(s)", self.candidates.len())
+        } else {
+            parts.join(", ")
+        }
+    }
 }
 
 /// Compact representation of a filtered UDP ICE candidate.
@@ -671,8 +719,51 @@ fn filter_and_prioritize_candidates(candidates: Vec<CompactCandidate>) -> Vec<Co
     }
 
     deduped.sort_by_key(|c| (candidate_rank_tier(c), Reverse(c.priority)));
-    deduped.truncate(MAX_COMPACT_CANDIDATES);
-    deduped
+    if deduped.len() <= MAX_COMPACT_CANDIDATES {
+        return deduped;
+    }
+
+    // Reserve at least one best candidate per high-value connectivity class so multi-NIC
+    // virtual adapters (WSL/Docker/VPN/mDNS) cannot evict `srflx`, global IPv6, or `relay`.
+    let mut selected_indices: Vec<usize> = Vec::with_capacity(MAX_COMPACT_CANDIDATES);
+    let mut reserve_first = |predicate: &dyn Fn(&CompactCandidate) -> bool| {
+        if selected_indices.len() >= MAX_COMPACT_CANDIDATES {
+            return;
+        }
+        if let Some(idx) = deduped
+            .iter()
+            .enumerate()
+            .find(|(idx, c)| !selected_indices.contains(idx) && predicate(c))
+            .map(|(idx, _)| idx)
+        {
+            selected_indices.push(idx);
+        }
+    };
+
+    // 1. Best local IPv4 or mDNS host candidate
+    reserve_first(&|c| matches!(candidate_rank_tier(c), 0..=2));
+    // 2. Best STUN server-reflexive candidate (IPv4 preferred over IPv6 due to sort order)
+    reserve_first(&|c| c.cand_type == CAND_TYPE_SRFLX);
+    // 3. Best globally routable IPv6 host candidate
+    reserve_first(&|c| candidate_rank_tier(c) == 4);
+    // 4. Best TURN relay candidate
+    reserve_first(&|c| c.cand_type == CAND_TYPE_RELAY);
+
+    // Fill remaining slots strictly in canonical priority order.
+    for idx in 0..deduped.len() {
+        if selected_indices.len() >= MAX_COMPACT_CANDIDATES {
+            break;
+        }
+        if !selected_indices.contains(&idx) {
+            selected_indices.push(idx);
+        }
+    }
+
+    selected_indices.sort_unstable();
+    selected_indices
+        .into_iter()
+        .map(|idx| deduped[idx].clone())
+        .collect()
 }
 
 fn candidate_rank_tier(c: &CompactCandidate) -> u8 {
@@ -680,7 +771,7 @@ fn candidate_rank_tier(c: &CompactCandidate) -> u8 {
         (CompactAddress::V4(octets), CAND_TYPE_HOST) => {
             let ip = Ipv4Addr::from(*octets);
             if ip.is_loopback() {
-                7
+                8
             } else if ip.is_private() {
                 0
             } else {
@@ -690,7 +781,11 @@ fn candidate_rank_tier(c: &CompactCandidate) -> u8 {
         (CompactAddress::MdnsUuid(_), CAND_TYPE_HOST) => 2,
         (CompactAddress::V4(_), CAND_TYPE_SRFLX) => 3,
         (CompactAddress::V6(octets), CAND_TYPE_HOST) => {
-            if Ipv6Addr::from(*octets).is_loopback() {
+            let ip = Ipv6Addr::from(*octets);
+            if ip.is_loopback() {
+                8
+            } else if is_ipv6_local_ula(ip) {
+                // Demote private `fd00::/8` ULA below global IPv6 and `relay`.
                 7
             } else {
                 4
@@ -699,12 +794,23 @@ fn candidate_rank_tier(c: &CompactCandidate) -> u8 {
         (CompactAddress::V6(_), CAND_TYPE_SRFLX) => 5,
         (CompactAddress::MdnsUuid(_), CAND_TYPE_SRFLX) => 5,
         (_, CAND_TYPE_RELAY) => 6,
-        _ => 8,
+        _ => 9,
     }
 }
 
 const fn is_ipv6_link_local(ip: Ipv6Addr) -> bool {
     (ip.segments()[0] & 0xffc0) == 0xfe80
+}
+
+/// RFC 4193 §3.1 leaves `fc00::/8` (L=0) undefined; mobile OSes (e.g., Android internal
+/// interfaces) emit unroutable `fc00:` addresses that waste candidate slots and can stall ICE.
+const fn is_ipv6_undefined_ula(ip: Ipv6Addr) -> bool {
+    (ip.segments()[0] & 0xff00) == 0xfc00
+}
+
+/// RFC 4193 §3.1 locally assigned Unique Local Addresses (`fd00::/8`, L=1).
+const fn is_ipv6_local_ula(ip: Ipv6Addr) -> bool {
+    (ip.segments()[0] & 0xff00) == 0xfd00
 }
 
 /// Parse `<8>-<4>-<4>-<4>-<12>.local` (case-insensitive) into 16 raw UUID bytes.
