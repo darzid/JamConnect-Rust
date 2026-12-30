@@ -230,9 +230,9 @@ pub trait SignalingProvider {
 Establishing a WebRTC connection requires exchanging an **SDP Offer/Answer** and **ICE candidates**. Both flows sit behind the `SignalingProvider` trait:
 
 1. **Fully Serverless (QR / Text Blob — Phases 1–2 Primary Mode):**
-   * The Host generates a WebRTC Offer, waits for ICE gathering (with a max timeout of 1500 ms), strips unnecessary SDP lines, compresses the payload (CBOR + Deflate + Base45), and displays it as a **QR code (Error Correction Level L)** as well as a copyable text string (`JC1:...`).
+   * The Host generates a WebRTC Offer, waits for ICE gathering (with a max timeout of 3,000 ms, resolving early on `Complete` / end-of-candidates, using redundant default STUN servers `stun.l.google.com:19302`, `stun1.l.google.com:19302`, and `stun2.l.google.com:19302`), strips unnecessary SDP lines, compresses the payload (CBOR + Deflate + Base45), and displays it as a **QR code (Error Correction Level L)** as well as a copyable text string (`JC1:...`) along with a gathered candidate summary (`candidateSummary`).
    * The Guest scans the QR code (or pastes the text) and generates a compressed **Answer QR code / text string** (`JA1:...`).
-   * The Host scans or pastes the Answer -> connection is active.
+   * The Host scans or pastes the Answer -> connection is active. While ICE negotiates, browser transports emit live `connectionStateChanged` events (`iceState`, `connectionState`) so UI surfaces checking, connected, and failed states with actionable recovery guidance instead of failing silently.
 2. **Short Code + Token (Optional Rendezvous Mode — Phase 4):**
    * A full SDP cannot fit into a manually typed 6-character code. Because signaling is abstracted behind `SignalingProvider`, optional Rendezvous providers plug in without breaking changes to `jamconnector-core`:
      * **LAN Discovery (mDNS / UDP Broadcast):** Works only on the same Wi-Fi network (supported on Android/Windows, not directly from a browser without a local bridge).
@@ -275,10 +275,10 @@ A raw browser WebRTC SDP with ICE candidates is typically **2,500 to 4,000 bytes
        pub cand_type: u8,
    }
    ```
-   *Candidate filtering rules:* Keep at most 4 UDP component-1 candidates (prioritizing IPv4 LAN `host` candidates, then `<uuid>.local` mDNS `host` candidates so clipboard-only desktop browser sessions work without camera/mic permission or STUN, followed by IPv4 `srflx`, IPv6 `host`/`srflx`, `relay`, and loopback fallback). Discard TCP candidates, link-local IPv4 (`169.254.x.x`) and IPv6 (`fe80::/10`) addresses, unspecified/zero-port candidates, duplicate candidates (keeping the highest priority), and redundant `raddr`/`rport` fields.
+   *Candidate filtering rules:* Keep at most 6 UDP component-1 candidates (`MAX_COMPACT_CANDIDATES = 6`). Rank candidates by priority tier (private IPv4 LAN `host`, public IPv4 `host`, `<uuid>.local` mDNS `host` so clipboard-only desktop browser sessions work without camera/mic permission or STUN, IPv4 `srflx`, globally routable IPv6 `host`, IPv6 `srflx`, `relay`, RFC 4193 local IPv6 ULA `fd00::/8`, and loopback fallback), and reserve one best slot per distinct route class when present (local IPv4/mDNS `host`, `srflx`, global IPv6 `host`, and `relay`) before filling remaining slots in canonical tier order so multi-NIC or virtual interfaces cannot crowd out STUN/IPv6/TURN routes. Discard TCP candidates, link-local IPv4 (`169.254.x.x`) and IPv6 (`fe80::/10`), RFC 4193 undefined `fc00::/8` virtual/VPN/tethering IPv6 addresses, unspecified/zero-port candidates, duplicate candidates (keeping the highest priority), and redundant `raddr`/`rport` fields.
 
 2. **Binary Serialization & Deflate:**
-   * Serialize `CompactSdp` with CBOR (typical size: **110–185 bytes**).
+   * Serialize `CompactSdp` with CBOR (typical size: **110–215 bytes**).
    * Prefix with a 1-byte flags header (`0x00` = uncompressed, `0x01` = raw Deflate). Apply raw Deflate (`flate2`, level 9) only if it reduces byte length.
    * On decode, enforce a **4 KiB decompressed CBOR ceiling** to prevent Deflate decompression bombs and reject invalid/control-character ICE credentials.
 
@@ -286,7 +286,7 @@ A raw browser WebRTC SDP with ICE candidates is typically **2,500 to 4,000 bytes
    * Encode the final bytes using **Base45** (RFC 9285, alphabet `0-9A-Z $%*+-./:`).
    * Because Base45 uses only characters from the **QR Alphanumeric mode** (11 bits per 2 characters), it is ~33% denser inside a QR code than Base64URL (which forces 8-bit Byte mode).
    * Prepend a 4-character prefix: `"JC1:"` for a Host Offer or `"JA1:"` for a Guest Answer. `ServerlessQrSignaling` trims surrounding clipboard whitespace and rejects role-prefix mismatches (`JC1:` vs. `JA1:`).
-   * **Resulting QR string:** Typically **180–300 characters** (well below the 600-character limit).
+   * **Resulting QR string:** Typically **180–340 characters** (well below the 600-character limit even with 6 worst-case IPv6/mDNS candidates).
 
 4. **SDP Reconstruction (`compact_to_sdp`):**
    * Strip prefix, Base45-decode, optionally inflate, validate, and deserialize `CompactSdp`.

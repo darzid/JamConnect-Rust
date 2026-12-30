@@ -1168,3 +1168,97 @@ test('JamConnectController tracks param control request, accept, decline, revoke
     { method: 'respondParamControl', args: [3, true] },
   ]);
 });
+
+test('JamConnectController surfaces candidateSummary, zero-candidate warnings, and connectionStateChanged diagnostics', async () => {
+  // 1. Host flow: candidateSummary appears in statusText, ICE checking -> failed -> peerJoined recovery
+  const hostMock = new MockConnector();
+  hostMock.createInvite = async () => ({
+    peerId: 1,
+    payload: 'JC1:HOSTOFFER',
+    qrSvg: '<svg/>',
+    candidateSummary: '1 LAN host, 1 srflx, 1 IPv6',
+  });
+  const hostCtrl = new JamConnectController();
+  hostCtrl.attachConnector('host', hostMock);
+
+  await hostCtrl.createInvite();
+  assert.ok(
+    hostCtrl.getState().statusText.includes('1 LAN host, 1 srflx, 1 IPv6'),
+    `expected candidate summary in statusText, got: ${hostCtrl.getState().statusText}`,
+  );
+  assert.equal(hostCtrl.getState().errorText, null);
+
+  await hostCtrl.completeHandshake('JA1:GUESTANSWER');
+  hostMock.emit({
+    type: 'connectionStateChanged',
+    peerId: 1,
+    iceState: 'checking',
+    connectionState: 'connecting',
+  });
+  assert.ok(hostCtrl.getState().statusText.includes('Guest #1'));
+  assert.ok(hostCtrl.getState().statusText.includes('ICE checking'));
+
+  hostMock.emit({
+    type: 'connectionStateChanged',
+    peerId: 1,
+    iceState: 'failed',
+    connectionState: 'failed',
+  });
+  assert.ok(
+    hostCtrl.getState().errorText?.includes('WebRTC ICE connection failed for Guest #1'),
+    `expected actionable ICE failure message, got: ${hostCtrl.getState().errorText}`,
+  );
+  assert.ok(hostCtrl.getState().statusText.includes('failed'));
+
+  // Successful join clears stale ICE error
+  hostMock.emit({
+    type: 'peerJoined',
+    peer: {
+      peerId: 1,
+      displayName: 'GuestPhone',
+      appType: 'jam909',
+      permissions: Permissions.DEFAULT_GUEST,
+      rttUs: 9_000,
+      supportedCc: [],
+    },
+  });
+  assert.equal(hostCtrl.getState().errorText, null);
+
+  // 2. Guest flow: zero gathered ICE candidates triggers immediate warning; connected clears ICE error
+  const guestMock = new MockConnector();
+  guestMock.acceptInvite = async () => ({
+    payload: 'JA1:NOCANDS',
+    qrSvg: '<svg/>',
+    candidateSummary: 'no ICE candidates',
+  });
+  const guestCtrl = new JamConnectController();
+  guestCtrl.attachConnector('guest', guestMock);
+
+  await guestCtrl.acceptInvite('JC1:HOSTOFFER');
+  assert.ok(
+    guestCtrl.getState().errorText?.includes('No ICE candidates gathered'),
+    `expected zero-candidate warning, got: ${guestCtrl.getState().errorText}`,
+  );
+  assert.ok(guestCtrl.getState().statusText.includes('no ICE candidates'));
+
+  guestMock.emit({
+    type: 'connectionStateChanged',
+    peerId: 0,
+    iceState: 'failed',
+    connectionState: 'failed',
+  });
+  assert.ok(
+    guestCtrl.getState().errorText?.includes('WebRTC ICE connection failed or timed out'),
+    `expected Host ICE failure message, got: ${guestCtrl.getState().errorText}`,
+  );
+
+  guestMock.emit({
+    type: 'connectionStateChanged',
+    peerId: 0,
+    iceState: 'connected',
+    connectionState: 'connected',
+  });
+  assert.equal(guestCtrl.getState().errorText, null);
+  assert.ok(guestCtrl.getState().statusText.includes('ICE connected'));
+});
+

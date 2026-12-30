@@ -122,6 +122,7 @@ export class JamTabController {
   private _roomNoticeBox: HTMLElement | null = null;
   private _roomsListEl: HTMLElement | null = null;
   private _signalingSection: HTMLElement | null = null;
+  private _signalingStatusEl: HTMLElement | null = null;
   private _createInviteBtn: HTMLButtonElement | null = null;
   private _qrPanel: HTMLElement | null = null;
   private _qrBox: HTMLElement | null = null;
@@ -534,6 +535,9 @@ export class JamTabController {
     this._signalingSection = el('div', 'jc-section');
     this._signalingSection.hidden = true;
     this._signalingSection.appendChild(el('span', 'jc-label', 'Session Signaling (QR / Text Blob)'));
+    this._signalingStatusEl = el('div', 'jc-room-meta', '');
+    this._signalingStatusEl.dataset.jcSignalingStatus = 'true';
+    this._signalingSection.appendChild(this._signalingStatusEl);
 
     const sigActions = el('div', 'jc-row');
     this._createInviteBtn = el('button', 'jc-btn jc-btn-primary', 'Create Invite (JC1)');
@@ -776,6 +780,9 @@ export class JamTabController {
 
     if (this._signalingSection) {
       this._signalingSection.hidden = !connected;
+      if (this._signalingStatusEl) {
+        this._signalingStatusEl.textContent = state.statusText;
+      }
       if (this._createInviteBtn) {
         this._createInviteBtn.hidden = state.role !== 'host';
       }

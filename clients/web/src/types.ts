@@ -72,11 +72,13 @@ export interface InvitePayload {
   peerId: number;
   payload: string;
   qrSvg: string;
+  candidateSummary?: string;
 }
 
 export interface AnswerPayload {
   payload: string;
   qrSvg: string;
+  candidateSummary?: string;
 }
 
 export interface TransportState {
@@ -196,7 +198,13 @@ export type AppEvent =
       payload: number[];
     }
   | { type: 'syncQualityChanged'; quality: SyncQuality }
-  | { type: 'protocolError'; peerId: number; code: string; detail: string };
+  | { type: 'protocolError'; peerId: number; code: string; detail: string }
+  | {
+      type: 'connectionStateChanged';
+      peerId: number;
+      iceState: string;
+      connectionState: string;
+    };
 
 /**
  * Minimal connector interface implemented by the compiled WASM `JamConnector`
