@@ -4,6 +4,7 @@ export const LOOKAHEAD_INTERVAL_MS = 25;
 export const LOOKAHEAD_WINDOW_SEC = 0.1;
 export const STEPS_PER_BEAT = 4;
 export const STEPS_PER_BAR = 16;
+export const MIDI_PPQN = 24;
 
 /**
  * Convert a continuous beat position into a 16th-note step index (`0..15`).
@@ -24,6 +25,16 @@ export function beatToSixteenthIndex(beat: number): number {
     return 0;
   }
   return Math.floor(Math.max(0, beat) * STEPS_PER_BEAT);
+}
+
+/**
+ * Convert a continuous beat position into a monotonic 24-PPQN MIDI clock pulse index.
+ */
+export function beatToClockPulseIndex(beat: number): number {
+  if (!Number.isFinite(beat)) {
+    return 0;
+  }
+  return Math.floor(Math.max(0, beat) * MIDI_PPQN);
 }
 
 /**
@@ -92,19 +103,27 @@ export interface ClockLookaheadSchedulerOptions {
   onStep: (stepIdx: number, audioTimeSec: number, sixteenthIdx: number) => void;
   onDrawStep?: (stepIdx: number, audioTimeSec: number) => void;
   onPlayingChanged?: (isPlaying: boolean) => void;
+  /** Fired once when transport transitions from stopped to playing (before pulse 0). */
+  onClockStart?: (perfTimeMs: number, sixteenthPosition: number) => void;
+  /** Fired for each 24-PPQN MIDI Timing Clock pulse inside the lookahead window. */
+  onClockPulse?: (perfTimeMs: number, pulseIdx: number) => void;
+  /** Fired once when transport transitions from playing to stopped. */
+  onClockStop?: (perfTimeMs: number) => void;
   intervalMs?: number;
   lookaheadSec?: number;
 }
 
 /**
- * Unified 16th-note lookahead scheduler driven by `JamConnector.getClockReading()`
- * when connected, falling back seamlessly to a monotonic local clock when offline.
+ * Unified 16th-note & 24-PPQN MIDI clock lookahead scheduler driven by
+ * `JamConnector.getClockReading()` when connected, falling back seamlessly to a
+ * monotonic local clock when offline.
  */
 export class ClockLookaheadScheduler {
   private _opts: ClockLookaheadSchedulerOptions;
   private _timerId: ReturnType<typeof setInterval> | null = null;
   private _lastPlaying = false;
   private _lastScheduledSixteenth = -1;
+  private _lastScheduledClockPulse = -1;
   private _lastMirroredBpm = -1;
   private _offlineAnchorPerfMs = 0;
   private _offlineAnchorBeat = 0;
@@ -136,14 +155,15 @@ export class ClockLookaheadScheduler {
     }
   }
 
-  /** Reset scheduling cursor (e.g., on transport stop or disconnect). */
+  /** Reset scheduling cursors (e.g., on transport stop or disconnect). */
   reset(): void {
     this._lastScheduledSixteenth = -1;
+    this._lastScheduledClockPulse = -1;
     this._offlineAnchorBeat = 0;
     this._offlineAnchorPerfMs = this._nowMs();
   }
 
-  /** Advance or sample the current clock once and schedule any 16th-note steps inside the lookahead window. */
+  /** Advance or sample the current clock once and schedule 16th-note steps & 24-PPQN MIDI clock pulses. */
   tick(): void {
     const nowMs = this._nowMs();
     const audioNow = this._opts.getAudioNowSec();
@@ -200,8 +220,18 @@ export class ClockLookaheadScheduler {
       this._lastPlaying = isPlaying;
       if (!isPlaying) {
         this._lastScheduledSixteenth = -1;
+        this._lastScheduledClockPulse = -1;
+        this._opts.onClockStop?.(nowMs);
       } else {
-        this._lastScheduledSixteenth = beatToSixteenthIndex(currentBeat) - 1;
+        const startSixteenth = beatToSixteenthIndex(currentBeat);
+        const startPulse = beatToClockPulseIndex(currentBeat);
+        this._lastScheduledSixteenth = startSixteenth - 1;
+        this._lastScheduledClockPulse = startPulse - 1;
+        const firstPulseDelayMs = Math.max(
+          0,
+          (startPulse / MIDI_PPQN - currentBeat) * (60_000 / bpm),
+        );
+        this._opts.onClockStart?.(nowMs + firstPulseDelayMs, startSixteenth);
       }
       this._opts.onPlayingChanged?.(isPlaying);
     }
@@ -238,6 +268,26 @@ export class ClockLookaheadScheduler {
       const scheduledTime = audioNow + delaySec;
       this._opts.onStep(stepIdx, scheduledTime, nextSixteenth);
       this._opts.onDrawStep?.(stepIdx, scheduledTime);
+    }
+
+    if (this._opts.onClockPulse) {
+      const currentPulse = beatToClockPulseIndex(currentBeat);
+      const maxPulse = Math.floor(horizonBeat * MIDI_PPQN);
+
+      if (
+        this._lastScheduledClockPulse < currentPulse - 12 ||
+        this._lastScheduledClockPulse > maxPulse + 96
+      ) {
+        this._lastScheduledClockPulse = currentPulse - 1;
+      }
+
+      const msPerBeat = 60_000 / bpm;
+      while (this._lastScheduledClockPulse < maxPulse) {
+        const nextPulse = this._lastScheduledClockPulse + 1;
+        this._lastScheduledClockPulse = nextPulse;
+        const delayMs = Math.max(0, (nextPulse / MIDI_PPQN - currentBeat) * msPerBeat);
+        this._opts.onClockPulse(nowMs + delayMs, nextPulse);
+      }
     }
   }
 }

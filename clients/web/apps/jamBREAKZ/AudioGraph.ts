@@ -31,6 +31,7 @@ interface NoisePoolCache {
 export interface AudioGraphCallbacks {
   onStep?: (stepIdx: number) => void;
   onTrackHit?: (trackIdx: number) => void;
+  onTrackMidiTrigger?: (trackIdx: number, velocity: number, audioTimeSec: number) => void;
   onActivity?: () => void;
   onStatusChange?: (text: string, ledClass: string) => void;
   onAudioReady?: () => void;
@@ -46,6 +47,7 @@ export interface TriggerSampleOptions {
   velocity?: number;
   pitch?: number;
   reverse?: boolean;
+  fromMidiInput?: boolean;
 }
 
 function rampParam(param: JamBreakzParamLike | undefined, target: number, timeSec: number | string): void {
@@ -690,6 +692,10 @@ export class AudioGraph {
     };
 
     this.callbacks.onActivity?.();
+
+    if (!opts.fromMidiInput) {
+      this.callbacks.onTrackMidiTrigger?.(trackIndex, velocity, t);
+    }
 
     if (this.callbacks.onTrackHit) {
       this.getToneDraw().schedule(() => {

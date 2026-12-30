@@ -14,6 +14,11 @@ import {
   ClockLookaheadScheduler,
   computeScheduledLocalAudioTime,
 } from './clock-scheduler.ts';
+import {
+  HardwareMidiManager,
+  type HardwareMidiElements,
+  type MidiAccessLike,
+} from './hardware-midi.ts';
 import { JamTabController } from './jam-tab.ts';
 import { isPatternTargetCompatible } from './jamconnect-app.ts';
 import { ParameterCcBridge } from './param-cc-bridge.ts';
@@ -183,6 +188,13 @@ export interface JamSessionBridgeCallbacks {
   applyRemotePatternState(state: PatternPayloadState): void;
   applyRemoteParameter(parameterId: string, value: unknown): void;
   onRemoteMidiNote?(input: RemoteMidiNoteInput): void;
+  onHardwareMidiNote?(input: {
+    channel: number;
+    note: number;
+    velocity: number;
+    isOn: boolean;
+    scheduledAudioTimeSec: number;
+  }): void;
   captureAppSnapshot?(): SavedAppSnapshot;
   restoreAppSnapshot?(snapshot: SavedAppSnapshot): Promise<void> | void;
 }
@@ -191,6 +203,7 @@ export interface JamSessionBridgeOptions {
   appType: string;
   defaultDisplayName: string;
   defaultBpm: number;
+  themeColorName?: string;
   jamTabContainerId?: string;
   jamTabContainer?: HTMLElement | null;
   doc?: Document;
@@ -201,6 +214,8 @@ export interface JamSessionBridgeOptions {
   controller?: JamConnectController;
   getAudioNowSec?: () => number;
   getNowPerfMs?: () => number;
+  midiElements?: HardwareMidiElements;
+  requestMIDIAccess?: (options?: MIDIOptions) => Promise<MidiAccessLike>;
   connectorFactory?: {
     createHost(config: Record<string, unknown>): JamConnectorLike;
     createGuest(config: Record<string, unknown>): JamConnectorLike;
@@ -213,8 +228,9 @@ export interface JamSessionBridgeOptions {
  * hierarchy (such as JamBREAKZ and JamBASS).
  *
  * Composes `JamConnectController`, `JamTabController`, `ClockLookaheadScheduler`,
- * and `ParameterCcBridge` with consistent cross-app `SchemaMismatch` protection,
- * `#47` targeted CC consent gating, and `#62`/mixer `jam-audio` lifecycle.
+ * `ParameterCcBridge`, and `HardwareMidiManager` with consistent cross-app
+ * `SchemaMismatch` protection, `#47` targeted CC consent gating, and `#62`/mixer
+ * `jam-audio` lifecycle.
  */
 export class JamSessionBridge {
   readonly appType: string;
@@ -223,6 +239,7 @@ export class JamSessionBridge {
   readonly jamTab: JamTabController;
   readonly scheduler: ClockLookaheadScheduler;
   readonly ccBridge: ParameterCcBridge;
+  readonly hardwareMidi: HardwareMidiManager;
 
   private _patternCodec: PatternCodec;
   private _callbacks: JamSessionBridgeCallbacks;
@@ -253,6 +270,42 @@ export class JamSessionBridge {
 
     this.ccBridge = new ParameterCcBridge(options.params);
     this.controller = options.controller ?? new JamConnectController();
+
+    this.hardwareMidi = new HardwareMidiManager({
+      themeColorName: options.themeColorName ?? 'emerald',
+      elements: options.midiElements,
+      doc: options.doc,
+      requestMIDIAccess: options.requestMIDIAccess,
+      getNowPerfMs: () => this._getNowPerfMs(),
+      getAudioNowSec: () => this._getAudioNowSec(),
+      getAudioContext: () => this._callbacks.getMasterAudioTap()?.getAudioContext() ?? null,
+      callbacks: {
+        onMidiStart: () => {
+          void this.play();
+        },
+        onMidiContinue: () => {
+          void this.play();
+        },
+        onMidiStop: () => {
+          this.stop();
+        },
+        onMidiClockBpm: (bpm) => {
+          this.setBpm(bpm);
+        },
+        onMidiNoteOn: (channel, note, velocity) => {
+          void this._handleHardwareMidiNote(channel, note, velocity, true);
+        },
+        onMidiNoteOff: (channel, note) => {
+          void this._handleHardwareMidiNote(channel, note, 0, false);
+        },
+        onMidiCC: (_channel, cc, value) => {
+          const decoded = this.ccBridge.decodeCcToParam(cc, value, false);
+          if (!decoded) return;
+          this._callbacks.applyRemoteParameter(decoded.parameterId, decoded.value);
+          this.notifyParameterChanged(decoded.parameterId, decoded.value);
+        },
+      },
+    });
 
     const container =
       options.jamTabContainer !== undefined
@@ -344,6 +397,10 @@ export class JamSessionBridge {
       getNowPerfMs: options.getNowPerfMs,
       onMirrorBpm: (bpm) => this._mirrorBpm(bpm),
       onPlayingChanged: (isPlaying) => this._callbacks.onPlayingChanged(isPlaying),
+      onClockStart: (perfTimeMs, sixteenthPosition) =>
+        this.hardwareMidi.sendClockStart(perfTimeMs, sixteenthPosition),
+      onClockPulse: (perfTimeMs) => this.hardwareMidi.sendClockPulse(perfTimeMs),
+      onClockStop: (perfTimeMs) => this.hardwareMidi.sendClockStop(perfTimeMs),
       onStep: (stepIdx, audioTimeSec, sixteenthIdx) =>
         this._callbacks.onStep(stepIdx, audioTimeSec, sixteenthIdx),
       onDrawStep: (stepIdx, audioTimeSec) => {
@@ -418,11 +475,12 @@ export class JamSessionBridge {
     return this.permissions.canSendPattern;
   }
 
-  /** Starts the lookahead scheduler loop and mirrors the initial BPM. */
+  /** Starts the lookahead scheduler loop, mirrors the initial BPM, and initializes hardware Web MIDI. */
   start(): void {
     this._mirrorBpm(this._offlineBpm);
     this._callbacks.onPermissionsChanged?.(this.permissions);
     this.scheduler.start();
+    void this.hardwareMidi.init();
   }
 
   async startHostSession(displayName: string): Promise<void> {
@@ -480,6 +538,7 @@ export class JamSessionBridge {
     this._connector?.setRemoteAudioCallback(null);
     this._connector = null;
     this._offlinePlaying = false;
+    this.scheduler.tick();
     this.scheduler.reset();
     this.controller.disconnect();
     this.jamTab.resetAudioMixer();
@@ -495,6 +554,7 @@ export class JamSessionBridge {
       this._offlinePlaying = true;
       this.scheduler.reset();
       this._callbacks.onPlayingChanged(true);
+      this.scheduler.tick();
     }
   }
 
@@ -504,6 +564,7 @@ export class JamSessionBridge {
       this.controller.stop();
     } else {
       this._offlinePlaying = false;
+      this.scheduler.tick();
       this.scheduler.reset();
       this._callbacks.onPlayingChanged(false);
     }
@@ -525,13 +586,22 @@ export class JamSessionBridge {
   }
 
   /**
-   * Broadcasts a local parameter change over CC and fans out targeted CC messages
-   * to peers that have granted this peer `#47` parameter control.
+   * Mirrors a local parameter change to the selected hardware MIDI output and,
+   * when connected with `CAN_SEND_CC`, broadcasts over JamConnect CC and fans out
+   * targeted CC messages to peers that granted `#47` parameter control.
    */
   notifyParameterChanged(parameterId: string, value: unknown): void {
-    if (this._isApplyingRemoteUpdate || !this.isConnected || !this.hasSendCcPermission) return;
     const encoded = this.ccBridge.encodeParamToCc(parameterId, value);
     if (!encoded) return;
+
+    if (!this.hardwareMidi.isApplyingHardwareMidiInput) {
+      const value7 = encoded.is14bit
+        ? Math.round((encoded.value / 16_383) * 127)
+        : encoded.value;
+      this.hardwareMidi.sendControlChange(encoded.cc, value7, 0);
+    }
+
+    if (this._isApplyingRemoteUpdate || !this.isConnected || !this.hasSendCcPermission) return;
 
     this._connector?.sendMidiCC('broadcast', 0, encoded.cc, encoded.value, encoded.is14bit);
     const grantedTargets = this.controller.getState().paramControl.activeGrantsAsRequester;
@@ -594,6 +664,7 @@ export class JamSessionBridge {
       case 'transportChanged':
         this._mirrorBpm(event.transport.bpm);
         this._callbacks.onPlayingChanged(event.transport.isPlaying);
+        this.scheduler.tick();
         break;
       case 'hostDisconnected':
         this.disconnectSession();
@@ -605,6 +676,7 @@ export class JamSessionBridge {
 
   dispose(): void {
     this.scheduler.stop();
+    this.hardwareMidi.dispose();
     this._stopOutboundAudioStream();
     this._callbacks.getMasterAudioTap()?.setLocalSpeakerMuted(false);
     this._connector?.setRemoteAudioCallback(null);
@@ -664,6 +736,8 @@ export class JamSessionBridge {
       } finally {
         this._isApplyingRemoteUpdate = false;
       }
+      const value7 = ev.is14bit ? Math.round((ev.value / 16_383) * 127) : ev.value;
+      this.hardwareMidi.sendControlChange(ev.cc, value7, ev.channel);
     } else if (ev.kind === 'note' && this._callbacks.onRemoteMidiNote) {
       const nowPerfUs = this._getNowPerfMs() * 1000;
       const audioNowSec = this._getAudioNowSec();
@@ -682,6 +756,42 @@ export class JamSessionBridge {
         isSequencerPlaying: this.isPlaying,
       });
     }
+  }
+
+  private async _handleHardwareMidiNote(
+    channel: number,
+    note: number,
+    velocity: number,
+    isOn: boolean,
+  ): Promise<void> {
+    if (isOn) {
+      await this._callbacks.ensureAudioReady();
+    }
+    const audioNow = this._getAudioNowSec();
+    const scheduledAudioTimeSec = Math.max(
+      audioNow,
+      audioNow + this.hardwareMidi.latencyCompensationMs / 1000,
+    );
+    if (this._callbacks.onHardwareMidiNote) {
+      this._callbacks.onHardwareMidiNote({
+        channel,
+        note,
+        velocity,
+        isOn,
+        scheduledAudioTimeSec,
+      });
+    } else if (this._callbacks.onRemoteMidiNote) {
+      this._callbacks.onRemoteMidiNote({
+        sender: 0,
+        channel,
+        note,
+        velocity,
+        isOn,
+        scheduledAudioTimeSec,
+        isSequencerPlaying: false,
+      });
+    }
+    this.sendLiveMidiNote(note, isOn ? velocity : 0, isOn, channel);
   }
 
   private _onControllerState(state: ModalViewState): void {

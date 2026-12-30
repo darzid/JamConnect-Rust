@@ -2001,7 +2001,8 @@ function handleStepTrigger(time: number, stepIdx: number): void {
 
   const stepData = state.steps[stepIdx];
   if (stepData && stepData.active && audio.filterEnv && audio.ampEnv) {
-    const freq = midiToFreq(getMidiNote(state.rootKey, state.octave, stepData.semitone));
+    const midiNote = getMidiNote(state.rootKey, state.octave, stepData.semitone);
+    const freq = midiToFreq(midiNote);
     triggerBassFrequency(freq, time);
     const boostMult = stepData.accent ? 1 + (state.synth.accentBoost / 100) * 0.65 : 1.0;
     audio.filterEnv.baseFrequency = state.synth.cutoff;
@@ -2009,6 +2010,35 @@ function handleStepTrigger(time: number, stepIdx: number): void {
     const gateSec = Math.max(0.015, (60 / state.bpm / 4) * stepData.gate);
     audio.filterEnv.triggerAttackRelease(gateSec, time);
     audio.ampEnv.triggerAttackRelease(gateSec, time, stepData.accent ? 1.0 : 0.84);
+    bridge.hardwareMidi.sendNoteTrigger(midiNote, stepData.accent ? 127 : 107, gateSec, 0, time);
+  }
+}
+
+let activeHardwareMidiNote: number | null = null;
+
+function handleHardwareMidiNote(input: {
+  channel: number;
+  note: number;
+  velocity: number;
+  isOn: boolean;
+  scheduledAudioTimeSec: number;
+}): void {
+  if (!state.audioInitialized || !audio.filterEnv || !audio.ampEnv) return;
+  if (input.isOn) {
+    activeHardwareMidiNote = input.note;
+    const freq = midiToFreq(input.note);
+    const normVel = Math.max(0.1, Math.min(1, input.velocity / 127));
+    const isAccent = input.velocity > 100;
+    const boostMult = isAccent ? 1 + (state.synth.accentBoost / 100) * 0.65 : 1.0;
+    triggerBassFrequency(freq, input.scheduledAudioTimeSec);
+    audio.filterEnv.baseFrequency = state.synth.cutoff;
+    audio.filterEnv.octaves = hzToOctaves(state.synth.cutoff, state.synth.envAmt * boostMult);
+    audio.filterEnv.triggerAttack?.(input.scheduledAudioTimeSec, 1);
+    audio.ampEnv.triggerAttack?.(input.scheduledAudioTimeSec, normVel);
+  } else if (activeHardwareMidiNote === null || activeHardwareMidiNote === input.note) {
+    activeHardwareMidiNote = null;
+    audio.filterEnv.triggerRelease?.(input.scheduledAudioTimeSec);
+    audio.ampEnv.triggerRelease?.(input.scheduledAudioTimeSec);
   }
 }
 
@@ -3460,6 +3490,7 @@ const bridge = new JamSessionBridge({
   appType: 'jam-bass',
   defaultDisplayName: 'JamBASS',
   defaultBpm: DEFAULT_BPM,
+  themeColorName: 'sky',
   jamTabContainerId: 'jam-tab-root',
   params: jamBassParameters,
   patternCodec: jamBassPatternCodec,
@@ -3486,6 +3517,7 @@ const bridge = new JamSessionBridge({
     applyRemotePatternState: (payload) => applyRemotePattern(payload),
     applyRemoteParameter: (paramId, value) => applyRemoteParam(paramId, value),
     onRemoteMidiNote: (input) => handleRemoteMidiNote(input),
+    onHardwareMidiNote: (input) => handleHardwareMidiNote(input),
     captureAppSnapshot: (): SavedAppSnapshot => ({
       appType: 'jam-bass',
       bpm: state.bpm,
