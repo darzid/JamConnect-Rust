@@ -367,23 +367,40 @@
           <div title="JAM" class="tab">
             <div class="rounded brushed-steel-recess border border-metal-steel-recess-border p-gutter-md flex flex-col gap-gutter-md">
 
-              <!-- Web MIDI Selector -->
-              <label class="flex flex-col gap-gutter-xs">
-                <span class="flex items-center gap-2 font-label text-label-sm uppercase tracking-wider text-light-on-surface">
-                  <span id="midi-dot" class="w-2 h-2 rounded-full bg-slate-500"></span>
-                  MIDI INPUT
-                </span>
-                <select id="midi-input-select" class="w-full rounded bg-oled-surface text-oled-gold border border-oled-outline px-gutter-md py-gutter-sm font-mono text-mono-md">
-                  <option value="">No MIDI Device</option>
-                </select>
-              </label>
-
               <!-- Unified JamConnect-Rust JAM Tab (WebRTC JC1/JA1, Mixer, Latency Comp) -->
               <div id="jam-tab-root"></div>
 
             </div>
           </div>
 
+          <!-- PANEL 4: MIDI -->
+          <div title="MIDI" class="tab">
+          	<div class="rounded brushed-steel-recess border border-metal-steel-recess-border p-gutter-md flex flex-col gap-gutter-md">
+          		
+          		<!-- Web MIDI Selector -->
+          		<label class="flex flex-col gap-gutter-xs">
+          			<span class="flex items-center gap-2 font-label text-label-sm uppercase tracking-wider text-light-on-surface">
+          				<span id="midi-dot" class="w-2 h-2 rounded-full bg-slate-500"></span>
+          				MIDI INPUT
+          			</span>
+          			
+          			<select id="midi-input-select" class="w-full rounded bg-oled-surface text-oled-gold border border-oled-outline px-gutter-md py-gutter-sm font-mono text-mono-md">
+          				<option value="">No MIDI Device</option>
+          			</select>
+          		</label>
+       
+      				<label class="flex flex-col gap-gutter-xs">
+              	<span class="flex items-center gap-2 font-label text-label-sm uppercase tracking-wider text-oled-on-surface">
+              		<span id="midi-output-dot" class="w-2 h-2 rounded-full bg-slate-500"></span>
+              		MIDI OUTPUT
+              	</span>
+              	<select id="midi-output-select" class="w-full rounded bg-oled-surface text-oled-gold border border-oled-outline px-gutter-md py-gutter-sm font-mono text-mono-md">
+              		<option value="">No MIDI Device</option>
+              	</select>
+              </label>
+              
+          	</div>
+          </div>
         </div>
       </div>
 

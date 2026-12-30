@@ -917,6 +917,124 @@ export class JamConnectApp {
     }
   }
 
+  private async _initWebMidi(): Promise<void> {
+    if (typeof navigator === 'undefined' || typeof navigator.requestMIDIAccess !== 'function') {
+      return;
+    }
+
+    try {
+      const midiAccess = await navigator.requestMIDIAccess();
+      this._midiAccess = midiAccess;
+
+      const updateDevices = (): void => {
+        if (this.midiInputSelect) {
+          const prev = this.midiInputSelect.value;
+          this.midiInputSelect.replaceChildren();
+          const noneOpt = document.createElement('option');
+          noneOpt.value = '';
+          noneOpt.textContent = 'No Input';
+          this.midiInputSelect.appendChild(noneOpt);
+
+          const inputs = Array.from(midiAccess.inputs.values());
+          for (const input of inputs) {
+            const opt = document.createElement('option');
+            opt.value = input.id;
+            opt.textContent = input.name || 'MIDI Input';
+            this.midiInputSelect.appendChild(opt);
+          }
+
+          if (prev && midiAccess.inputs.has(prev)) {
+            this.midiInputSelect.value = prev;
+          }
+          if (this.midiInputDot) {
+            this.midiInputDot.className =
+              inputs.length > 0
+                ? 'w-2 h-2 rounded-full bg-emerald-400 shadow-sm shadow-emerald-400'
+                : 'w-2 h-2 rounded-full bg-slate-500';
+          }
+        }
+
+        if (this.midiOutputSelect) {
+          const prev = this.midiOutputSelect.value;
+          this.midiOutputSelect.replaceChildren();
+          const noneOpt = document.createElement('option');
+          noneOpt.value = '';
+          noneOpt.textContent = 'No Output';
+          this.midiOutputSelect.appendChild(noneOpt);
+
+          const outputs = Array.from(midiAccess.outputs.values());
+          for (const output of outputs) {
+            const opt = document.createElement('option');
+            opt.value = output.id;
+            opt.textContent = output.name || 'MIDI Output';
+            this.midiOutputSelect.appendChild(opt);
+          }
+
+          if (prev && midiAccess.outputs.has(prev)) {
+            this.midiOutputSelect.value = prev;
+          }
+          if (this.midiOutputDot) {
+            this.midiOutputDot.className =
+              outputs.length > 0
+                ? 'w-2 h-2 rounded-full bg-emerald-400 shadow-sm shadow-emerald-400'
+                : 'w-2 h-2 rounded-full bg-slate-500';
+          }
+        }
+      };
+
+      this.midiInputSelect?.addEventListener('change', () => {
+        if (this.audioGraph.activeMidiInput) {
+          this.audioGraph.activeMidiInput.onmidimessage = null;
+        }
+        const selectedId = this.midiInputSelect?.value ?? '';
+        const input = selectedId ? (this._midiAccess?.inputs.get(selectedId) ?? null) : null;
+        this.audioGraph.activeMidiInput = input;
+        if (input) {
+          input.onmidimessage = (event: MIDIMessageEvent) => this._handleHardwareMidiMessage(event);
+        }
+      });
+
+      this.midiOutputSelect?.addEventListener('change', () => {
+        const selectedId = this.midiOutputSelect?.value ?? '';
+        const output = selectedId ? (this._midiAccess?.outputs.get(selectedId) ?? null) : null;
+        this.audioGraph.activeMidiOutput = output
+          ? wrapNativeMidiOutput(output, () => this.midiLatencyCompensationMs)
+          : null;
+      });
+
+      midiAccess.onstatechange = updateDevices;
+      updateDevices();
+    } catch {
+      // Hardware MIDI permission denied or unavailable; continue gracefully.
+    }
+  }
+
+  private _handleHardwareMidiMessage(event: MIDIMessageEvent): void {
+    const data = event.data;
+    if (!data || data.length < 3) return;
+    const status = data[0] & 0xf0;
+    const data1 = data[1];
+    const data2 = data[2];
+
+    const audioNow = typeof Tone !== 'undefined' ? Tone.now() : 0;
+    const scheduledTime = Math.max(audioNow, audioNow + this.midiLatencyCompensationMs / 1000);
+
+    if (status === 0x90 && data2 > 0) {
+      const noteName = midiNoteToName(data1);
+      this.audioGraph.onMidiNoteOn(1, noteName, data2 / 127, scheduledTime);
+      this.sendLiveMidiNote(data1, data2, true, 0);
+    } else if (status === 0x80 || (status === 0x90 && data2 === 0)) {
+      this.audioGraph.onMidiNoteOff(1, null, scheduledTime);
+      this.sendLiveMidiNote(data1, 0, false, 0);
+    } else if (status === 0xb0) {
+      const parameterId = this.audioGraph.getMidiControlParameter(data1);
+      if (parameterId) {
+        const rangedValue = this.audioGraph.convertNormalizedValue(parameterId, data2 / 127);
+        this.applyDeviceParameterChange(parameterId, rangedValue);
+      }
+    }
+  }
+
   init(): void {
     if (typeof lucide !== 'undefined' && lucide?.createIcons) {
       lucide.createIcons();
@@ -952,6 +1070,7 @@ export class JamConnectApp {
     this._mirrorBpmToUiAndTone(this._offlineBpm);
     this.sequencer?.render();
     this.scheduler.start();
+    this._initWebMidi();
   }
 
   drawStep(stepIdx: number, _time: number): void {

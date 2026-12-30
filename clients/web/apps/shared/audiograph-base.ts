@@ -289,7 +289,7 @@ export class AudioGraphBase {
     instrument?.triggerAttack?.(note, velocity, time);
   }
 
-  onMidiNoteOff(channel: number, note: string | number, time?: number): void {
+  onMidiNoteOff(channel: number, note?: string | number, time?: number): void {
     const instrument = this.getInstrumentByMidiChannel(channel);
     instrument?.triggerRelease?.(note, time);
   }

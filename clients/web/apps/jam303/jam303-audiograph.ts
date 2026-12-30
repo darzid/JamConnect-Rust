@@ -244,6 +244,14 @@ export class Jam303AudioGraph extends AudioGraphBase {
     return true;
   }
 
+  override onMidiNoteOn(channel: number, note: string | number, velocity: number, time ? : number): void {
+    this.start303Note(note, velocity < 100, time);
+  }
+  
+  override onMidiNoteOff(channel: number, note ? : string | number, time ? : number): void {
+    this.stop303Note(time);
+  }
+  
   play303StepNote(
     noteFreq: string | number,
     accent: boolean,
