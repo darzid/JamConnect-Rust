@@ -624,22 +624,44 @@
 
         <!-- MODULE 06: MIDI -->
         <section id="panel-midi" title="MIDI" class="module-panel hidden hw-panel rounded-lg p-3 sm:p-4 flex flex-col justify-between gap-3">
-          <div class="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+          <div class="flex flex-col gap-3">
             <div>
               <h2 class="font-display-hw text-sm font-bold tracking-wider text-white flex items-center gap-2">
                 <span class="led on-cyan"></span>
-                MIDI INPUT
+                MIDI I/O &amp; CLOCK
               </h2>
-              <p class="font-mono-tech text-[10px] text-oled-on-surface/75 mt-0.5">SELECT EXTERNAL MIDI CONTROLLER</p>
+              <p class="font-mono-tech text-[10px] text-oled-on-surface/75 mt-0.5">SELECT EXTERNAL MIDI INPUT, OUTPUT &amp; CLOCK LATENCY OFFSET</p>
             </div>
 
-            <div class="oled-bezel flex items-center gap-2 px-3 py-2 rounded-lg">
-              <span id="midi-dot" class="w-2 h-2 rounded-full bg-oled-outline"></span>
-              <span class="text-[10px] font-mono-tech uppercase text-oled-on-surface/70">MIDI:</span>
-              <select id="midi-input-select" class="bg-oled-surface-elevated text-oled-green font-mono-tech text-xs px-2 py-1 rounded border border-oled-outline outline-none">
-                <option value="">No MIDI Device</option>
-              </select>
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+              <label class="oled-bezel flex flex-col gap-1.5 px-3 py-2 rounded-lg">
+                <span class="flex items-center gap-2 text-[10px] font-mono-tech uppercase text-oled-on-surface/70">
+                  <span id="midi-dot" class="w-2 h-2 rounded-full bg-slate-500"></span>
+                  MIDI INPUT
+                </span>
+                <select id="midi-input-select" class="bg-oled-surface-elevated text-oled-green font-mono-tech text-xs px-2 py-1.5 rounded border border-oled-outline outline-none">
+                  <option value="">No MIDI Input</option>
+                </select>
+              </label>
+
+              <label class="oled-bezel flex flex-col gap-1.5 px-3 py-2 rounded-lg">
+                <span class="flex items-center gap-2 text-[10px] font-mono-tech uppercase text-oled-on-surface/70">
+                  <span id="midi-output-dot" class="w-2 h-2 rounded-full bg-slate-500"></span>
+                  MIDI OUTPUT
+                </span>
+                <select id="midi-output-select" class="bg-oled-surface-elevated text-oled-green font-mono-tech text-xs px-2 py-1.5 rounded border border-oled-outline outline-none">
+                  <option value="">No MIDI Output</option>
+                </select>
+              </label>
             </div>
+
+            <label class="oled-bezel flex flex-col gap-1.5 px-3 py-2 rounded-lg">
+              <span class="flex items-center gap-2 text-[10px] font-mono-tech uppercase text-oled-on-surface/70">
+                MIDI LATENCY COMPENSATION:
+                <output id="latency-compensation-value" class="text-oled-green">0</output> ms
+              </span>
+              <input type="range" id="latency-compensation" min="-100" max="100" value="0" step="1" class="w-full">
+            </label>
           </div>
         </section>
 

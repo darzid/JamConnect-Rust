@@ -106,6 +106,12 @@ export class App {
       callbacks: {
         onStep: (stepIdx) => this.modules.sequencer.updatePlayhead(stepIdx),
         onTrackHit: (trackIdx) => this.pulseTrackLed(trackIdx),
+        onTrackMidiTrigger: (trackIdx, velocity, audioTimeSec) => {
+          const midiNote = trackIndexToMidiNote(trackIdx);
+          if (midiNote === null) return;
+          const vel7 = Math.max(1, Math.min(127, Math.round(velocity * 127)));
+          this.bridge?.hardwareMidi.sendNoteTrigger(midiNote, vel7, 0.05, 0, audioTimeSec);
+        },
         onActivity: () => this.scope.wake(),
         onStatusChange: (text, ledClass) => this.setAudioStatus(text, ledClass),
         onAudioReady: () => {
@@ -151,6 +157,7 @@ export class App {
       appType: 'jam-breakz',
       defaultDisplayName: 'JamBREAKZ',
       defaultBpm: 136,
+      themeColorName: 'emerald',
       jamTabContainerId: 'jam-tab-root',
       params: jambreakzParameters,
       patternCodec: jambreakzPatternCodec,
@@ -171,6 +178,16 @@ export class App {
         applyRemotePatternState: (patternState) => this._applyRemotePatternState(patternState),
         applyRemoteParameter: (parameterId, value) => this._applyRemoteParameter(parameterId, value),
         onRemoteMidiNote: (input) => this._handleRemoteMidiNote(input),
+        onHardwareMidiNote: (input) => {
+          if (!input.isOn || !this.state.audioReady) return;
+          const trackIdx = midiNoteToTrackIndex(input.note);
+          if (trackIdx === null) return;
+          const vel = Math.max(0.05, Math.min(1.0, input.velocity / 127));
+          this.audio.triggerTrackSample(trackIdx, input.scheduledAudioTimeSec, {
+            velocity: vel,
+            fromMidiInput: true,
+          });
+        },
         captureAppSnapshot: () => this.captureAppSnapshot(),
         restoreAppSnapshot: (snapshot) => this.restoreAppSnapshot(snapshot),
       },

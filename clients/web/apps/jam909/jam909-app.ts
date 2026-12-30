@@ -259,7 +259,17 @@ export class Jam909App extends JamConnectApp {
     _duration: string | number,
     time: number,
   ): void {
-    this.playDrum(instrumentName, time, Boolean(stepData.accent));
+    const isAccent = Boolean(stepData.accent);
+    this.playDrum(instrumentName, time, isAccent);
+    if (isDrumInstrumentName(instrumentName)) {
+      this.hardwareMidi.sendNoteTrigger(
+        DRUM_TO_MIDI_NOTE[instrumentName],
+        isAccent ? 127 : 96,
+        0.05,
+        0,
+        time,
+      );
+    }
   }
 
   playDrum(instrumentName: string, time: number, accent: boolean): void {
@@ -399,6 +409,13 @@ export class Jam909App extends JamConnectApp {
           const now = typeof Tone !== 'undefined' ? Tone.now() : 0;
           this.playDrum(inst, now, false);
           this.sendLiveMidiNote(DRUM_TO_MIDI_NOTE[inst], PAD_TRIGGER_VELOCITY, true);
+          this.hardwareMidi.sendNoteTrigger(
+            DRUM_TO_MIDI_NOTE[inst],
+            PAD_TRIGGER_VELOCITY,
+            0.05,
+            0,
+            now,
+          );
         })();
       });
     });

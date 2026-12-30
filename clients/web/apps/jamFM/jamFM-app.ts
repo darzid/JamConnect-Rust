@@ -1,4 +1,5 @@
 import { LevelMeter } from '../shared/controls/level-meter.ts';
+import { resolveNoteDurationSeconds } from '../shared/hardware-midi.ts';
 import { JamConnectApp } from '../shared/jamconnect-app.ts';
 import type { AudioParameterDefinition, SequencerStep } from '../shared/types.ts';
 import { JamFMAudioGraph } from './jamFM-audiograph.ts';
@@ -13,8 +14,7 @@ import { JamFMSequencer } from './jamFM-sequencer.ts';
 export class JamFMApp extends JamConnectApp {
   readonly fmAudioGraph: JamFMAudioGraph;
   readonly fmSequencer: JamFMSequencer;
-  private _activeMidiInput: MIDIInput | null = null;
-  private _midiAccess: MIDIAccess | null = null;
+  private _activeHardwareMidiNote: number | null = null;
 
   constructor() {
     const audioGraph = new JamFMAudioGraph();
@@ -48,7 +48,13 @@ export class JamFMApp extends JamConnectApp {
     this.fmSequencer.onLiveNote = (note, velocity, isOn) => {
       const midiNote = noteNameToMidi(note);
       if (midiNote !== null) {
-        this.sendLiveMidiNote(midiNote, Math.round(velocity * 127), isOn, 0);
+        const vel7 = Math.max(1, Math.min(127, Math.round(velocity * 127)));
+        this.sendLiveMidiNote(midiNote, isOn ? vel7 : 0, isOn, 0);
+        if (isOn) {
+          this.hardwareMidi.sendNoteOn(midiNote, vel7, 0);
+        } else {
+          this.hardwareMidi.sendNoteOff(midiNote, 0);
+        }
       }
     };
     this.sequencer = this.fmSequencer;
@@ -168,94 +174,50 @@ export class JamFMApp extends JamConnectApp {
     const fmStep = stepData as JamFMStep;
     const velocity = typeof fmStep.velocity === 'number' ? fmStep.velocity : fmStep.accent ? 1 : 0.8;
     const stepDuration = fmStep.duration ?? duration;
-    this.fmAudioGraph.playNote(note, velocity, Boolean(fmStep.slide), stepDuration, time);
+    const isSlide = Boolean(fmStep.slide);
+    this.fmAudioGraph.playNote(note, velocity, isSlide, stepDuration, time);
+
+    const midiNote = typeof note === 'number' ? note : noteNameToMidi(note);
+    if (midiNote !== null) {
+      const vel7 = Math.max(1, Math.min(127, Math.round(velocity * 127)));
+      const baseSec = resolveNoteDurationSeconds(stepDuration, this.currentBpm);
+      const midiDurationSec = isSlide ? baseSec * 1.2 : baseSec * 0.9;
+      this.hardwareMidi.sendNoteTrigger(midiNote, vel7, midiDurationSec, 0, time);
+    }
+  }
+
+  override async onHardwareMidiNoteOn(
+    channel: number,
+    note: number,
+    velocity: number,
+  ): Promise<void> {
+    await this.fmAudioGraph.initializeAudio();
+    const audioNow = typeof Tone !== 'undefined' ? Tone.now() : 0;
+    const scheduledTime = Math.max(
+      audioNow,
+      audioNow + this.hardwareMidi.latencyCompensationMs / 1000,
+    );
+    this._activeHardwareMidiNote = note;
+    this.fmAudioGraph.startNote(midiNoteToName(note), velocity / 127, scheduledTime);
+    this.sendLiveMidiNote(note, velocity, true, channel);
+  }
+
+  override onHardwareMidiNoteOff(channel: number, note: number): void {
+    if (this._activeHardwareMidiNote === null || this._activeHardwareMidiNote === note) {
+      this._activeHardwareMidiNote = null;
+      const audioNow = typeof Tone !== 'undefined' ? Tone.now() : 0;
+      const scheduledTime = Math.max(
+        audioNow,
+        audioNow + this.hardwareMidi.latencyCompensationMs / 1000,
+      );
+      this.fmAudioGraph.stopNote(scheduledTime);
+    }
+    this.sendLiveMidiNote(note, 0, false, channel);
   }
 
   override init(): void {
     this.setupParameterControls();
     super.init();
-    void this._setupWebMidiInput();
-  }
-
-  private async _setupWebMidiInput(): Promise<void> {
-    if (!this.midiInputSelect || typeof navigator === 'undefined' || !navigator.requestMIDIAccess) {
-      return;
-    }
-    try {
-      const access = await navigator.requestMIDIAccess();
-      this._midiAccess = access;
-      this._populateMidiInputs();
-      access.onstatechange = () => this._populateMidiInputs();
-      this.midiInputSelect.addEventListener('change', () => {
-        this._bindSelectedMidiInput(this.midiInputSelect?.value ?? '');
-      });
-    } catch {
-      // Web MIDI denied or unavailable (e.g., headless browser).
-    }
-  }
-
-  private _populateMidiInputs(): void {
-    if (!this.midiInputSelect || !this._midiAccess) return;
-    const prevValue = this.midiInputSelect.value;
-    this.midiInputSelect.replaceChildren();
-    const emptyOpt = document.createElement('option');
-    emptyOpt.value = '';
-    emptyOpt.textContent = 'No MIDI Device';
-    this.midiInputSelect.appendChild(emptyOpt);
-
-    this._midiAccess.inputs.forEach((input) => {
-      const opt = document.createElement('option');
-      opt.value = input.id;
-      opt.textContent = input.name || input.id;
-      this.midiInputSelect!.appendChild(opt);
-    });
-
-    if (prevValue && this._midiAccess.inputs.has(prevValue)) {
-      this.midiInputSelect.value = prevValue;
-    }
-    this._bindSelectedMidiInput(this.midiInputSelect.value);
-  }
-
-  private _bindSelectedMidiInput(inputId: string): void {
-    if (this._activeMidiInput) {
-      this._activeMidiInput.onmidimessage = null;
-      this._activeMidiInput = null;
-    }
-    const nextInput = inputId ? this._midiAccess?.inputs.get(inputId) ?? null : null;
-    if (!nextInput) {
-      this._setMidiDotActive(false);
-      return;
-    }
-    this._activeMidiInput = nextInput;
-    this._setMidiDotActive(true);
-    nextInput.onmidimessage = (event: MIDIMessageEvent) => {
-      const data = event.data;
-      if (!data || data.length < 3) return;
-      const status = data[0] & 0xf0;
-      const d1 = data[1];
-      const d2 = data[2];
-
-      if (status === 0x90 && d2 > 0) {
-        void this.fmAudioGraph.initializeAudio().then(() => {
-          this.fmAudioGraph.startNote(midiNoteToName(d1), d2 / 127, Tone.now());
-          this.sendLiveMidiNote(d1, d2, true, 0);
-        });
-      } else if (status === 0x80 || (status === 0x90 && d2 === 0)) {
-        this.fmAudioGraph.stopNote(Tone.now());
-        this.sendLiveMidiNote(d1, 0, false, 0);
-      } else if (status === 0xb0) {
-        const decoded = this.ccBridge.decodeCcToParam(d1, d2, false);
-        if (decoded) {
-          this.applyDeviceParameterChange(decoded.parameterId, decoded.value);
-        }
-      }
-    };
-  }
-
-  private _setMidiDotActive(active: boolean): void {
-    if (!this.midiInputDot) return;
-    this.midiInputDot.classList.toggle('bg-oled-green', active);
-    this.midiInputDot.classList.toggle('bg-slate-500', !active);
   }
 }
 

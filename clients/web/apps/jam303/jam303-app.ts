@@ -1,9 +1,9 @@
-import type { IMidiOutput } from '../shared/audiograph-base.ts';
 import { ReductionMeter } from '../shared/controls/reduction-meter.ts';
+import { resolveNoteDurationSeconds } from '../shared/hardware-midi.ts';
 import { JamConnectApp } from '../shared/jamconnect-app.ts';
 import type { AudioParameterDefinition, SequencerStep } from '../shared/types.ts';
 import { Jam303AudioGraph } from './jam303-audiograph.ts';
-import { jam303PatternCodec, midiNoteToName } from './jam303-codec.ts';
+import { jam303PatternCodec, midiNoteToName, noteNameToMidi } from './jam303-codec.ts';
 import { Jam303Sequencer } from './jam303-sequencer.ts';
 
 function filterOutliers(valuesInput: number[]): { filtered: number[]; outliers: number[] } {
@@ -18,24 +18,6 @@ function filterOutliers(valuesInput: number[]): { filtered: number[]; outliers: 
   return { filtered: filtered.length > 0 ? filtered : values, outliers };
 }
 
-function wrapNativeMidiOutput(output: MIDIOutput, getLatencyOffsetMs: () => number): IMidiOutput {
-  return {
-    id: output.id,
-    name: output.name ?? 'MIDI Output',
-    send(data: number[], time?: number): void {
-      const offsetMs = getLatencyOffsetMs();
-      const targetTime = (time ?? performance.now()) + offsetMs;
-      output.send(data, targetTime);
-    },
-    sendControlChange(ccNumber: number, midiValue: number, channel: number): void {
-      const ch = Math.max(0, Math.min(15, (channel - 1) | 0));
-      const cc = Math.max(0, Math.min(127, Math.round(ccNumber)));
-      const val = Math.max(0, Math.min(127, Math.round(midiValue)));
-      this.send([0xb0 | ch, cc, val]);
-    },
-  };
-}
-
 export class Jam303App extends JamConnectApp {
   declare audioGraph: Jam303AudioGraph;
   readonly jam303Sequencer: Jam303Sequencer;
@@ -43,16 +25,19 @@ export class Jam303App extends JamConnectApp {
   compReductionMeter: ReductionMeter | null = null;
   limiterReductionMeter: ReductionMeter | null = null;
 
-  /** Hardware MIDI latency compensation slider state (independent from JamConnect audio latency comp). */
-  midiLatencyCompensationMs = 0;
-
   private _tempoClicks: number[] = [];
   private _tempoClickIntervals: number[] = [];
   private _tempoClickTimer: number | null = null;
-  private _midiAccess: MIDIAccess | null = null;
-  private _midiLatencySlider: HTMLInputElement | null = null;
-  private _midiLatencyOutput: HTMLElement | null = null;
+  private _activeHardwareMidiNote: number | null = null;
   private _initialized = false;
+
+  get midiLatencyCompensationMs(): number {
+    return this.hardwareMidi.latencyCompensationMs;
+  }
+
+  set midiLatencyCompensationMs(ms: number) {
+    this.hardwareMidi.latencyCompensationMs = ms;
+  }
 
   constructor() {
     const audioGraph = new Jam303AudioGraph();
@@ -115,7 +100,6 @@ export class Jam303App extends JamConnectApp {
     }
 
     this._setupTapTempo();
-    this._setupHardwareMidiLatencySlider();
   }
 
   private _setupTapTempo(): void {
@@ -180,27 +164,6 @@ export class Jam303App extends JamConnectApp {
         }
       }, resetThresholdMs);
     });
-  }
-
-  private _setupHardwareMidiLatencySlider(): void {
-    this._midiLatencySlider = document.getElementById(
-      'latency-compensation',
-    ) as HTMLInputElement | null;
-    this._midiLatencyOutput = document.getElementById('latency-compensation-value');
-
-    if (this._midiLatencySlider) {
-      this.midiLatencyCompensationMs = Number(this._midiLatencySlider.value) || 0;
-      if (this._midiLatencyOutput) {
-        this._midiLatencyOutput.textContent = String(this.midiLatencyCompensationMs);
-      }
-      this._midiLatencySlider.addEventListener('input', () => {
-        const val = Number(this._midiLatencySlider?.value ?? 0);
-        this.midiLatencyCompensationMs = Number.isFinite(val) ? val : 0;
-        if (this._midiLatencyOutput) {
-          this._midiLatencyOutput.textContent = String(this.midiLatencyCompensationMs);
-        }
-      });
-    }
   }
 
   override createParameterKnob(
@@ -325,131 +288,47 @@ export class Jam303App extends JamConnectApp {
     time: number,
   ): void {
     if (note === undefined) return;
-    this.audioGraph.play303StepNote(
-      note,
-      Boolean(stepData.accent),
-      Boolean(stepData.slide),
-      duration,
-      time,
-    );
-  }
+    const isAccent = Boolean(stepData.accent);
+    const isSlide = Boolean(stepData.slide);
+    this.audioGraph.play303StepNote(note, isAccent, isSlide, duration, time);
 
-  private async _initWebMidi(): Promise<void> {
-    if (typeof navigator === 'undefined' || typeof navigator.requestMIDIAccess !== 'function') {
-      return;
-    }
-
-    try {
-      const midiAccess = await navigator.requestMIDIAccess();
-      this._midiAccess = midiAccess;
-
-      const updateDevices = (): void => {
-        if (this.midiInputSelect) {
-          const prev = this.midiInputSelect.value;
-          this.midiInputSelect.replaceChildren();
-          const noneOpt = document.createElement('option');
-          noneOpt.value = '';
-          noneOpt.textContent = 'No Input';
-          this.midiInputSelect.appendChild(noneOpt);
-
-          const inputs = Array.from(midiAccess.inputs.values());
-          for (const input of inputs) {
-            const opt = document.createElement('option');
-            opt.value = input.id;
-            opt.textContent = input.name || 'MIDI Input';
-            this.midiInputSelect.appendChild(opt);
-          }
-
-          if (prev && midiAccess.inputs.has(prev)) {
-            this.midiInputSelect.value = prev;
-          }
-          if (this.midiInputDot) {
-            this.midiInputDot.className =
-              inputs.length > 0
-                ? 'w-2 h-2 rounded-full bg-emerald-400 shadow-sm shadow-emerald-400'
-                : 'w-2 h-2 rounded-full bg-slate-500';
-          }
-        }
-
-        if (this.midiOutputSelect) {
-          const prev = this.midiOutputSelect.value;
-          this.midiOutputSelect.replaceChildren();
-          const noneOpt = document.createElement('option');
-          noneOpt.value = '';
-          noneOpt.textContent = 'No Output';
-          this.midiOutputSelect.appendChild(noneOpt);
-
-          const outputs = Array.from(midiAccess.outputs.values());
-          for (const output of outputs) {
-            const opt = document.createElement('option');
-            opt.value = output.id;
-            opt.textContent = output.name || 'MIDI Output';
-            this.midiOutputSelect.appendChild(opt);
-          }
-
-          if (prev && midiAccess.outputs.has(prev)) {
-            this.midiOutputSelect.value = prev;
-          }
-          if (this.midiOutputDot) {
-            this.midiOutputDot.className =
-              outputs.length > 0
-                ? 'w-2 h-2 rounded-full bg-emerald-400 shadow-sm shadow-emerald-400'
-                : 'w-2 h-2 rounded-full bg-slate-500';
-          }
-        }
-      };
-
-      this.midiInputSelect?.addEventListener('change', () => {
-        if (this.audioGraph.activeMidiInput) {
-          this.audioGraph.activeMidiInput.onmidimessage = null;
-        }
-        const selectedId = this.midiInputSelect?.value ?? '';
-        const input = selectedId ? (this._midiAccess?.inputs.get(selectedId) ?? null) : null;
-        this.audioGraph.activeMidiInput = input;
-        if (input) {
-          input.onmidimessage = (event: MIDIMessageEvent) => this._handleHardwareMidiMessage(event);
-        }
-      });
-
-      this.midiOutputSelect?.addEventListener('change', () => {
-        const selectedId = this.midiOutputSelect?.value ?? '';
-        const output = selectedId ? (this._midiAccess?.outputs.get(selectedId) ?? null) : null;
-        this.audioGraph.activeMidiOutput = output
-          ? wrapNativeMidiOutput(output, () => this.midiLatencyCompensationMs)
-          : null;
-      });
-
-      midiAccess.onstatechange = updateDevices;
-      updateDevices();
-    } catch {
-      // Hardware MIDI permission denied or unavailable; continue gracefully.
+    const midiNote = noteNameToMidi(note);
+    if (midiNote !== null) {
+      const baseSec = resolveNoteDurationSeconds(duration, this.currentBpm);
+      // Extend gate slightly on slide steps so hardware 303 synths trigger legato glide.
+      const midiDurationSec = isSlide ? baseSec * 1.25 : baseSec * 0.85;
+      this.hardwareMidi.sendNoteTrigger(midiNote, isAccent ? 127 : 100, midiDurationSec, 0, time);
     }
   }
 
-  private _handleHardwareMidiMessage(event: MIDIMessageEvent): void {
-    const data = event.data;
-    if (!data || data.length < 3) return;
-    const status = data[0] & 0xf0;
-    const data1 = data[1];
-    const data2 = data[2];
-
+  override async onHardwareMidiNoteOn(
+    channel: number,
+    note: number,
+    velocity: number,
+  ): Promise<void> {
+    await this.audioGraph.initializeAudio();
     const audioNow = typeof Tone !== 'undefined' ? Tone.now() : 0;
-    const scheduledTime = Math.max(audioNow, audioNow + this.midiLatencyCompensationMs / 1000);
+    const scheduledTime = Math.max(
+      audioNow,
+      audioNow + this.hardwareMidi.latencyCompensationMs / 1000,
+    );
+    const slide = this._activeHardwareMidiNote !== null && this._activeHardwareMidiNote !== note;
+    this._activeHardwareMidiNote = note;
+    this.audioGraph.start303Note(midiNoteToName(note), velocity > 100, scheduledTime, slide);
+    this.sendLiveMidiNote(note, velocity, true, channel);
+  }
 
-    if (status === 0x90 && data2 > 0) {
-      const noteName = midiNoteToName(data1);
-      this.audioGraph.start303Note(noteName, data2 > 100, scheduledTime, false);
-      this.sendLiveMidiNote(data1, data2, true, 0);
-    } else if (status === 0x80 || (status === 0x90 && data2 === 0)) {
+  override onHardwareMidiNoteOff(channel: number, note: number): void {
+    if (this._activeHardwareMidiNote === null || this._activeHardwareMidiNote === note) {
+      this._activeHardwareMidiNote = null;
+      const audioNow = typeof Tone !== 'undefined' ? Tone.now() : 0;
+      const scheduledTime = Math.max(
+        audioNow,
+        audioNow + this.hardwareMidi.latencyCompensationMs / 1000,
+      );
       this.audioGraph.stop303Note(scheduledTime);
-      this.sendLiveMidiNote(data1, 0, false, 0);
-    } else if (status === 0xb0) {
-      const parameterId = this.audioGraph.getMidiControlParameter(data1);
-      if (parameterId) {
-        const rangedValue = this.audioGraph.convertNormalizedValue(parameterId, data2 / 127);
-        this.applyDeviceParameterChange(parameterId, rangedValue);
-      }
     }
+    this.sendLiveMidiNote(note, 0, false, channel);
   }
 
   override init(): void {
@@ -457,7 +336,6 @@ export class Jam303App extends JamConnectApp {
     this._initialized = true;
     this.setupParameterControls();
     super.init();
-    void this._initWebMidi();
   }
 }
 

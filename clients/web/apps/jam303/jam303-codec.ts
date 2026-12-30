@@ -144,3 +144,20 @@ export function midiNoteToName(midiNote: number): string {
   const octave = Math.floor(clamped / 12) - 1;
   return `${noteName}${octave}`;
 }
+
+/**
+ * Convert a Tone.js note name (e.g. `"C2"`, `"F#3"`) or MIDI number to a MIDI note (`0..127`).
+ */
+export function noteNameToMidi(note: string | number): number | null {
+  if (typeof note === 'number') {
+    return Number.isInteger(note) && note >= 0 && note <= 127 ? note : null;
+  }
+  const match = /^([A-Ga-g])(#?)(-?\d+)$/.exec(note.trim());
+  if (!match) return null;
+  const pitchName = `${match[1].toUpperCase()}${match[2]}`;
+  const noteIdx = JAM303_NOTES.indexOf(pitchName as (typeof JAM303_NOTES)[number]);
+  if (noteIdx < 0) return null;
+  const octave = Number(match[3]);
+  const midi = (octave + 1) * 12 + noteIdx;
+  return midi >= 0 && midi <= 127 ? midi : null;
+}

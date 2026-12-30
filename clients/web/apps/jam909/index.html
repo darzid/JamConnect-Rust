@@ -372,6 +372,14 @@
                   <option value="">No MIDI Device</option>
                 </select>
               </label>
+
+              <label class="flex flex-col gap-gutter-xs">
+                <span class="flex items-center gap-2 font-label text-label-sm uppercase tracking-wider text-oled-on-surface">
+                  MIDI LATENCY COMPENSATION:
+                  <output id="latency-compensation-value">0</output> ms
+                </span>
+                <input type="range" id="latency-compensation" min="-100" max="100" value="0" step="1">
+              </label>
             </div>
           </div>
 

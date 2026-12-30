@@ -21,6 +21,7 @@ import { Switch } from './controls/switch.ts';
 import { TabControl } from './controls/tabcontrol.ts';
 import { Toggle } from './controls/toggle.ts';
 import { Visualizer } from './controls/visualizer.ts';
+import { HardwareMidiManager, resolveNoteDurationSeconds } from './hardware-midi.ts';
 import { JamTabController } from './jam-tab.ts';
 import { ParameterCcBridge } from './param-cc-bridge.ts';
 import type { SequencerBase } from './sequencer-base.ts';
@@ -72,6 +73,7 @@ export class JamConnectApp {
   readonly controller: JamConnectController;
   readonly jamTab: JamTabController;
   readonly scheduler: ClockLookaheadScheduler;
+  readonly hardwareMidi: HardwareMidiManager;
 
   currentStep = 0;
   parameterControls: ParameterControlsRegistry = {
@@ -149,6 +151,47 @@ export class JamConnectApp {
       document.getElementById('midi-input-dot') ?? document.getElementById('midi-dot');
     this.midiOutputDot = document.getElementById('midi-output-dot');
 
+    this.hardwareMidi = new HardwareMidiManager({
+      themeColorName: this.themeColorName,
+      elements: {
+        inputSelect: this.midiInputSelect,
+        outputSelect: this.midiOutputSelect,
+        inputDot: this.midiInputDot,
+        outputDot: this.midiOutputDot,
+      },
+      getAudioContext: () => this.audioGraph.getAudioContext(),
+      callbacks: {
+        onMidiStart: () => {
+          void this.play();
+        },
+        onMidiContinue: () => {
+          void this.play();
+        },
+        onMidiStop: () => {
+          this.stop();
+        },
+        onMidiClockBpm: (bpm) => {
+          this.updateBpm(bpm);
+        },
+        onMidiNoteOn: (channel, note, velocity) => {
+          void this.onHardwareMidiNoteOn(channel, note, velocity);
+        },
+        onMidiNoteOff: (channel, note) => {
+          this.onHardwareMidiNoteOff(channel, note);
+        },
+        onMidiCC: (_channel, cc, value) => {
+          const decoded = this.ccBridge.decodeCcToParam(cc, value, false);
+          if (decoded) {
+            this.applyDeviceParameterChange(decoded.parameterId, decoded.value);
+          }
+        },
+        onDevicesChanged: (input) => {
+          this.audioGraph.activeMidiInput = input as unknown as MIDIInput | null;
+          this.audioGraph.activeMidiOutput = this.hardwareMidi.activeOutputAdapter;
+        },
+      },
+    });
+
     this.tabControl = new TabControl();
     this.tabControl.render();
 
@@ -175,7 +218,7 @@ export class JamConnectApp {
           if (!ctx || !sourceNode) return null;
           return { ctx, sourceNode, label: `${this.jamTab.getDisplayName()} (Local)` };
         },
-        getCurrentBpm: () => (this.isConnected ? this._connector!.getClockReading().bpm : this._offlineBpm),
+        getCurrentBpm: () => this.currentBpm,
         captureAppSnapshot: () => this.captureAppSnapshot(),
         restoreAppSnapshot: (snapshot) => this.restoreAppSnapshot(snapshot),
       },
@@ -196,6 +239,10 @@ export class JamConnectApp {
       getAudioNowSec: () => (typeof Tone !== 'undefined' ? Tone.now() : 0),
       onMirrorBpm: (bpm) => this._mirrorBpmToUiAndTone(bpm),
       onPlayingChanged: (isPlaying) => this.updateTransportUI(isPlaying),
+      onClockStart: (perfTimeMs, sixteenthPosition) =>
+        this.hardwareMidi.sendClockStart(perfTimeMs, sixteenthPosition),
+      onClockPulse: (perfTimeMs) => this.hardwareMidi.sendClockPulse(perfTimeMs),
+      onClockStop: (perfTimeMs) => this.hardwareMidi.sendClockStop(perfTimeMs),
       onStep: (stepIdx, audioTimeSec) => this.playStep(stepIdx, audioTimeSec),
       onDrawStep: (stepIdx, audioTimeSec) => {
         if (typeof Tone !== 'undefined' && Tone.Draw?.schedule) {
@@ -236,6 +283,14 @@ export class JamConnectApp {
       return this._connector!.getClockReading().isPlaying;
     }
     return this._offlinePlaying;
+  }
+
+  get currentBpm(): number {
+    if (this.isConnected) {
+      const bpm = this._connector!.getClockReading().bpm;
+      if (Number.isFinite(bpm) && bpm > 0) return bpm;
+    }
+    return this._offlineBpm;
   }
 
   get hasTransportPermission(): boolean {
@@ -325,6 +380,7 @@ export class JamConnectApp {
     this._connector?.setRemoteAudioCallback(null);
     this._connector = null;
     this._offlinePlaying = false;
+    this.scheduler.tick();
     this.scheduler.reset();
     this.controller.disconnect();
     this.jamTab.resetAudioMixer();
@@ -368,6 +424,7 @@ export class JamConnectApp {
       case 'transportChanged':
         this._mirrorBpmToUiAndTone(event.transport.bpm);
         this.updateTransportUI(event.transport.isPlaying);
+        this.scheduler.tick();
         break;
       case 'hostDisconnected':
         this.disconnectSession();
@@ -766,20 +823,22 @@ export class JamConnectApp {
 
   onParameterChange(
     parameterId: string,
-    def: AudioParameterDefinition,
+    _def: AudioParameterDefinition,
     parameterValue: unknown,
     _parameterDisplayValue: string | null = null,
   ): void {
     this.audioGraph.updateParameterValue(parameterId, parameterValue);
 
-    if (this.audioGraph.activeMidiOutput && typeof def.midiControlMapping === 'number') {
-      const midiVal = this.audioGraph.getMidiValue(parameterId, Number(parameterValue));
-      this.audioGraph.activeMidiOutput.sendControlChange(def.midiControlMapping, midiVal, 1);
-    }
+    const encoded = this.ccBridge.encodeParamToCc(parameterId, parameterValue);
+    if (encoded) {
+      if (!this.hardwareMidi.isApplyingHardwareMidiInput) {
+        const value7 = encoded.is14bit
+          ? Math.round((encoded.value / 16_383) * 127)
+          : encoded.value;
+        this.hardwareMidi.sendControlChange(encoded.cc, value7, 0);
+      }
 
-    if (!this.isApplyingRemoteUpdate && this.isConnected && this.hasSendCcPermission) {
-      const encoded = this.ccBridge.encodeParamToCc(parameterId, parameterValue);
-      if (encoded) {
+      if (!this.isApplyingRemoteUpdate && this.isConnected && this.hasSendCcPermission) {
         this._connector?.sendMidiCC('broadcast', 0, encoded.cc, encoded.value, encoded.is14bit);
         const grantedTargets = this.controller.getState().paramControl.activeGrantsAsRequester;
         for (const targetId of grantedTargets) {
@@ -788,6 +847,66 @@ export class JamConnectApp {
         }
       }
     }
+  }
+
+  /**
+   * Default handler for incoming hardware MIDI Note On messages.
+   * Subclasses may override for synth-specific voice/legato behavior.
+   */
+  async onHardwareMidiNoteOn(channel: number, note: number, velocity: number): Promise<void> {
+    await this.audioGraph.initializeAudio();
+    const audioNow = typeof Tone !== 'undefined' ? Tone.now() : 0;
+    const scheduledTime = Math.max(
+      audioNow,
+      audioNow + this.hardwareMidi.latencyCompensationMs / 1000,
+    );
+    this.profile.noteBridge?.onRemoteMidiNote({
+      sender: 0,
+      channel,
+      note,
+      velocity,
+      isOn: true,
+      scheduledAudioTimeSec: scheduledTime,
+      isSequencerPlaying: false,
+    });
+    this.sendLiveMidiNote(note, velocity, true, channel);
+  }
+
+  /**
+   * Default handler for incoming hardware MIDI Note Off messages.
+   * Subclasses may override for mono-synth held-note tracking.
+   */
+  onHardwareMidiNoteOff(channel: number, note: number): void {
+    const audioNow = typeof Tone !== 'undefined' ? Tone.now() : 0;
+    const scheduledTime = Math.max(
+      audioNow,
+      audioNow + this.hardwareMidi.latencyCompensationMs / 1000,
+    );
+    this.profile.noteBridge?.onRemoteMidiNote({
+      sender: 0,
+      channel,
+      note,
+      velocity: 0,
+      isOn: false,
+      scheduledAudioTimeSec: scheduledTime,
+      isSequencerPlaying: false,
+    });
+    this.sendLiveMidiNote(note, 0, false, channel);
+  }
+
+  /**
+   * Convenience helper for subclasses to mirror a scheduled sequencer step note
+   * to the selected hardware MIDI output with automatic duration conversion.
+   */
+  sendHardwareMidiStepNote(
+    note: number,
+    velocity: number,
+    duration: string | number | undefined,
+    audioTimeSec: number,
+    channel = 0,
+  ): void {
+    const durationSec = resolveNoteDurationSeconds(duration, this.currentBpm);
+    this.hardwareMidi.sendNoteTrigger(note, velocity, durationSec, channel, audioTimeSec);
   }
 
   applyDeviceParameterChange(parameterId: string, value: unknown): void {
@@ -903,6 +1022,7 @@ export class JamConnectApp {
       this._offlinePlaying = true;
       this.scheduler.reset();
       this.updateTransportUI(true);
+      this.scheduler.tick();
     }
   }
 
@@ -912,6 +1032,7 @@ export class JamConnectApp {
       this.controller.stop();
     } else {
       this._offlinePlaying = false;
+      this.scheduler.tick();
       this.scheduler.reset();
       this.updateTransportUI(false);
     }
@@ -952,6 +1073,7 @@ export class JamConnectApp {
     this._mirrorBpmToUiAndTone(this._offlineBpm);
     this.sequencer?.render();
     this.scheduler.start();
+    void this.hardwareMidi.init();
   }
 
   drawStep(stepIdx: number, _time: number): void {

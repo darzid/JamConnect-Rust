@@ -2,7 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-12-25
-- **Related Issues:** `#64`, `#65`, `#66`, `#67`, `#74`, `#75`, `#76`, `#81`
+- **Related Issues:** `#64`, `#65`, `#66`, `#67`, `#74`, `#75`, `#76`, `#81`, `#105`
 
 ## Context
 The original `darzid/JamConnectDemoApps` repository hosts **Jam303**, **Jam909**, and **JamFM** (inheriting legacy `JamConnectApp`), plus standalone Tone.js apps **JamBREAKZ** and **JamBASS**, all built on legacy PeerJS, runtime SystemJS + TS4 transpilation, `qrcodejs`, `html5-qrcode`, `eruda`, and `Tone.Transport`-driven sync. Migrating each app independently would duplicate `JamConnector` session wiring, QR/text-blob pairing, latency compensation, parameter control consent, and Audio Mixer UI across five codebases.
@@ -20,10 +20,10 @@ The original `darzid/JamConnectDemoApps` repository hosts **Jam303**, **Jam909**
    - `controls/` ports `Knob`, `Switch`, `Toggle`, `TabControl`, `VisualizerBase`, `Visualizer`, `LevelMeter`, and `ReductionMeter` to strict TypeScript 5.8.
    - `audiograph-base.ts` splits `masterLevel` into a mutable local speaker gain (`localSpeakerGain`) and a lazy `MediaStreamAudioDestinationNode` tap so local monitoring can mute without interrupting outbound WebRTC `jam-audio` streaming or the local Mixer strip.
    - `sequencer-base.ts` removes all legacy `JamConnectClient` coupling and renders preset/instrument `<option>` labels strictly with `textContent`.
-   - `jam-session-bridge.ts` (`#74`) provides the composition-based `JamSessionBridge` adapter and `createMasterAudioTap(masterNode, rawCtx)` helper for standalone Tone.js apps that do not extend `JamConnectApp` / `AudioGraphBase` / `SequencerBase` (JamBREAKZ and JamBASS). It reuses `JamConnectController`, `JamTabController`, `ClockLookaheadScheduler`, `ParameterCcBridge`, and `isPatternTargetCompatible`, keeping cross-app `SchemaMismatch` protection, `#47` targeted CC consent gating, and `#62`/mixer `jam-audio` lifecycle identical across all five apps.
+   - `jam-session-bridge.ts` (`#74`) provides the composition-based `JamSessionBridge` adapter and `createMasterAudioTap(masterNode, rawCtx)` helper for standalone Tone.js apps that do not extend `JamConnectApp` / `AudioGraphBase` / `SequencerBase` (JamBREAKZ and JamBASS). It reuses `JamConnectController`, `JamTabController`, `ClockLookaheadScheduler`, `ParameterCcBridge`, `HardwareMidiManager`, and `isPatternTargetCompatible`, keeping cross-app `SchemaMismatch` protection, `#47` targeted CC consent gating, `#62`/mixer `jam-audio` lifecycle, and Web MIDI I/O identical across all five apps.
 
 3. **Unified Clock & Lookahead Scheduler (`clock-scheduler.ts`):**
-   - Drives 16th-note playback from `JamConnector.getClockReading()` (falling back to a monotonic local clock when offline).
+   - Drives 16th-note playback and 24-PPQN MIDI Timing Clock (`0xF8`) + Start/Continue/Stop (`0xFA`/`0xFB`/`0xFC`) transitions from `JamConnector.getClockReading()` (falling back to a monotonic local clock when offline).
    - Applies 16th-note swing and `audioLatencyCompUs` (`-200..+200 ms`) when computing Web Audio schedule times.
    - Mirrors session `bpm` into `Tone.Transport.bpm.value` so tempo-synced Tone LFOs and delays remain locked.
 
@@ -48,7 +48,13 @@ The original `darzid/JamConnectDemoApps` repository hosts **Jam303**, **Jam909**
    - Hibernates room metadata, persistent local `clientId`, audio latency compensation, Host peer permission bitmasks & Mixer assignment, Audio Mixer Console strips (master + local + per-peer fader/mute/solo/`#62` delay), and per-app musical snapshots across Jam303, Jam909, JamFM, JamBREAKZ, and JamBASS.
    - Reopening a room restores local state immediately and initiates fresh serverless Host/Guest signaling; as returning peers reconnect (matched by `displayName::appType`, with `displayName` fallback), the Host automatically restores their saved permissions, Mixer assignment, and channel strips. Partial-session updates preserve offline peers and their mixer strips.
 
+8. **Unified Hardware Web MIDI I/O & 24-PPQN MIDI Clock (`#105`, `clients/web/apps/shared/hardware-midi.ts`):**
+   - Uses native browser Web MIDI API (`navigator.requestMIDIAccess({ sysex: false })`) with zero external CDN scripts and strict `textContent`-only `<option>` rendering across all five apps (`#midi-input-select`, `#midi-output-select`, `#latency-compensation`).
+   - Auto-selects the first available MIDI Input and matching-name (or first) MIDI Output, respects explicit user clearing, and handles hot-plug `statechange` disconnects/reconnects cleanly.
+   - **Outgoing MIDI:** `ClockLookaheadScheduler` drives 24-PPQN Timing Clock (`0xF8`), Start (`0xFA`, shifted `-0.1 ms` before pulse 0), mid-song SPP (`0xF2`) + Continue (`0xFB`), and Stop (`0xFC`, flushing active notes first) in both offline and connected JamConnect sessions, offset by the per-app MIDI Latency Compensation slider. Sequencer/live notes and parameter changes (7-bit CC via `ParameterCcBridge`) are sent to the selected MIDI Output with AudioContext-to-Web-MIDI timestamp conversion.
+   - **Incoming MIDI:** Handles 1-byte System Real-Time messages (`0xFA` Start, `0xFB` Continue, `0xFC` Stop, `0xF8` 24-PPQN Clock with smoothed BPM estimation and outlier filtering) as well as channel Note On/Off (`0x90`/`0x80`) and Control Change (`0xB0`), with loopback and CC echo suppression so hardware input never feeds back into the same output port.
+
 ## Consequences
-- Adding or updating sync, consent, mixer, hibernation, or pairing behavior updates all five migrated apps from a single shared module.
-- All five apps interoperate seamlessly with each other, `/demo/` studio instruments, Remote CC Controller, and Music Visualizer.
+- Adding or updating sync, consent, mixer, hibernation, hardware MIDI, or pairing behavior updates all five migrated apps from a single shared module.
+- All five apps interoperate seamlessly with each other, external Web MIDI hardware/DAWs, `/demo/` studio instruments, Remote CC Controller, and Music Visualizer.
 - Zero external bundler, relay server, or `node_modules` dependencies are introduced into `clients/web/`.

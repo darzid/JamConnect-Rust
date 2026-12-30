@@ -841,6 +841,40 @@
           </div>
 
           <div id="jam-tab-root" class="w-full text-oled-on-surface"></div>
+
+          <div class="rounded bg-oled-surface border border-oled-outline p-3 flex flex-col gap-3">
+            <div class="flex items-center justify-between">
+              <span class="text-xs font-mono font-bold uppercase tracking-wider text-oled-on-surface">Hardware MIDI I/O &amp; Clock</span>
+              <span class="text-[10px] font-mono text-oled-blue">24 PPQN</span>
+            </div>
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <label class="flex flex-col gap-1">
+                <span class="flex items-center gap-2 text-[11px] font-mono uppercase text-oled-on-surface">
+                  <span id="midi-input-dot" class="w-2 h-2 rounded-full bg-slate-500"></span>
+                  MIDI INPUT
+                </span>
+                <select id="midi-input-select" class="w-full rounded bg-oled-surface-elevated text-oled-blue border border-oled-outline px-2.5 py-1.5 font-mono text-xs">
+                  <option value="">No MIDI Input</option>
+                </select>
+              </label>
+              <label class="flex flex-col gap-1">
+                <span class="flex items-center gap-2 text-[11px] font-mono uppercase text-oled-on-surface">
+                  <span id="midi-output-dot" class="w-2 h-2 rounded-full bg-slate-500"></span>
+                  MIDI OUTPUT
+                </span>
+                <select id="midi-output-select" class="w-full rounded bg-oled-surface-elevated text-oled-blue border border-oled-outline px-2.5 py-1.5 font-mono text-xs">
+                  <option value="">No MIDI Output</option>
+                </select>
+              </label>
+            </div>
+            <label class="flex flex-col gap-1">
+              <span class="flex items-center gap-2 text-[11px] font-mono uppercase text-oled-on-surface">
+                MIDI LATENCY COMPENSATION:
+                <output id="latency-compensation-value" class="text-oled-blue font-bold">0</output> ms
+              </span>
+              <input type="range" id="latency-compensation" min="-100" max="100" value="0" step="1" class="w-full">
+            </label>
+          </div>
         </div>
       </section>
     </div>
