@@ -17,6 +17,24 @@ import {
 
 export type SessionRole = 'idle' | 'host' | 'guest';
 
+export type SignalingPhase =
+  | 'idle'
+  | 'creatingInvite'
+  | 'acceptingInvite'
+  | 'completingHandshake';
+
+export interface JamConnectControllerOptions {
+  /**
+   * Milliseconds to wait after `completeHandshake()` (Host) or active ICE
+   * negotiation (Guest) before surfacing a handshake timeout diagnostic if
+   * `peerJoined` / `welcomeReceived` has not arrived. Set to `0` to disable.
+   * Defaults to `15_000`.
+   */
+  handshakeTimeoutMs?: number;
+}
+
+const DEFAULT_HANDSHAKE_TIMEOUT_MS = 15_000;
+
 export interface ParamControlState {
   incomingRequests: number[];
   outgoingPending: number[];
@@ -38,6 +56,8 @@ export interface ModalViewState {
   audioLatencyCompMs: number;
   pendingInvite: InvitePayload | null;
   pendingAnswer: AnswerPayload | null;
+  signalingBusy: boolean;
+  signalingPhase: SignalingPhase;
   statusText: string;
   errorText: string | null;
 }
@@ -69,8 +89,18 @@ export class JamConnectController {
   private connector: JamConnectorLike | null = null;
   private state: ModalViewState;
   private listeners: Array<(state: ModalViewState) => void> = [];
+  private handshakeTimeoutMs: number;
+  private sessionGen = 0;
+  private inFlightInvite: Promise<InvitePayload> | null = null;
+  private inFlightAccept: { payload: string; promise: Promise<AnswerPayload> } | null = null;
+  private inFlightComplete: Promise<void> | null = null;
+  private handshakeWatchdogs = new Map<number, ReturnType<typeof setTimeout>>();
+  private lastIceStates = new Map<number, string>();
 
-  constructor() {
+  constructor(options?: JamConnectControllerOptions) {
+    const rawTimeout = options?.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS;
+    this.handshakeTimeoutMs =
+      Number.isFinite(rawTimeout) && rawTimeout >= 0 ? Math.trunc(rawTimeout) : DEFAULT_HANDSHAKE_TIMEOUT_MS;
     this.state = {
       role: 'idle',
       connected: false,
@@ -85,6 +115,8 @@ export class JamConnectController {
       audioLatencyCompMs: 0,
       pendingInvite: null,
       pendingAnswer: null,
+      signalingBusy: false,
+      signalingPhase: 'idle',
       statusText: 'Offline',
       errorText: null,
     };
@@ -115,6 +147,13 @@ export class JamConnectController {
   }
 
   attachConnector(role: 'host' | 'guest', connector: JamConnectorLike): void {
+    this.sessionGen += 1;
+    this.inFlightInvite = null;
+    this.inFlightAccept = null;
+    this.inFlightComplete = null;
+    this.clearAllWatchdogs();
+    this.lastIceStates.clear();
+
     this.connector = connector;
     this.state.role = role;
     this.state.connected = role === 'host';
@@ -125,6 +164,8 @@ export class JamConnectController {
     this.state.paramControl = emptyParamControlState();
     this.state.pendingInvite = null;
     this.state.pendingAnswer = null;
+    this.state.signalingBusy = false;
+    this.state.signalingPhase = 'idle';
     this.state.errorText = null;
     this.state.statusText = role === 'host' ? 'Hosting session' : 'Ready to join';
 
@@ -185,50 +226,245 @@ export class JamConnectController {
     };
   }
 
+  private clearWatchdog(peerId: number): void {
+    const timer = this.handshakeWatchdogs.get(peerId);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      this.handshakeWatchdogs.delete(peerId);
+    }
+  }
+
+  private clearAllWatchdogs(): void {
+    for (const timer of this.handshakeWatchdogs.values()) {
+      clearTimeout(timer);
+    }
+    this.handshakeWatchdogs.clear();
+  }
+
+  private startHandshakeWatchdog(peerId: number): void {
+    if (this.handshakeTimeoutMs <= 0) {
+      return;
+    }
+    if (this.handshakeWatchdogs.has(peerId)) {
+      return;
+    }
+    const gen = this.sessionGen;
+    const timer = setTimeout(() => {
+      this.handshakeWatchdogs.delete(peerId);
+      if (this.sessionGen !== gen) {
+        return;
+      }
+      if (this.state.role === 'host') {
+        if (this.state.peers.some((p) => p.peerId === peerId)) {
+          return;
+        }
+        const iceDiag = this.lastIceStates.get(peerId);
+        const iceSuffix = iceDiag ? ` (WebRTC: ${iceDiag})` : '';
+        this.state.statusText = `Guest #${peerId} handshake timed out`;
+        this.state.errorText = `Connection to Guest #${peerId} timed out before completing the handshake${iceSuffix}. Make sure the JA1 answer matches this invite, keep both tabs active, and create a fresh invite to retry.`;
+        this.emit();
+      } else if (this.state.role === 'guest' && !this.state.connected) {
+        const iceDiag = this.lastIceStates.get(peerId);
+        const iceSuffix = iceDiag ? ` (WebRTC: ${iceDiag})` : '';
+        this.state.statusText = 'Handshake with Host timed out';
+        this.state.errorText = `Connection to Host timed out before completing the handshake${iceSuffix}. Ask Host for a fresh JC1 invite and retry while both tabs stay active.`;
+        this.emit();
+      }
+    }, this.handshakeTimeoutMs);
+    (timer as { unref?: () => void }).unref?.();
+    this.handshakeWatchdogs.set(peerId, timer);
+  }
+
   async createInvite(): Promise<InvitePayload> {
     if (!this.connector || this.state.role !== 'host') {
       throw new Error('Attach a Host connector before creating an invite');
     }
-    this.state.errorText = null;
-    const invite = await this.connector.createInvite();
-    this.state.pendingInvite = invite;
-    const summarySuffix = invite.candidateSummary ? ` · ICE: ${invite.candidateSummary}` : '';
-    this.state.statusText = `Invite ready for Guest #${invite.peerId}${summarySuffix}`;
-    if (invite.candidateSummary === 'no ICE candidates') {
-      this.state.errorText =
-        'No ICE candidates gathered. Check browser WebRTC settings (e.g., Brave Shields / VPN) and create a fresh invite.';
+    // Coalesce concurrent calls (e.g., auto-invite on Host Session + clicking Create Invite)
+    // so a second offer can never silently overwrite pendingInvite with a different peerId.
+    if (this.inFlightInvite) {
+      return this.inFlightInvite;
     }
+    if (this.inFlightComplete) {
+      throw new Error('Finishing handshake for current Guest — please wait');
+    }
+
+    const gen = this.sessionGen;
+    const connector = this.connector;
+    this.state.errorText = null;
+    this.state.pendingInvite = null;
+    this.state.signalingBusy = true;
+    this.state.signalingPhase = 'creatingInvite';
+    this.state.statusText = 'Gathering ICE candidates (up to 3s)...';
     this.emit();
-    return invite;
+
+    const task = (async (): Promise<InvitePayload> => {
+      try {
+        const invite = await connector.createInvite();
+        if (this.sessionGen !== gen) {
+          return invite;
+        }
+        this.state.pendingInvite = invite;
+        const summarySuffix = invite.candidateSummary ? ` · ICE: ${invite.candidateSummary}` : '';
+        this.state.statusText = `Invite ready for Guest #${invite.peerId}${summarySuffix}`;
+        if (invite.candidateSummary === 'no ICE candidates') {
+          this.state.errorText =
+            'No ICE candidates gathered. Check browser WebRTC settings (e.g., Brave Shields / VPN) and create a fresh invite.';
+        }
+        return invite;
+      } catch (err) {
+        if (this.sessionGen === gen) {
+          this.state.errorText = String(err);
+          this.state.statusText = 'Failed to create invite';
+        }
+        throw err;
+      } finally {
+        if (this.sessionGen === gen) {
+          this.inFlightInvite = null;
+          this.state.signalingBusy = false;
+          this.state.signalingPhase = 'idle';
+          this.emit();
+        }
+      }
+    })();
+
+    this.inFlightInvite = task;
+    return task;
   }
 
   async completeHandshake(answerPayload: string): Promise<void> {
-    if (!this.connector || this.state.role !== 'host' || !this.state.pendingInvite) {
+    if (!this.connector || this.state.role !== 'host') {
       throw new Error('No pending invite to complete');
     }
-    this.state.errorText = null;
+    if (this.inFlightInvite) {
+      throw new Error('Still gathering ICE candidates for the invite — wait until JC1 is ready');
+    }
+    if (this.inFlightComplete) {
+      return this.inFlightComplete;
+    }
+    if (!this.state.pendingInvite) {
+      throw new Error('No pending invite to complete');
+    }
+
+    const trimmed = answerPayload.trim();
+    if (trimmed.startsWith('JC1:')) {
+      const msg = 'That is a Host Invite (JC1:). Paste the Guest Answer (JA1:...) instead.';
+      this.state.errorText = msg;
+      this.emit();
+      throw new Error(msg);
+    }
+    if (!trimmed.startsWith('JA1:')) {
+      const msg = 'Invalid answer payload. Expected a Guest Answer starting with JA1:.';
+      this.state.errorText = msg;
+      this.emit();
+      throw new Error(msg);
+    }
+
+    const gen = this.sessionGen;
+    const connector = this.connector;
     const peerId = this.state.pendingInvite.peerId;
-    await this.connector.completeHandshake(peerId, answerPayload.trim());
-    this.state.pendingInvite = null;
-    this.state.statusText = `Connecting Guest #${peerId}...`;
+    this.state.errorText = null;
+    this.state.signalingBusy = true;
+    this.state.signalingPhase = 'completingHandshake';
+    this.state.statusText = `Applying Guest #${peerId} answer...`;
     this.emit();
+
+    const task = (async (): Promise<void> => {
+      try {
+        await connector.completeHandshake(peerId, trimmed);
+        if (this.sessionGen !== gen) {
+          return;
+        }
+        this.state.pendingInvite = null;
+        this.state.statusText = `Connecting Guest #${peerId}...`;
+        this.startHandshakeWatchdog(peerId);
+      } catch (err) {
+        if (this.sessionGen === gen) {
+          this.state.errorText = String(err);
+          this.state.statusText = `Failed to apply Guest #${peerId} answer`;
+        }
+        throw err;
+      } finally {
+        if (this.sessionGen === gen) {
+          this.inFlightComplete = null;
+          this.state.signalingBusy = false;
+          this.state.signalingPhase = 'idle';
+          this.emit();
+        }
+      }
+    })();
+
+    this.inFlightComplete = task;
+    return task;
   }
 
   async acceptInvite(invitePayload: string): Promise<AnswerPayload> {
     if (!this.connector || this.state.role !== 'guest') {
       throw new Error('Attach a Guest connector before accepting an invite');
     }
-    this.state.errorText = null;
-    const answer = await this.connector.acceptInvite(invitePayload.trim());
-    this.state.pendingAnswer = answer;
-    const summarySuffix = answer.candidateSummary ? ` · ICE: ${answer.candidateSummary}` : '';
-    this.state.statusText = `Show or send Answer QR to Host${summarySuffix}`;
-    if (answer.candidateSummary === 'no ICE candidates') {
-      this.state.errorText =
-        'No ICE candidates gathered. Check browser WebRTC settings (e.g., Brave Shields / VPN) and retry.';
+
+    const trimmed = invitePayload.trim();
+    if (trimmed.startsWith('JA1:')) {
+      const msg = 'That is a Guest Answer (JA1:). Paste the Host Invite (JC1:...) instead.';
+      this.state.errorText = msg;
+      this.emit();
+      throw new Error(msg);
     }
+    if (!trimmed.startsWith('JC1:')) {
+      const msg = 'Invalid invite payload. Expected a Host Invite starting with JC1:.';
+      this.state.errorText = msg;
+      this.emit();
+      throw new Error(msg);
+    }
+
+    if (this.inFlightAccept) {
+      if (this.inFlightAccept.payload === trimmed) {
+        return this.inFlightAccept.promise;
+      }
+      throw new Error('Already accepting an invite — wait for ICE gathering to finish');
+    }
+
+    const gen = this.sessionGen;
+    const connector = this.connector;
+    this.clearWatchdog(0);
+    this.state.errorText = null;
+    this.state.pendingAnswer = null;
+    this.state.signalingBusy = true;
+    this.state.signalingPhase = 'acceptingInvite';
+    this.state.statusText = 'Accepting invite & gathering ICE candidates (up to 3s)...';
     this.emit();
-    return answer;
+
+    const task = (async (): Promise<AnswerPayload> => {
+      try {
+        const answer = await connector.acceptInvite(trimmed);
+        if (this.sessionGen !== gen) {
+          return answer;
+        }
+        this.state.pendingAnswer = answer;
+        const summarySuffix = answer.candidateSummary ? ` · ICE: ${answer.candidateSummary}` : '';
+        this.state.statusText = `Show or send Answer QR to Host${summarySuffix}`;
+        if (answer.candidateSummary === 'no ICE candidates') {
+          this.state.errorText =
+            'No ICE candidates gathered. Check browser WebRTC settings (e.g., Brave Shields / VPN) and retry.';
+        }
+        return answer;
+      } catch (err) {
+        if (this.sessionGen === gen) {
+          this.state.errorText = String(err);
+          this.state.statusText = 'Failed to accept invite';
+        }
+        throw err;
+      } finally {
+        if (this.sessionGen === gen) {
+          this.inFlightAccept = null;
+          this.state.signalingBusy = false;
+          this.state.signalingPhase = 'idle';
+          this.emit();
+        }
+      }
+    })();
+
+    this.inFlightAccept = { payload: trimmed, promise: task };
+    return task;
   }
 
   togglePeerPermission(peerId: number, flag: number, enabled: boolean): void {
@@ -330,7 +566,15 @@ export class JamConnectController {
   }
 
   disconnect(): void {
+    this.sessionGen += 1;
+    this.inFlightInvite = null;
+    this.inFlightAccept = null;
+    this.inFlightComplete = null;
+    this.clearAllWatchdogs();
+    this.lastIceStates.clear();
+
     this.connector?.disconnect();
+    this.connector = null;
     this.state.connected = false;
     this.state.role = 'idle';
     this.state.assignedPeerId = null;
@@ -340,14 +584,28 @@ export class JamConnectController {
     this.state.peers = [];
     this.state.pendingInvite = null;
     this.state.pendingAnswer = null;
+    this.state.signalingBusy = false;
+    this.state.signalingPhase = 'idle';
     this.state.syncQuality = null;
+    this.state.errorText = null;
     this.state.statusText = 'Offline';
     this.emit();
+  }
+
+  private clearTransientConnectionError(): void {
+    if (
+      this.state.errorText?.startsWith('WebRTC ICE connection') ||
+      this.state.errorText?.startsWith('Connection to ')
+    ) {
+      this.state.errorText = null;
+    }
   }
 
   handleEvent(event: AppEvent): void {
     switch (event.type) {
       case 'welcomeReceived':
+        this.clearWatchdog(0);
+        this.clearTransientConnectionError();
         this.state.connected = true;
         this.state.assignedPeerId = event.assignedPeerId;
         this.state.localPermissions = event.permissions;
@@ -427,6 +685,8 @@ export class JamConnectController {
         break;
       }
       case 'peerLeft':
+        this.clearWatchdog(event.peerId);
+        this.lastIceStates.delete(event.peerId);
         this.state.paramControl.incomingRequests =
           this.state.paramControl.incomingRequests.filter((id) => id !== event.peerId);
         this.state.paramControl.outgoingPending =
@@ -440,6 +700,7 @@ export class JamConnectController {
         this.state.syncQuality = { ...event.quality };
         break;
       case 'hostDisconnected':
+        this.clearAllWatchdogs();
         this.state.connected = false;
         this.state.audioRouting = { enabled: false, mixerPeerId: null };
         this.state.paramControl = emptyParamControlState();
@@ -452,7 +713,10 @@ export class JamConnectController {
         this.state.errorText = `${event.code}: ${event.detail}`;
         break;
       case 'connectionStateChanged': {
+        this.lastIceStates.set(event.peerId, `ice=${event.iceState}, conn=${event.connectionState}`);
         const failed = event.iceState === 'failed' || event.connectionState === 'failed';
+        const disconnected =
+          event.iceState === 'disconnected' || event.connectionState === 'disconnected';
         const connected =
           event.iceState === 'connected' ||
           event.iceState === 'completed' ||
@@ -461,6 +725,7 @@ export class JamConnectController {
           event.iceState === 'checking' || event.connectionState === 'connecting';
 
         if (failed) {
+          this.clearWatchdog(event.peerId);
           this.state.statusText =
             this.state.role === 'host'
               ? `Guest #${event.peerId} ICE connection failed`
@@ -470,13 +735,19 @@ export class JamConnectController {
               ? `WebRTC ICE connection failed for Guest #${event.peerId}. Keep both browsers in the foreground (QR scan works best on mobile), disable Brave Shields / VPN if enabled, and create a fresh invite.`
               : 'WebRTC ICE connection failed or timed out waiting for Host. Make sure Host applies your JA1 answer promptly while both browsers stay in the foreground, and check Shields / VPN / firewall settings.';
         } else if (connected) {
-          if (this.state.errorText?.startsWith('WebRTC ICE connection')) {
-            this.state.errorText = null;
-          }
+          this.clearTransientConnectionError();
           if (this.state.role === 'host' && !this.state.peers.some((p) => p.peerId === event.peerId)) {
             this.state.statusText = `Guest #${event.peerId} ICE connected — finishing handshake...`;
+            this.startHandshakeWatchdog(event.peerId);
           } else if (this.state.role === 'guest' && !this.state.connected) {
             this.state.statusText = 'ICE connected — finishing handshake with Host...';
+            this.startHandshakeWatchdog(0);
+          }
+        } else if (disconnected) {
+          if (this.state.role === 'host' && !this.state.peers.some((p) => p.peerId === event.peerId)) {
+            this.state.statusText = `Guest #${event.peerId} ICE disconnected — retrying...`;
+          } else if (this.state.role === 'guest' && !this.state.connected) {
+            this.state.statusText = 'Host ICE disconnected — retrying...';
           }
         } else if (checking) {
           if (this.state.role === 'host' && !this.state.pendingInvite) {
@@ -488,9 +759,8 @@ export class JamConnectController {
         break;
       }
       case 'peerJoined':
-        if (this.state.errorText?.startsWith('WebRTC ICE connection')) {
-          this.state.errorText = null;
-        }
+        this.clearWatchdog(event.peer.peerId);
+        this.clearTransientConnectionError();
         this.state.statusText = `Hosting session (${event.peer.displayName} joined)`;
         break;
       case 'audioSignalReceived':
@@ -739,7 +1009,7 @@ export class JamConnectModalElement extends BaseElement {
     root.replaceChildren(style, card);
 
     root.getElementById('jc-invite-btn')?.addEventListener('click', () => {
-      void this.controller.createInvite();
+      void this.controller.createInvite().catch(() => {});
     });
     root.getElementById('jc-play-btn')?.addEventListener('click', () => this.controller.play());
     root.getElementById('jc-pause-btn')?.addEventListener('click', () => this.controller.pause());
@@ -762,13 +1032,20 @@ export class JamConnectModalElement extends BaseElement {
         return;
       }
       const role = this.controller.getState().role;
-      if (role === 'host') {
-        void this.controller.completeHandshake(value);
-      } else if (role === 'guest') {
-        void this.controller.acceptInvite(value);
-      }
-      if (inEl) {
-        inEl.value = '';
+      const task =
+        role === 'host'
+          ? this.controller.completeHandshake(value)
+          : role === 'guest'
+            ? this.controller.acceptInvite(value)
+            : null;
+      if (task) {
+        void task
+          .then(() => {
+            if (inEl) {
+              inEl.value = '';
+            }
+          })
+          .catch(() => {});
       }
     });
 
@@ -790,9 +1067,9 @@ export class JamConnectModalElement extends BaseElement {
           video.hidden = true;
           const role = this.controller.getState().role;
           if (role === 'host') {
-            void this.controller.completeHandshake(decoded);
+            void this.controller.completeHandshake(decoded).catch(() => {});
           } else if (role === 'guest') {
-            void this.controller.acceptInvite(decoded);
+            void this.controller.acceptInvite(decoded).catch(() => {});
           }
         },
         (msg) => {
@@ -847,6 +1124,20 @@ export class JamConnectModalElement extends BaseElement {
     const inviteBtn = root.getElementById('jc-invite-btn') as HTMLButtonElement | null;
     if (inviteBtn) {
       inviteBtn.hidden = state.role !== 'host';
+      inviteBtn.disabled = state.signalingBusy;
+      inviteBtn.textContent =
+        state.signalingPhase === 'creatingInvite' ? 'Gathering ICE...' : 'Invite Guest';
+    }
+
+    const submitBtn = root.getElementById('jc-submit-payload-btn') as HTMLButtonElement | null;
+    if (submitBtn) {
+      submitBtn.disabled =
+        state.signalingBusy || (state.role === 'host' && !state.pendingInvite);
+    }
+
+    const scanBtn = root.getElementById('jc-scan-btn') as HTMLButtonElement | null;
+    if (scanBtn) {
+      scanBtn.disabled = state.signalingBusy;
     }
 
     const canTx = this.controller.canControlTransport;

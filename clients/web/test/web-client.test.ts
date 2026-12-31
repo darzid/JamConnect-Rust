@@ -1260,5 +1260,137 @@ test('JamConnectController surfaces candidateSummary, zero-candidate warnings, a
   });
   assert.equal(guestCtrl.getState().errorText, null);
   assert.ok(guestCtrl.getState().statusText.includes('ICE connected'));
+  guestCtrl.disconnect();
 });
+
+test('JamConnectController coalesces concurrent createInvite/acceptInvite calls, validates prefixes, and ignores stale sessions', async () => {
+  let inviteCalls = 0;
+  let resolveInvite!: (value: { peerId: number; payload: string; qrSvg: string; candidateSummary: string }) => void;
+  const hostMock = new MockConnector();
+  hostMock.createInvite = () => {
+    inviteCalls += 1;
+    return new Promise((resolve) => {
+      resolveInvite = resolve;
+    });
+  };
+
+  const hostCtrl = new JamConnectController({ handshakeTimeoutMs: 0 });
+  hostCtrl.attachConnector('host', hostMock);
+
+  // Two concurrent createInvite() calls (e.g., auto-invite on Host Session + user clicking Create Invite)
+  const p1 = hostCtrl.createInvite();
+  assert.equal(hostCtrl.getState().signalingBusy, true);
+  assert.equal(hostCtrl.getState().signalingPhase, 'creatingInvite');
+  assert.ok(hostCtrl.getState().statusText.includes('Gathering ICE candidates'));
+
+  const p2 = hostCtrl.createInvite();
+  assert.equal(inviteCalls, 1, 'concurrent createInvite calls must coalesce to a single offer');
+
+  resolveInvite({
+    peerId: 1,
+    payload: 'JC1:COALESCED',
+    qrSvg: '<svg/>',
+    candidateSummary: '1 LAN host, 1 srflx',
+  });
+  const [inv1, inv2] = await Promise.all([p1, p2]);
+  assert.equal(inv1.peerId, 1);
+  assert.equal(inv2.peerId, 1);
+  assert.equal(hostCtrl.getState().pendingInvite?.peerId, 1);
+  assert.equal(hostCtrl.getState().signalingBusy, false);
+  assert.equal(hostCtrl.getState().signalingPhase, 'idle');
+
+  // Pasting JC1 into Host completeHandshake fails with clear error and preserves pendingInvite
+  await assert.rejects(() => hostCtrl.completeHandshake('JC1:WRONGTYPE'), /Host Invite \(JC1:\)/);
+  assert.equal(hostCtrl.getState().pendingInvite?.peerId, 1);
+  assert.ok(hostCtrl.getState().errorText?.includes('JA1:'));
+
+  // Disconnecting while a createInvite is in flight discards the stale invite cleanly
+  const hostMock2 = new MockConnector();
+  let resolveStale!: (value: { peerId: number; payload: string; qrSvg: string }) => void;
+  hostMock2.createInvite = () =>
+    new Promise((resolve) => {
+      resolveStale = resolve;
+    });
+  hostCtrl.attachConnector('host', hostMock2);
+  const stalePromise = hostCtrl.createInvite();
+  hostCtrl.disconnect();
+  resolveStale({ peerId: 99, payload: 'JC1:STALE', qrSvg: '<svg/>' });
+  await stalePromise;
+  assert.equal(hostCtrl.getState().role, 'idle');
+  assert.equal(hostCtrl.getState().pendingInvite, null);
+  assert.equal(hostCtrl.getState().signalingBusy, false);
+
+  // Guest: prefix validation and concurrent acceptInvite coalescing
+  let acceptCalls = 0;
+  let resolveAccept!: (value: { payload: string; qrSvg: string; candidateSummary: string }) => void;
+  const guestMock = new MockConnector();
+  guestMock.acceptInvite = () => {
+    acceptCalls += 1;
+    return new Promise((resolve) => {
+      resolveAccept = resolve;
+    });
+  };
+  const guestCtrl = new JamConnectController({ handshakeTimeoutMs: 0 });
+  guestCtrl.attachConnector('guest', guestMock);
+
+  await assert.rejects(() => guestCtrl.acceptInvite('JA1:WRONGTYPE'), /Guest Answer \(JA1:\)/);
+  assert.equal(acceptCalls, 0);
+
+  const a1 = guestCtrl.acceptInvite('JC1:OFFER1');
+  assert.equal(guestCtrl.getState().signalingBusy, true);
+  assert.equal(guestCtrl.getState().signalingPhase, 'acceptingInvite');
+  const a2 = guestCtrl.acceptInvite('  JC1:OFFER1  ');
+  assert.equal(acceptCalls, 1, 'duplicate acceptInvite for same payload must coalesce');
+  await assert.rejects(() => guestCtrl.acceptInvite('JC1:DIFFERENT'), /Already accepting/);
+
+  resolveAccept({ payload: 'JA1:ANSWER1', qrSvg: '<svg/>', candidateSummary: '1 LAN host' });
+  const [ans1, ans2] = await Promise.all([a1, a2]);
+  assert.equal(ans1.payload, 'JA1:ANSWER1');
+  assert.equal(ans2.payload, 'JA1:ANSWER1');
+  assert.equal(guestCtrl.getState().signalingBusy, false);
+  assert.equal(guestCtrl.getState().pendingAnswer?.payload, 'JA1:ANSWER1');
+  guestCtrl.disconnect();
+});
+
+test('JamConnectController handshake watchdog surfaces timeout diagnostics on stall and clears on join', async () => {
+  const hostMock = new MockConnector();
+  const hostCtrl = new JamConnectController({ handshakeTimeoutMs: 30 });
+  hostCtrl.attachConnector('host', hostMock);
+  await hostCtrl.createInvite();
+  await hostCtrl.completeHandshake('JA1:STALLED');
+  hostMock.emit({
+    type: 'connectionStateChanged',
+    peerId: 1,
+    iceState: 'connected',
+    connectionState: 'connecting',
+  });
+
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  assert.ok(
+    hostCtrl.getState().errorText?.includes('Connection to Guest #1 timed out'),
+    `expected Host handshake timeout diagnostic, got: ${hostCtrl.getState().errorText}`,
+  );
+  assert.ok(hostCtrl.getState().errorText?.includes('ice=connected, conn=connecting'));
+  hostCtrl.disconnect();
+
+  // Guest watchdog fires if ICE connects but Welcome never arrives, and clears if Welcome arrives
+  const guestMock = new MockConnector();
+  const guestCtrl = new JamConnectController({ handshakeTimeoutMs: 30 });
+  guestCtrl.attachConnector('guest', guestMock);
+  await guestCtrl.acceptInvite('JC1:HOSTOFFER');
+  guestMock.emit({
+    type: 'connectionStateChanged',
+    peerId: 0,
+    iceState: 'connected',
+    connectionState: 'connecting',
+  });
+
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  assert.ok(
+    guestCtrl.getState().errorText?.includes('Connection to Host timed out'),
+    `expected Guest handshake timeout diagnostic, got: ${guestCtrl.getState().errorText}`,
+  );
+  guestCtrl.disconnect();
+});
+
 

@@ -3390,8 +3390,10 @@ function updateJamStatusBadges(): void {
     if (jamStatus) jamStatus.textContent = `HOSTING (${peerCount} PEERS)`;
   } else if (modalState.role === 'guest') {
     jamBadge.classList.remove('hidden');
-    jamBadge.textContent = 'LIVE JAM';
-    if (jamStatus) jamStatus.textContent = 'CONNECTED TO HOST';
+    jamBadge.textContent = modalState.connected ? 'LIVE JAM' : 'CONNECTING';
+    if (jamStatus) {
+      jamStatus.textContent = modalState.connected ? 'CONNECTED TO HOST' : 'CONNECTING TO HOST';
+    }
   } else {
     jamBadge.classList.add('hidden');
     if (jamStatus) jamStatus.textContent = 'STANDALONE';

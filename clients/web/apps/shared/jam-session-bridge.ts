@@ -251,6 +251,8 @@ export class JamSessionBridge {
   private _activeAudioStreamTarget: number | null = null;
   private _pendingAudioStreamTarget: number | null = null;
   private _prevRole: ModalViewState['role'] = 'idle';
+  private _sessionStartInFlight: Promise<void> | null = null;
+  private _sessionStartGen = 0;
   private _getAudioNowSec: () => number;
   private _getNowPerfMs: () => number;
   private _connectorFactory?: JamSessionBridgeOptions['connectorFactory'];
@@ -484,42 +486,86 @@ export class JamSessionBridge {
   }
 
   async startHostSession(displayName: string): Promise<void> {
-    try {
-      await this._callbacks.ensureAudioReady();
-      const factory = this._connectorFactory ?? (await initJamConnector()).JamConnector;
-      const host = factory.createHost({
-        displayName,
-        appType: this.appType,
-        appVersion: '0.1.0',
-        supportedCc: this.ccBridge.getSupportedCc(),
-        patternSchema: this._patternCodec.schemaVersion,
-        initialBpm: this._offlineBpm,
-        defaultGuestPermissions: Permissions.DEFAULT_GUEST | Permissions.CAN_STREAM_AUDIO,
-        audioLatencyCompMs: this.controller.getState().audioLatencyCompMs,
-      });
-      this._attachConnector('host', host);
-      await this.controller.createInvite();
-    } catch (err) {
-      this.jamTab.showError(`Failed to start Host session: ${String(err)}`);
+    if (this._sessionStartInFlight) {
+      return this._sessionStartInFlight;
     }
+    if (this.controller.getState().role !== 'idle') {
+      return;
+    }
+    const gen = ++this._sessionStartGen;
+    const task = (async () => {
+      try {
+        await this._callbacks.ensureAudioReady();
+        const factory = this._connectorFactory ?? (await initJamConnector()).JamConnector;
+        if (this._sessionStartGen !== gen) return;
+        const host = factory.createHost({
+          displayName,
+          appType: this.appType,
+          appVersion: '0.1.0',
+          supportedCc: this.ccBridge.getSupportedCc(),
+          patternSchema: this._patternCodec.schemaVersion,
+          initialBpm: this._offlineBpm,
+          defaultGuestPermissions: Permissions.DEFAULT_GUEST | Permissions.CAN_STREAM_AUDIO,
+          audioLatencyCompMs: this.controller.getState().audioLatencyCompMs,
+        });
+        if (this._sessionStartGen !== gen) {
+          host.disconnect();
+          return;
+        }
+        this._attachConnector('host', host);
+        await this.controller.createInvite();
+      } catch (err) {
+        if (this._sessionStartGen === gen) {
+          this.jamTab.showError(`Failed to start Host session: ${String(err)}`);
+        }
+      } finally {
+        if (this._sessionStartGen === gen) {
+          this._sessionStartInFlight = null;
+        }
+      }
+    })();
+    this._sessionStartInFlight = task;
+    return task;
   }
 
   async startGuestSession(displayName: string): Promise<void> {
-    try {
-      await this._callbacks.ensureAudioReady();
-      const factory = this._connectorFactory ?? (await initJamConnector()).JamConnector;
-      const guest = factory.createGuest({
-        displayName,
-        appType: this.appType,
-        appVersion: '0.1.0',
-        supportedCc: this.ccBridge.getSupportedCc(),
-        patternSchema: this._patternCodec.schemaVersion,
-        audioLatencyCompMs: this.controller.getState().audioLatencyCompMs,
-      });
-      this._attachConnector('guest', guest);
-    } catch (err) {
-      this.jamTab.showError(`Failed to start Guest session: ${String(err)}`);
+    if (this._sessionStartInFlight) {
+      return this._sessionStartInFlight;
     }
+    if (this.controller.getState().role !== 'idle') {
+      return;
+    }
+    const gen = ++this._sessionStartGen;
+    const task = (async () => {
+      try {
+        await this._callbacks.ensureAudioReady();
+        const factory = this._connectorFactory ?? (await initJamConnector()).JamConnector;
+        if (this._sessionStartGen !== gen) return;
+        const guest = factory.createGuest({
+          displayName,
+          appType: this.appType,
+          appVersion: '0.1.0',
+          supportedCc: this.ccBridge.getSupportedCc(),
+          patternSchema: this._patternCodec.schemaVersion,
+          audioLatencyCompMs: this.controller.getState().audioLatencyCompMs,
+        });
+        if (this._sessionStartGen !== gen) {
+          guest.disconnect();
+          return;
+        }
+        this._attachConnector('guest', guest);
+      } catch (err) {
+        if (this._sessionStartGen === gen) {
+          this.jamTab.showError(`Failed to start Guest session: ${String(err)}`);
+        }
+      } finally {
+        if (this._sessionStartGen === gen) {
+          this._sessionStartInFlight = null;
+        }
+      }
+    })();
+    this._sessionStartInFlight = task;
+    return task;
   }
 
   updateDisplayName(displayName: string): void {
@@ -533,6 +579,8 @@ export class JamSessionBridge {
   }
 
   disconnectSession(): void {
+    this._sessionStartGen += 1;
+    this._sessionStartInFlight = null;
     this._stopOutboundAudioStream();
     this._callbacks.getMasterAudioTap()?.setLocalSpeakerMuted(false);
     this._connector?.setRemoteAudioCallback(null);
