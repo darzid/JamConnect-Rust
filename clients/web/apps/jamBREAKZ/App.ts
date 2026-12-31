@@ -160,7 +160,7 @@ export class App {
       themeColorName: 'emerald',
       jamTabContainerId: 'jam-tab-root',
       recordButtonId: 'btn-record',
-      onRecordingSaved: (result) => this.showToast(`Saved ${result.filename}`),
+      onRecordingSaved: (result) => this.showToast(`Recording ready (${result.filename})`),
       params: jambreakzParameters,
       patternCodec: jambreakzPatternCodec,
       callbacks: {

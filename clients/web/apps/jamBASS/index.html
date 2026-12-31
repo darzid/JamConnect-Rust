@@ -254,18 +254,20 @@
       <div class="grid grid-cols-1 xl:grid-cols-[auto_1fr] gap-3">
         <!-- Tactile Transport Keys -->
         <div class="rounded brushed-gunmetal-recess border border-metal-gunmetal-border p-2.5 flex items-center gap-2.5">
-          <button id="btn-play" class="tactile-key-dark flex items-center justify-center gap-2 px-5 h-14 rounded font-label font-bold text-xs text-oled-on-surface border border-oled-outline uppercase tracking-wider hover:border-oled-green cursor-pointer" title="Spacebar to Play/Stop">
-            <span id="icon-play" class="material-symbols-outlined text-xl text-oled-green">play_arrow</span>
-            <span id="icon-stop" class="material-symbols-outlined text-xl text-oled-amber hidden">stop</span>
-            <span id="label-play">PLAY</span>
-          </button>
+          <div class="flex flex-col gap-1 w-28">
+            <button id="btn-play" class="tactile-key-dark flex items-center justify-center gap-1.5 px-3 h-7 rounded font-label font-bold text-xs text-oled-on-surface border border-oled-outline uppercase tracking-wider hover:border-oled-green cursor-pointer" title="Spacebar to Play/Stop">
+              <span id="icon-play" class="material-symbols-outlined text-base text-oled-green">play_arrow</span>
+              <span id="icon-stop" class="material-symbols-outlined text-base text-oled-amber hidden">stop</span>
+              <span id="label-play">PLAY</span>
+            </button>
 
-          <button id="btn-record" type="button" data-record-state="idle" aria-pressed="false" class="tactile-key-dark jc-record-btn flex items-center justify-center gap-2 px-4 h-14 rounded font-mono font-bold text-xs text-oled-on-surface border border-oled-outline uppercase tracking-wider cursor-pointer" title="Record live audio to WAV (arm before play, or press while playing to start at next bar)">
-            <span class="jc-record-dot" aria-hidden="true"></span>
-            <span class="jc-record-label">REC</span>
-          </button>
+            <button id="btn-record" type="button" data-record-state="idle" aria-pressed="false" class="tactile-key-dark jc-record-btn flex items-center justify-center gap-1.5 px-3 h-7 rounded font-mono font-bold text-[11px] text-oled-on-surface border border-oled-outline uppercase tracking-wider cursor-pointer" title="Record live audio to WAV (arm before play, or press while playing to start at next bar)">
+              <span class="jc-record-dot" aria-hidden="true"></span>
+              <span class="jc-record-label">REC</span>
+            </button>
+          </div>
 
-          <button id="btn-open-wav" class="tactile-key-dark flex items-center justify-center gap-1.5 px-4 h-14 rounded font-mono font-bold text-xs text-oled-blue border border-oled-outline hover:border-oled-blue cursor-pointer" title="Render & Export Loop to 16-bit Stereo WAV">
+          <button id="btn-open-wav" class="tactile-key-dark flex items-center justify-center gap-1.5 px-4 h-[60px] rounded font-mono font-bold text-xs text-oled-blue border border-oled-outline hover:border-oled-blue cursor-pointer" title="Render & Export Loop to 16-bit Stereo WAV">
             <span class="material-symbols-outlined text-lg">download</span>
             <span>WAV</span>
           </button>

@@ -551,8 +551,8 @@ main { margin-top: 0pt; }
 
 .jc-record-dot {
   display: inline-block;
-  width: 12px;
-  height: 12px;
+  width: 10px;
+  height: 10px;
   border-radius: 9999px;
   background: #dc2626;
   box-shadow: inset 0 1px 1px rgba(255, 255, 255, 0.3), 0 0 4px rgba(220, 38, 38, 0.45);
@@ -600,5 +600,112 @@ button.jc-record-btn[data-record-state="recording"] .jc-record-dot {
   box-shadow: 0 0 8px #ffffff;
   animation: jc-record-blink 0.9s ease-in-out infinite;
 }
+
+/* Shared Save Recorded WAV Dialog */
+.jc-save-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: rgba(2, 6, 23, 0.78);
+  backdrop-filter: blur(4px);
+}
+
+.jc-save-modal {
+  width: 100%;
+  max-width: 400px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px;
+  border-radius: 10px;
+  background: #0a0e14;
+  border: 1px solid #283242;
+  color: #e6ecf5;
+  box-shadow: 0 20px 40px rgba(0, 0, 0, 0.65), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+  font-size: 13px;
+}
+
+.jc-save-modal-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid #1e293b;
+}
+
+.jc-save-modal-title-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.jc-save-modal-led {
+  width: 9px;
+  height: 9px;
+  border-radius: 9999px;
+  background: #10b981;
+  box-shadow: 0 0 8px #10b981;
+  flex-shrink: 0;
+}
+
+.jc-save-modal-title {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: #f1f5f9;
+}
+
+.jc-save-modal-close {
+  background: transparent;
+  border: 0;
+  color: #94a3b8;
+  font-size: 20px;
+  line-height: 1;
+  padding: 2px 6px;
+  cursor: pointer;
+}
+.jc-save-modal-close:hover {
+  color: #f8fafc;
+}
+
+.jc-save-modal-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.jc-save-modal-audio {
+  width: 100%;
+  height: 40px;
+  border-radius: 6px;
+}
+
+.jc-save-modal-status {
+  min-height: 16px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  color: #6ee7b7;
+}
+
+.jc-save-modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding-top: 4px;
+}
+
+.jc-save-modal-actions .jc-btn {
+  padding: 8px 14px;
+  font-size: 12px;
+}
+
 
 

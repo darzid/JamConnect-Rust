@@ -148,18 +148,18 @@
       <!-- Transport & Master Strip -->
       <section id="transport-bar" aria-label="Transport and master controls" class="rounded brushed-silver-recess border border-metal-silver-border p-gutter-md grid grid-cols-[auto_1fr] items-center gap-gutter-md">
 
-        <div class="flex items-center gap-gutter-xs">
-          <button id="play-btn" type="button" class="tactile-key inline-flex flex-col items-center justify-center gap-gutter-xs w-20 h-20 rounded text-light-on-surface border border-metal-silver-border uppercase tracking-wider">
-            <span class="material-symbols-outlined text-headline-lg text-light-secondary" aria-hidden="true" style="font-variation-settings: 'FILL' 1;">play_arrow</span>
+        <div class="flex flex-col gap-gutter-xs w-24 shrink-0">
+          <button id="play-btn" type="button" class="tactile-key flex items-center justify-center gap-gutter-xs w-full h-10 rounded text-light-on-surface border border-metal-silver-border uppercase tracking-wider">
+            <span class="material-symbols-outlined text-headline-md text-light-secondary" aria-hidden="true" style="font-variation-settings: 'FILL' 1;">play_arrow</span>
             <span class="font-label text-label-lg">PLAY</span>
           </button>
 
-          <button id="stop-btn" type="button" class="tactile-key inline-flex flex-col items-center justify-center gap-gutter-xs w-20 h-20 rounded text-light-on-surface border border-metal-silver-border uppercase tracking-wider">
-            <span class="material-symbols-outlined text-headline-lg text-light-primary" aria-hidden="true" style="font-variation-settings: 'FILL' 1;">stop</span>
+          <button id="stop-btn" type="button" class="tactile-key flex items-center justify-center gap-gutter-xs w-full h-10 rounded text-light-on-surface border border-metal-silver-border uppercase tracking-wider">
+            <span class="material-symbols-outlined text-headline-md text-light-primary" aria-hidden="true" style="font-variation-settings: 'FILL' 1;">stop</span>
             <span class="font-label text-label-lg">STOP</span>
           </button>
 
-          <button id="record-btn" type="button" data-record-state="idle" aria-pressed="false" class="tactile-key jc-record-btn inline-flex flex-col items-center justify-center gap-gutter-xs w-16 h-20 rounded text-light-on-surface border border-metal-silver-border uppercase tracking-wider" title="Record live audio to WAV (arm before play, or press while playing to start at next bar)">
+          <button id="record-btn" type="button" data-record-state="idle" aria-pressed="false" class="tactile-key jc-record-btn flex items-center justify-center gap-gutter-xs w-full h-10 rounded text-light-on-surface border border-metal-silver-border uppercase tracking-wider" title="Record live audio to WAV (arm before play, or press while playing to start at next bar)">
             <span class="jc-record-dot" aria-hidden="true"></span>
             <span class="jc-record-label font-label text-label-sm">REC</span>
           </button>
