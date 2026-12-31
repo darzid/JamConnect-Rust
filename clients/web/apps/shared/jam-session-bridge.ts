@@ -22,6 +22,11 @@ import {
 import { JamTabController } from './jam-tab.ts';
 import { isPatternTargetCompatible } from './jamconnect-app.ts';
 import { ParameterCcBridge } from './param-cc-bridge.ts';
+import {
+  LiveWavRecorder,
+  type PcmCaptureBackend,
+  type RecordedWavResult,
+} from './wav-recorder.ts';
 import type {
   AudioGraphParameters,
   PatternCodec,
@@ -206,6 +211,14 @@ export interface JamSessionBridgeOptions {
   themeColorName?: string;
   jamTabContainerId?: string;
   jamTabContainer?: HTMLElement | null;
+  /** Optional DOM id of the live WAV Record button (defaults to `"btn-record"` or `"record-btn"`). */
+  recordButtonId?: string;
+  /** Optional direct Record button reference (pass `null` to skip auto-binding). */
+  recordButton?: HTMLButtonElement | null;
+  /** Optional callback fired after a live WAV recording is saved. */
+  onRecordingSaved?: (result: RecordedWavResult) => void;
+  /** Optional callback fired if live WAV recording encounters an error. */
+  onRecordingError?: (error: Error) => void;
   doc?: Document;
   params: AudioGraphParameters;
   patternCodec: PatternCodec;
@@ -216,6 +229,8 @@ export interface JamSessionBridgeOptions {
   getNowPerfMs?: () => number;
   midiElements?: HardwareMidiElements;
   requestMIDIAccess?: (options?: MIDIOptions) => Promise<MidiAccessLike>;
+  createCaptureBackend?: (ctx: AudioContext, sourceNode: AudioNode) => Promise<PcmCaptureBackend>;
+  downloadWav?: (blob: Blob, filename: string) => void;
   connectorFactory?: {
     createHost(config: Record<string, unknown>): JamConnectorLike;
     createGuest(config: Record<string, unknown>): JamConnectorLike;
@@ -228,9 +243,9 @@ export interface JamSessionBridgeOptions {
  * hierarchy (such as JamBREAKZ and JamBASS).
  *
  * Composes `JamConnectController`, `JamTabController`, `ClockLookaheadScheduler`,
- * `ParameterCcBridge`, and `HardwareMidiManager` with consistent cross-app
- * `SchemaMismatch` protection, `#47` targeted CC consent gating, and `#62`/mixer
- * `jam-audio` lifecycle.
+ * `ParameterCcBridge`, `HardwareMidiManager`, and `LiveWavRecorder` with consistent
+ * cross-app `SchemaMismatch` protection, `#47` targeted CC consent gating, and
+ * `#62`/mixer `jam-audio` lifecycle.
  */
 export class JamSessionBridge {
   readonly appType: string;
@@ -240,6 +255,7 @@ export class JamSessionBridge {
   readonly scheduler: ClockLookaheadScheduler;
   readonly ccBridge: ParameterCcBridge;
   readonly hardwareMidi: HardwareMidiManager;
+  readonly recorder: LiveWavRecorder;
 
   private _patternCodec: PatternCodec;
   private _callbacks: JamSessionBridgeCallbacks;
@@ -309,11 +325,12 @@ export class JamSessionBridge {
       },
     });
 
+    const targetDoc = options.doc ?? (typeof document !== 'undefined' ? document : null);
     const container =
       options.jamTabContainer !== undefined
         ? options.jamTabContainer
-        : typeof document !== 'undefined'
-          ? document.getElementById(options.jamTabContainerId ?? 'jam-tab-root')
+        : targetDoc
+          ? targetDoc.getElementById(options.jamTabContainerId ?? 'jam-tab-root')
           : null;
 
     this.jamTab = new JamTabController({
@@ -383,6 +400,40 @@ export class JamSessionBridge {
       },
     });
 
+    this.recorder = new LiveWavRecorder({
+      appName: this.appType,
+      ensureAudioReady: () => this._callbacks.ensureAudioReady(),
+      getAudioSource: () => {
+        const tap = this._callbacks.getMasterAudioTap();
+        if (!tap) return null;
+        const ctx = tap.getAudioContext();
+        const sourceNode = tap.getMixerSourceNode();
+        return ctx && sourceNode ? { ctx, sourceNode } : null;
+      },
+      isPlaying: () => this.isPlaying,
+      getBpm: () => this.bpm,
+      getNowMs: options.getNowPerfMs,
+      createCaptureBackend: options.createCaptureBackend,
+      downloadWav: options.downloadWav,
+      onSaved: options.onRecordingSaved,
+      onError: (err) => {
+        options.onRecordingError?.(err);
+        this.jamTab.showError(`Recording error: ${err.message}`);
+      },
+      doc: options.doc,
+    });
+
+    const recordButton =
+      options.recordButton !== undefined
+        ? options.recordButton
+        : targetDoc
+          ? ((options.recordButtonId
+              ? targetDoc.getElementById(options.recordButtonId)
+              : targetDoc.getElementById('btn-record') ??
+                targetDoc.getElementById('record-btn')) as HTMLButtonElement | null)
+          : null;
+    this.recorder.bindButton(recordButton);
+
     this._unsubscribeController = this.controller.subscribe((state) => this._onControllerState(state));
 
     this.scheduler = new ClockLookaheadScheduler({
@@ -398,13 +449,18 @@ export class JamSessionBridge {
       getAudioNowSec: () => this._getAudioNowSec(),
       getNowPerfMs: options.getNowPerfMs,
       onMirrorBpm: (bpm) => this._mirrorBpm(bpm),
-      onPlayingChanged: (isPlaying) => this._callbacks.onPlayingChanged(isPlaying),
+      onPlayingChanged: (isPlaying) => {
+        this.recorder.onTransportPlayingChanged(isPlaying);
+        this._callbacks.onPlayingChanged(isPlaying);
+      },
       onClockStart: (perfTimeMs, sixteenthPosition) =>
         this.hardwareMidi.sendClockStart(perfTimeMs, sixteenthPosition),
       onClockPulse: (perfTimeMs) => this.hardwareMidi.sendClockPulse(perfTimeMs),
       onClockStop: (perfTimeMs) => this.hardwareMidi.sendClockStop(perfTimeMs),
-      onStep: (stepIdx, audioTimeSec, sixteenthIdx) =>
-        this._callbacks.onStep(stepIdx, audioTimeSec, sixteenthIdx),
+      onStep: (stepIdx, audioTimeSec, sixteenthIdx) => {
+        this.recorder.onStepScheduled(stepIdx, audioTimeSec);
+        this._callbacks.onStep(stepIdx, audioTimeSec, sixteenthIdx);
+      },
       onDrawStep: (stepIdx, audioTimeSec) => {
         if (!this._callbacks.onDrawStep) return;
         const draw = typeof Tone !== 'undefined' ? Tone.Draw : undefined;
@@ -596,6 +652,9 @@ export class JamSessionBridge {
   async play(): Promise<void> {
     await this._callbacks.ensureAudioReady();
     if (!this.hasTransportPermission) return;
+    if (this.recorder.isArmed) {
+      await this.recorder.ensureReady();
+    }
     if (this.isConnected) {
       this.controller.play();
     } else {
@@ -724,6 +783,7 @@ export class JamSessionBridge {
 
   dispose(): void {
     this.scheduler.stop();
+    this.recorder.dispose();
     this.hardwareMidi.dispose();
     this._stopOutboundAudioStream();
     this._callbacks.getMasterAudioTap()?.setLocalSpeakerMuted(false);

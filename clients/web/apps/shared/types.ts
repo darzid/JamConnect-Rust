@@ -117,4 +117,6 @@ export interface JamAppProfileConfig {
   broadcastSequencerNotes?: boolean;
   /** Optional DOM id of the container where the unified JAM tab mounts (defaults to `"jam-tab-root"`). */
   jamTabContainerId?: string;
+  /** Optional DOM id of the live WAV Record button (defaults to `"record-btn"`). */
+  recordButtonId?: string;
 }

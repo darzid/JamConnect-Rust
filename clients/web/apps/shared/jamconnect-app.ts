@@ -25,6 +25,7 @@ import { HardwareMidiManager, resolveNoteDurationSeconds } from './hardware-midi
 import { JamTabController } from './jam-tab.ts';
 import { ParameterCcBridge } from './param-cc-bridge.ts';
 import type { SequencerBase } from './sequencer-base.ts';
+import { LiveWavRecorder } from './wav-recorder.ts';
 import type {
   AudioParameterDefinition,
   InstrumentPatterns,
@@ -74,6 +75,7 @@ export class JamConnectApp {
   readonly jamTab: JamTabController;
   readonly scheduler: ClockLookaheadScheduler;
   readonly hardwareMidi: HardwareMidiManager;
+  readonly recorder: LiveWavRecorder;
 
   currentStep = 0;
   parameterControls: ParameterControlsRegistry = {
@@ -89,6 +91,7 @@ export class JamConnectApp {
   playLed: HTMLElement | null;
   playBtn: HTMLButtonElement | null;
   stopBtn: HTMLButtonElement | null;
+  recordBtn: HTMLButtonElement | null;
   volumeSlider: HTMLInputElement | null;
   volumeVal: HTMLElement | null;
   tempoSlider: HTMLInputElement | null;
@@ -134,6 +137,9 @@ export class JamConnectApp {
     this.playLed = document.getElementById('play-led');
     this.playBtn = document.getElementById('play-btn') as HTMLButtonElement | null;
     this.stopBtn = document.getElementById('stop-btn') as HTMLButtonElement | null;
+    this.recordBtn = document.getElementById(
+      profile.recordButtonId ?? 'record-btn',
+    ) as HTMLButtonElement | null;
     this.volumeSlider = document.getElementById('volume-slider') as HTMLInputElement | null;
     this.volumeVal = document.getElementById('volume-val');
     this.tempoSlider = document.getElementById('tempo-slider') as HTMLInputElement | null;
@@ -226,6 +232,19 @@ export class JamConnectApp {
       },
     });
 
+    this.recorder = new LiveWavRecorder({
+      appName: this.appName,
+      ensureAudioReady: () => this.audioGraph.initializeAudio(),
+      getAudioSource: () => {
+        const ctx = this.audioGraph.getAudioContext();
+        const sourceNode = this.audioGraph.getMixerSourceNode();
+        return ctx && sourceNode ? { ctx, sourceNode } : null;
+      },
+      isPlaying: () => this.isSequencerPlaying,
+      getBpm: () => this.currentBpm,
+      onError: (err) => this.jamTab.showError(`Recording error: ${err.message}`),
+    });
+
     this.controller.subscribe((state) => this._onControllerState(state));
 
     this.scheduler = new ClockLookaheadScheduler({
@@ -240,12 +259,18 @@ export class JamConnectApp {
       getSwingPct: () => this._swingPct,
       getAudioNowSec: () => (typeof Tone !== 'undefined' ? Tone.now() : 0),
       onMirrorBpm: (bpm) => this._mirrorBpmToUiAndTone(bpm),
-      onPlayingChanged: (isPlaying) => this.updateTransportUI(isPlaying),
+      onPlayingChanged: (isPlaying) => {
+        this.recorder.onTransportPlayingChanged(isPlaying);
+        this.updateTransportUI(isPlaying);
+      },
       onClockStart: (perfTimeMs, sixteenthPosition) =>
         this.hardwareMidi.sendClockStart(perfTimeMs, sixteenthPosition),
       onClockPulse: (perfTimeMs) => this.hardwareMidi.sendClockPulse(perfTimeMs),
       onClockStop: (perfTimeMs) => this.hardwareMidi.sendClockStop(perfTimeMs),
-      onStep: (stepIdx, audioTimeSec) => this.playStep(stepIdx, audioTimeSec),
+      onStep: (stepIdx, audioTimeSec) => {
+        this.recorder.onStepScheduled(stepIdx, audioTimeSec);
+        this.playStep(stepIdx, audioTimeSec);
+      },
       onDrawStep: (stepIdx, audioTimeSec) => {
         if (typeof Tone !== 'undefined' && Tone.Draw?.schedule) {
           Tone.Draw.schedule(() => this.drawStep(stepIdx, audioTimeSec), audioTimeSec);
@@ -1064,6 +1089,9 @@ export class JamConnectApp {
   async play(): Promise<void> {
     await this.audioGraph.initializeAudio();
     if (!this.hasTransportPermission) return;
+    if (this.recorder.isArmed) {
+      await this.recorder.ensureReady();
+    }
     if (this.isConnected) {
       this.controller.play();
     } else {
@@ -1093,6 +1121,7 @@ export class JamConnectApp {
 
     this.playBtn?.addEventListener('click', () => void this.play());
     this.stopBtn?.addEventListener('click', () => this.stop());
+    this.recorder.bindButton(this.recordBtn);
 
     this.volumeSlider?.addEventListener('input', (e: Event) => {
       this.updateVolume((e.target as HTMLInputElement).value);
