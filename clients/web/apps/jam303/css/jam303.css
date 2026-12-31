@@ -126,6 +126,15 @@ html, body {
   user-select: none;
 }
 
+.touch-drag {
+  touch-action: none;
+}
+
+.no-select {
+  user-select: none;
+  -webkit-user-select: none;
+}
+
 /* Segmented Switch Active State (used by Switch class) */
 .studio-switch-btn.active-led {
   background: #0A0E14 !important;

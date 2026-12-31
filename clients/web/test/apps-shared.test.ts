@@ -15,6 +15,14 @@ import {
   createMasterAudioTap,
 } from '../apps/shared/jam-session-bridge.ts';
 import { AudioGraphBase } from '../apps/shared/audiograph-base.ts';
+import {
+  MultibandCompressorControl,
+  axisPctToFreq,
+  formatCompactFreq,
+  freqToAxisPct,
+  reductionDbToBarPct,
+  reductionDbToLitLedCount,
+} from '../apps/shared/controls/multiband-compressor-control.ts';
 import { VisualizerBase } from '../apps/shared/controls/visualizer-base.ts';
 import type { AudioGraphParameters, PatternCodec, PatternPayloadState } from '../apps/shared/types.ts';
 import {
@@ -843,5 +851,172 @@ test('AudioGraphBase inserts Tone.MultibandCompressor before masterCompressor wi
     else (globalThis as { Tone?: unknown }).Tone = prevTone;
   }
 });
+
+test('MultibandCompressorControl maps crossovers, updates thresholds, and animates per-band gain reduction bars and LEDs', () => {
+  // Pure logarithmic axis and gain reduction helpers
+  assert.ok(Math.abs(freqToAxisPct(20) - 0) < 1e-6);
+  assert.ok(Math.abs(freqToAxisPct(200) - 100 / 3) < 1e-6);
+  assert.ok(Math.abs(freqToAxisPct(2000) - 200 / 3) < 1e-6);
+  assert.ok(Math.abs(freqToAxisPct(20000) - 100) < 1e-6);
+  assert.ok(Math.abs(axisPctToFreq(freqToAxisPct(1250)) - 1250) < 1e-6);
+  assert.equal(formatCompactFreq(200), '200Hz');
+  assert.equal(formatCompactFreq(2000), '2.0k');
+
+  assert.equal(reductionDbToBarPct(0), 0);
+  assert.equal(reductionDbToBarPct(3), 0);
+  assert.ok(Math.abs(reductionDbToBarPct(-18) - 50) < 1e-6);
+  assert.equal(reductionDbToBarPct(-48), 100);
+  assert.equal(reductionDbToLitLedCount(0), 0);
+  assert.equal(reductionDbToLitLedCount(12), 3);
+  assert.equal(reductionDbToLitLedCount(30), 5);
+
+  // Mock DOM elements for MultibandCompressorControl
+  interface MockMbEl {
+    id: string;
+    textContent: string;
+    style: Record<string, string>;
+    parentElement: { style: Record<string, string> } | null;
+    classList: {
+      toggle(name: string, force?: boolean): void;
+      contains(name: string): boolean;
+    };
+    setAttribute(k: string, v: string): void;
+    getAttribute(k: string): string | undefined;
+    addEventListener(): void;
+    querySelectorAll(): MockMbEl[];
+    _children: MockMbEl[];
+    _classes: Set<string>;
+  }
+  const prevDoc = (globalThis as { document?: unknown }).document;
+  const elements = new Map<string, MockMbEl>();
+  const makeEl = (id: string): MockMbEl => {
+    const classes = new Set<string>();
+    const attrs: Record<string, string> = {};
+    const children: MockMbEl[] = [];
+    const el: MockMbEl = {
+      id,
+      textContent: '',
+      style: {},
+      parentElement: null,
+      classList: {
+        toggle(name: string, force?: boolean) {
+          if (force === undefined) {
+            if (classes.has(name)) classes.delete(name);
+            else classes.add(name);
+          } else if (force) {
+            classes.add(name);
+          } else {
+            classes.delete(name);
+          }
+        },
+        contains(name: string) {
+          return classes.has(name);
+        },
+      },
+      setAttribute(k: string, v: string) {
+        attrs[k] = v;
+      },
+      getAttribute(k: string) {
+        return attrs[k];
+      },
+      addEventListener() {},
+      querySelectorAll() {
+        return children;
+      },
+      _children: children,
+      _classes: classes,
+    };
+    elements.set(id, el);
+    return el;
+  };
+
+  makeEl('mb-meter-bay');
+  const ledStrip = makeEl('mb-led-strip');
+  for (let i = 0; i < 5; i += 1) {
+    ledStrip._children.push(makeEl(`mb-led-${i}`));
+  }
+  for (const band of ['low', 'mid', 'high']) {
+    makeEl(`mb-band-${band}`);
+    makeEl(`mb-band-label-${band}`);
+    makeEl(`mb-thresh-readout-${band}`);
+    makeEl(`mb-bar-${band}`);
+    makeEl(`mb-meter-${band}`);
+    makeEl(`mb-handle-${band}`);
+  }
+  makeEl('mb-xover-1');
+  makeEl('mb-xover-1-label');
+  makeEl('mb-xover-2');
+  const xover2Label = makeEl('mb-xover-2-label');
+  xover2Label.parentElement = { style: {} };
+  makeEl('mb-axis-xover-1');
+  makeEl('mb-axis-xover-2');
+
+  (globalThis as { document?: unknown }).document = {
+    getElementById: (id: string) => elements.get(id) ?? null,
+  };
+
+  try {
+    const compressor = {
+      low: { reduction: 0 },
+      mid: { reduction: 0 },
+      high: { reduction: 0 },
+    };
+    const emitted: Array<{ id: string; value: number; display: string }> = [];
+    const control = new MultibandCompressorControl({
+      compressor,
+      parameterDefs: {
+        'multibandCompressor.lowFrequency': { value: 200, deviceParameter: 'lowFrequency.value', range: { min: 100, max: 500 } },
+        'multibandCompressor.highFrequency': { value: 2000, deviceParameter: 'highFrequency.value', range: { min: 600, max: 15000 } },
+        'multibandCompressor.lowThreshold': { value: 0, deviceParameter: 'low.threshold.value', range: { min: -100, max: 0 } },
+        'multibandCompressor.midThreshold': { value: 0, deviceParameter: 'mid.threshold.value', range: { min: -100, max: 0 } },
+        'multibandCompressor.highThreshold': { value: -12, deviceParameter: 'high.threshold.value', range: { min: -100, max: 0 } },
+      },
+      onParameterChange: (id, value, display) => emitted.push({ id, value, display }),
+    });
+
+    assert.equal(elements.get('mb-xover-1-label')?.textContent, '200Hz');
+    assert.equal(elements.get('mb-xover-2-label')?.textContent, '2.0k');
+    assert.equal(elements.get('mb-thresh-readout-low')?.textContent, '0 dB');
+    assert.equal(elements.get('mb-thresh-readout-high')?.textContent, '-12 dB');
+    assert.equal(elements.get('mb-bar-high')?.style.height, '88%');
+    assert.equal(elements.get('mb-meter-high')?.style.height, '0.0%');
+
+    // Update threshold and crossover
+    control.setParameterValue('multibandCompressor.highThreshold', -24);
+    assert.equal(elements.get('mb-thresh-readout-high')?.textContent, '-24 dB');
+    assert.equal(elements.get('mb-bar-high')?.style.height, '76%');
+    assert.equal(emitted.at(-1)?.value, -24);
+
+    control.setParameterValue('multibandCompressor.highFrequency', 4000);
+    assert.equal(elements.get('mb-xover-2-label')?.textContent, '4.0k');
+    assert.equal(elements.get('mb-axis-xover-2')?.textContent, '4000.0 Hz');
+
+    // Simulate live gain reduction per band
+    compressor.low.reduction = -9;   // 25% of 36 dB
+    compressor.mid.reduction = -18;  // 50% of 36 dB
+    compressor.high.reduction = -27; // 75% of 36 dB
+    const sample = control.updateMeters(true);
+    assert.equal(sample.lowPct, 25);
+    assert.equal(sample.midPct, 50);
+    assert.equal(sample.highPct, 75);
+    assert.equal(sample.litLeds, 5);
+    assert.equal(elements.get('mb-meter-low')?.style.height, '25.0%');
+    assert.equal(elements.get('mb-meter-mid')?.style.height, '50.0%');
+    assert.equal(elements.get('mb-meter-high')?.style.height, '75.0%');
+    assert.ok(ledStrip._children.every((dot) => dot.classList.contains('bg-led-cyan')));
+
+    // Smooth release when reduction returns to 0
+    compressor.low.reduction = 0;
+    compressor.mid.reduction = 0;
+    compressor.high.reduction = 0;
+    const decayed = control.updateMeters(true);
+    assert.ok(decayed.highPct > 0 && decayed.highPct < 75, 'meter bar should smoothly decay on release');
+    assert.equal(decayed.litLeds, 0);
+  } finally {
+    if (prevDoc === undefined) delete (globalThis as { document?: unknown }).document;
+    else (globalThis as { document?: unknown }).document = prevDoc;
+  }
+});
+
 
 

@@ -17,6 +17,23 @@ interface ToneGainLike extends ToneAudioNodeLike {
   gain: { value: number };
 }
 
+interface ToneCompressorBandLike extends ToneAudioNodeLike {
+  threshold?: { value: number };
+  attack?: { value: number };
+  release?: { value: number };
+  ratio?: { value: number };
+  knee?: { value: number };
+  reduction?: number;
+}
+
+interface ToneMultibandCompressorLike extends ToneAudioNodeLike {
+  lowFrequency?: { value: number };
+  highFrequency?: { value: number };
+  low?: ToneCompressorBandLike;
+  mid?: ToneCompressorBandLike;
+  high?: ToneCompressorBandLike;
+}
+
 interface ToneMeterLike extends ToneAudioNodeLike {
   getValue(): number | number[];
 }
@@ -88,7 +105,7 @@ interface ToneGlobal {
     high?: Record<string, unknown>;
     Q?: number;
     [key: string]: unknown;
-  }) => ToneAudioNodeLike;
+  }) => ToneMultibandCompressorLike;
   Limiter: new (threshold?: number) => ToneAudioNodeLike;
   Meter: new (options?: { smoothing?: number; normalRange?: boolean; channels?: number }) => ToneMeterLike;
   Waveform: new (size?: number) => ToneAnalyserLike;
