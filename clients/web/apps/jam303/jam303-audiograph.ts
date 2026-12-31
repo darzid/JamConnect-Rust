@@ -218,7 +218,7 @@ export class Jam303AudioGraph extends AudioGraphBase {
     this.resonanceLfo.amount = 0;
     this.resonanceLfo.phase = Number(this.params.resonanceLfo.phase.value ?? 0);
 
-    // Chain 303 Audio Routing into AudioGraphBase master compressor -> limiter -> output
+    // Chain 303 Audio Routing into AudioGraphBase multiband compressor -> master compressor -> limiter -> output
     this.tb303.chain(this.filter, this.distortion, this.delay, this.groupBus);
   }
 

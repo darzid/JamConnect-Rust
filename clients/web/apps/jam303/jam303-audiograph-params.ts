@@ -82,6 +82,13 @@ export interface Jam303Parameters extends AudioGraphParameters {
     drive: AudioParameterDefinition;
     dryWet: AudioParameterDefinition;
   };
+  multibandCompressor: {
+    lowFrequency: AudioParameterDefinition;
+    highFrequency: AudioParameterDefinition;
+    lowThreshold: AudioParameterDefinition;
+    midThreshold: AudioParameterDefinition;
+    highThreshold: AudioParameterDefinition;
+  };
   compressor: {
     threshold: AudioParameterDefinition;
     knee: AudioParameterDefinition;
@@ -275,6 +282,54 @@ export const parameters: Jam303Parameters = {
         max: 1,
         displayValueMultiplier: 100,
         displayValueUnit: '%',
+      },
+    },
+  },
+
+  multibandCompressor: {
+    lowFrequency: {
+      value: 200,
+      deviceParameter: 'lowFrequency.value',
+      range: {
+        min: 100,
+        max: 500,
+        displayValueUnit: 'Hz',
+      },
+    },
+    highFrequency: {
+      value: 2000,
+      deviceParameter: 'highFrequency.value',
+      range: {
+        min: 600,
+        max: 15000,
+        displayValueUnit: 'Hz',
+      },
+    },
+    lowThreshold: {
+      value: 0,
+      deviceParameter: 'low.threshold.value',
+      range: {
+        min: -100,
+        max: 0,
+        displayValueUnit: 'db',
+      },
+    },
+    midThreshold: {
+      value: 0,
+      deviceParameter: 'mid.threshold.value',
+      range: {
+        min: -100,
+        max: 0,
+        displayValueUnit: 'db',
+      },
+    },
+    highThreshold: {
+      value: -12,
+      deviceParameter: 'high.threshold.value',
+      range: {
+        min: -100,
+        max: 0,
+        displayValueUnit: 'db',
       },
     },
   },
