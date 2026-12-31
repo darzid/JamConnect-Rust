@@ -20,6 +20,7 @@ export class AudioGraphBase {
   deviceGains: Record<string, ToneGainLike>;
   groupBus: ToneAudioNodeLike;
   merge: ToneAudioNodeLike;
+  masterMultibandCompressor: ToneAudioNodeLike;
   masterCompressor: ToneAudioNodeLike;
   masterLimiter: ToneAudioNodeLike;
   makeupGain: ToneGainLike;
@@ -57,9 +58,19 @@ export class AudioGraphBase {
     this.groupBus.connect(this.merge, 0, 0);
     this.groupBus.connect(this.merge, 1, 1);
 
+    this.masterMultibandCompressor = new Tone.MultibandCompressor({
+      lowFrequency: 200,
+      highFrequency: 2000,
+      low: { threshold: 0 },
+      mid: { threshold: 0 },
+      high: { threshold: -12 },
+    });
+    this.devices.effects.multibandCompressor = this.masterMultibandCompressor;
+    this.merge.connect(this.masterMultibandCompressor);
+
     this.masterCompressor = new Tone.Compressor(compressorThreshold, compressorRatio);
     this.devices.effects.compressor = this.masterCompressor;
-    this.merge.connect(this.masterCompressor);
+    this.masterMultibandCompressor.connect(this.masterCompressor);
 
     this.masterLimiter = new Tone.Limiter(limiterThreshold);
     this.devices.effects.limiter = this.masterLimiter;

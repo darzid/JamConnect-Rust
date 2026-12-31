@@ -208,7 +208,7 @@
               </div>
             </div>
 
-            <!-- Effects (Delay, Distortion, Compressor, Limiter) -->
+            <!-- Effects (Delay, Distortion, Multiband Compressor, Compressor, Limiter) -->
             <div id="effects" class="grid grid-cols-1 sm:grid-cols-2 gap-gutter-md">
               <div id="delay" class="rounded brushed-silver-recess border border-metal-silver-border p-gutter-md flex flex-col gap-gutter-sm">
                 <div class="rounded-sm bg-oled-surface border border-oled-outline px-gutter-sm py-gutter-xs flex items-center justify-between">
@@ -226,6 +226,14 @@
                 </div>
                 <div id="distortion-knobs" class="grid grid-cols-2 gap-gutter-sm pt-gutter-xs"></div>
                 <div id="distortion-switches" class="pt-gutter-xs border-t border-metal-silver-border"></div>
+              </div>
+
+              <div id="multibandCompressor" class="sm:col-span-2 rounded brushed-silver-recess border border-metal-silver-border p-gutter-md flex flex-col gap-gutter-sm">
+                <div class="rounded-sm bg-oled-surface border border-oled-outline px-gutter-sm py-gutter-xs flex items-center justify-between">
+                  <span class="font-mono text-mono-sm text-oled-purple tracking-widest uppercase">Multiband Compressor</span>
+                  <span class="font-mono text-[10px] text-oled-on-surface/60">FX</span>
+                </div>
+                <div id="multibandCompressor-knobs" class="w-full grid grid-cols-2 sm:grid-cols-3 gap-gutter-sm pt-gutter-xs"></div>
               </div>
 
               <div id="compressor" class="rounded brushed-silver-recess border border-metal-silver-border p-gutter-md flex flex-col gap-gutter-sm">

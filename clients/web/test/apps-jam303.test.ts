@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { parameters } from '../apps/jam303/jam303-audiograph-params.ts';
 import {
   JAM303_NOTES,
@@ -113,7 +115,34 @@ test('ParameterCcBridge preserves all Jam303 hardware MIDI CCs and fits within 1
   const bridge = new ParameterCcBridge(parameters);
 
   assert.ok(bridge.specs.length > 0 && bridge.specs.length <= MAX_CC_SLOTS);
-  assert.equal(bridge.specs.length, 26);
+  assert.equal(bridge.specs.length, 31);
+
+  // Verify multibandCompressor parameter definitions & device bindings
+  assert.deepEqual(parameters.multibandCompressor.lowFrequency, {
+    value: 200,
+    deviceParameter: 'lowFrequency.value',
+    range: { min: 100, max: 500, displayValueUnit: 'Hz' },
+  });
+  assert.deepEqual(parameters.multibandCompressor.highFrequency, {
+    value: 2000,
+    deviceParameter: 'highFrequency.value',
+    range: { min: 600, max: 15000, displayValueUnit: 'Hz' },
+  });
+  assert.deepEqual(parameters.multibandCompressor.lowThreshold, {
+    value: 0,
+    deviceParameter: 'low.threshold.value',
+    range: { min: -100, max: 0, displayValueUnit: 'db' },
+  });
+  assert.deepEqual(parameters.multibandCompressor.midThreshold, {
+    value: 0,
+    deviceParameter: 'mid.threshold.value',
+    range: { min: -100, max: 0, displayValueUnit: 'db' },
+  });
+  assert.deepEqual(parameters.multibandCompressor.highThreshold, {
+    value: -12,
+    deviceParameter: 'high.threshold.value',
+    range: { min: -100, max: 0, displayValueUnit: 'db' },
+  });
 
   // Verify compressor.release maps to release.value (regression guard for legacy typo)
   assert.equal(parameters.compressor.release.deviceParameter, 'release.value');
@@ -188,3 +217,18 @@ test('midiNoteToName converts MIDI note numbers accurately with clamping', () =>
   assert.equal(midiNoteToName(-10), 'C-1');
   assert.equal(midiNoteToName(200), 'G9');
 });
+
+test('Jam303 SOUND tab places Multiband Compressor group before Compressor', () => {
+  const html = fs.readFileSync(
+    fileURLToPath(new URL('../apps/jam303/index.html', import.meta.url)),
+    'utf8',
+  );
+  const mbIdx = html.indexOf('id="multibandCompressor"');
+  const mbKnobsIdx = html.indexOf('id="multibandCompressor-knobs"');
+  const compIdx = html.indexOf('id="compressor"');
+
+  assert.ok(mbIdx >= 0, 'Expected #multibandCompressor div in jam303/index.html');
+  assert.ok(mbKnobsIdx > mbIdx, 'Expected #multibandCompressor-knobs inside #multibandCompressor');
+  assert.ok(compIdx > mbKnobsIdx, 'Expected #multibandCompressor to appear before #compressor');
+});
+

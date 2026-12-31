@@ -14,6 +14,7 @@ import {
   JamSessionBridge,
   createMasterAudioTap,
 } from '../apps/shared/jam-session-bridge.ts';
+import { AudioGraphBase } from '../apps/shared/audiograph-base.ts';
 import { VisualizerBase } from '../apps/shared/controls/visualizer-base.ts';
 import type { AudioGraphParameters, PatternCodec, PatternPayloadState } from '../apps/shared/types.ts';
 import {
@@ -694,4 +695,153 @@ test('VisualizerBase leaves inline styles untouched on hidden canvases and syncs
     else (globalThis as { requestAnimationFrame?: unknown }).requestAnimationFrame = prevRaf;
   }
 });
+
+test('AudioGraphBase inserts Tone.MultibandCompressor before masterCompressor with high-band attenuation and updates parameters', () => {
+  const prevTone = (globalThis as { Tone?: unknown }).Tone;
+  const connections: Array<{ from: string; to: string }> = [];
+  let multibandOptions: Record<string, unknown> | undefined;
+
+  (globalThis as { Tone?: unknown }).Tone = {
+    Split: class {
+      kind = 'Split';
+      connect(dest: { kind?: string }) {
+        connections.push({ from: this.kind, to: dest?.kind ?? 'unknown' });
+        return this;
+      }
+      toDestination() {
+        return this;
+      }
+    },
+    Merge: class {
+      kind = 'Merge';
+      connect(dest: { kind?: string }) {
+        connections.push({ from: this.kind, to: dest?.kind ?? 'unknown' });
+        return this;
+      }
+      toDestination() {
+        return this;
+      }
+    },
+    MultibandCompressor: class {
+      kind = 'MultibandCompressor';
+      lowFrequency: { value: number };
+      highFrequency: { value: number };
+      low: { threshold: { value: number } };
+      mid: { threshold: { value: number } };
+      high: { threshold: { value: number } };
+      constructor(opts?: Record<string, unknown>) {
+        multibandOptions = opts;
+        this.lowFrequency = { value: Number(opts?.lowFrequency ?? 250) };
+        this.highFrequency = { value: Number(opts?.highFrequency ?? 2000) };
+        this.low = { threshold: { value: Number((opts?.low as { threshold?: number })?.threshold ?? -30) } };
+        this.mid = { threshold: { value: Number((opts?.mid as { threshold?: number })?.threshold ?? -24) } };
+        this.high = { threshold: { value: Number((opts?.high as { threshold?: number })?.threshold ?? -24) } };
+      }
+      connect(dest: { kind?: string }) {
+        connections.push({ from: this.kind, to: dest?.kind ?? 'unknown' });
+        return this;
+      }
+      toDestination() {
+        return this;
+      }
+    },
+    Compressor: class {
+      kind = 'Compressor';
+      connect(dest: { kind?: string }) {
+        connections.push({ from: this.kind, to: dest?.kind ?? 'unknown' });
+        return this;
+      }
+      toDestination() {
+        return this;
+      }
+    },
+    Limiter: class {
+      kind = 'Limiter';
+      connect(dest: { kind?: string }) {
+        connections.push({ from: this.kind, to: dest?.kind ?? 'unknown' });
+        return this;
+      }
+      toDestination() {
+        return this;
+      }
+    },
+    Gain: class {
+      kind = 'Gain';
+      gain: { value: number };
+      constructor(value = 1) {
+        this.gain = { value };
+      }
+      connect(dest: { kind?: string }) {
+        connections.push({ from: this.kind, to: dest?.kind ?? 'unknown' });
+        return this;
+      }
+      toDestination() {
+        return this;
+      }
+    },
+  };
+
+  try {
+    const params: AudioGraphParameters = {
+      multibandCompressor: {
+        lowFrequency: { value: 200, deviceParameter: 'lowFrequency.value', range: { min: 100, max: 500 } },
+        highFrequency: { value: 2000, deviceParameter: 'highFrequency.value', range: { min: 600, max: 15000 } },
+        lowThreshold: { value: 0, deviceParameter: 'low.threshold.value', range: { min: -100, max: 0 } },
+        midThreshold: { value: 0, deviceParameter: 'mid.threshold.value', range: { min: -100, max: 0 } },
+        highThreshold: { value: -12, deviceParameter: 'high.threshold.value', range: { min: -100, max: 0 } },
+      },
+    };
+    const graph = new AudioGraphBase(params);
+
+    assert.deepEqual(multibandOptions, {
+      lowFrequency: 200,
+      highFrequency: 2000,
+      low: { threshold: 0 },
+      mid: { threshold: 0 },
+      high: { threshold: -12 },
+    });
+    assert.equal(graph.devices.effects.multibandCompressor, graph.masterMultibandCompressor);
+    assert.equal(graph.getDeviceByName('multibandCompressor'), graph.masterMultibandCompressor);
+
+    assert.ok(
+      connections.some((c) => c.from === 'Merge' && c.to === 'MultibandCompressor'),
+      'merge should connect to masterMultibandCompressor',
+    );
+    assert.ok(
+      connections.some((c) => c.from === 'MultibandCompressor' && c.to === 'Compressor'),
+      'masterMultibandCompressor should connect to masterCompressor',
+    );
+    assert.ok(
+      !connections.some((c) => c.from === 'Merge' && c.to === 'Compressor'),
+      'merge should no longer bypass masterMultibandCompressor',
+    );
+    assert.ok(
+      connections.some((c) => c.from === 'Compressor' && c.to === 'Limiter'),
+      'masterCompressor should connect to masterLimiter',
+    );
+
+    graph.updateParameterValue('multibandCompressor.lowFrequency', 320);
+    graph.updateParameterValue('multibandCompressor.highFrequency', 4500);
+    graph.updateParameterValue('multibandCompressor.lowThreshold', -6);
+    graph.updateParameterValue('multibandCompressor.midThreshold', -9);
+    graph.updateParameterValue('multibandCompressor.highThreshold', -18);
+
+    const mb = graph.masterMultibandCompressor as unknown as {
+      lowFrequency: { value: number };
+      highFrequency: { value: number };
+      low: { threshold: { value: number } };
+      mid: { threshold: { value: number } };
+      high: { threshold: { value: number } };
+    };
+    assert.equal(mb.lowFrequency.value, 320);
+    assert.equal(mb.highFrequency.value, 4500);
+    assert.equal(mb.low.threshold.value, -6);
+    assert.equal(mb.mid.threshold.value, -9);
+    assert.equal(mb.high.threshold.value, -18);
+  } finally {
+    if (prevTone === undefined) delete (globalThis as { Tone?: unknown }).Tone;
+    else (globalThis as { Tone?: unknown }).Tone = prevTone;
+  }
+});
+
 

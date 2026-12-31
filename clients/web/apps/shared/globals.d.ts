@@ -80,6 +80,15 @@ interface ToneGlobal {
   Split: new (channels?: number) => ToneAudioNodeLike;
   Merge: new (channels?: number) => ToneAudioNodeLike;
   Compressor: new (threshold?: number | Record<string, unknown>, ratio?: number) => ToneAudioNodeLike;
+  MultibandCompressor: new (options?: {
+    lowFrequency?: number;
+    highFrequency?: number;
+    low?: Record<string, unknown>;
+    mid?: Record<string, unknown>;
+    high?: Record<string, unknown>;
+    Q?: number;
+    [key: string]: unknown;
+  }) => ToneAudioNodeLike;
   Limiter: new (threshold?: number) => ToneAudioNodeLike;
   Meter: new (options?: { smoothing?: number; normalRange?: boolean; channels?: number }) => ToneMeterLike;
   Waveform: new (size?: number) => ToneAnalyserLike;
