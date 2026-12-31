@@ -1012,9 +1012,104 @@ test('MultibandCompressorControl maps crossovers, updates thresholds, and animat
     const decayed = control.updateMeters(true);
     assert.ok(decayed.highPct > 0 && decayed.highPct < 75, 'meter bar should smoothly decay on release');
     assert.equal(decayed.litLeds, 0);
+
+    // Once idle at 0%, repeated updateMeters() calls skip redundant DOM height & class mutations
+    for (let i = 0; i < 60; i += 1) {
+      control.updateMeters(true);
+    }
+    const lowMeter = elements.get('mb-meter-low')!;
+    let heightWrites = 0;
+    let currentHeight = lowMeter.style.height;
+    Object.defineProperty(lowMeter.style, 'height', {
+      get: () => currentHeight,
+      set: (v: string) => {
+        heightWrites += 1;
+        currentHeight = v;
+      },
+      configurable: true,
+    });
+    control.updateMeters(true);
+    control.updateMeters(true);
+    assert.equal(heightWrites, 0, 'Idle updateMeters must not write unchanged style.height');
   } finally {
     if (prevDoc === undefined) delete (globalThis as { document?: unknown }).document;
     else (globalThis as { document?: unknown }).document = prevDoc;
+  }
+});
+
+test('VisualizerBase uses ResizeObserver to avoid per-frame getBoundingClientRect layout thrashing', () => {
+  const prevDoc = (globalThis as { document?: unknown }).document;
+  const prevWin = (globalThis as { window?: unknown }).window;
+  const prevRaf = (globalThis as { requestAnimationFrame?: unknown }).requestAnimationFrame;
+  const prevRO = (globalThis as { ResizeObserver?: unknown }).ResizeObserver;
+
+  let bcrCalls = 0;
+  let fillCalls = 0;
+  const observerRef: {
+    cb: ((entries: Array<{ contentRect: { width: number; height: number } }>) => void) | null;
+  } = { cb: null };
+
+  class MockResizeObserver {
+    constructor(cb: (entries: Array<{ contentRect: { width: number; height: number } }>) => void) {
+      observerRef.cb = cb;
+    }
+    observe() {}
+    disconnect() {}
+  }
+
+  const canvas = {
+    width: 100,
+    height: 20,
+    clientWidth: 100,
+    clientHeight: 20,
+    style: { width: '', height: '' },
+    getBoundingClientRect: () => {
+      bcrCalls += 1;
+      return { width: 100, height: 20 };
+    },
+    getContext: () => ({
+      fillStyle: '',
+      fillRect: () => {
+        fillCalls += 1;
+      },
+    }),
+  };
+
+  (globalThis as { document?: unknown }).document = {
+    getElementById: (id: string) => (id === 'ro-canvas' ? canvas : null),
+  };
+  (globalThis as { window?: unknown }).window = { devicePixelRatio: 1 };
+  (globalThis as { requestAnimationFrame?: unknown }).requestAnimationFrame = () => 1;
+  (globalThis as { ResizeObserver?: unknown }).ResizeObserver = MockResizeObserver;
+
+  try {
+    const vis = new VisualizerBase({ connect: () => ({}) }, 'ro-canvas');
+    assert.equal(bcrCalls, 1, 'Initial sync measures once');
+
+    // Subsequent frames must reuse cached dimensions without calling getBoundingClientRect
+    vis.drawVisualizer();
+    vis.drawVisualizer();
+    vis.drawVisualizer();
+    assert.equal(bcrCalls, 1, 'Frames must not call getBoundingClientRect while size is clean');
+    assert.equal(fillCalls, 3);
+
+    // ResizeObserver notification updates backing size without calling getBoundingClientRect
+    observerRef.cb?.([{ contentRect: { width: 240, height: 48 } }]);
+    vis.drawVisualizer();
+    assert.equal(bcrCalls, 1);
+    assert.equal(canvas.width, 240);
+    assert.equal(canvas.height, 48);
+
+    vis.dispose();
+  } finally {
+    if (prevDoc === undefined) delete (globalThis as { document?: unknown }).document;
+    else (globalThis as { document?: unknown }).document = prevDoc;
+    if (prevWin === undefined) delete (globalThis as { window?: unknown }).window;
+    else (globalThis as { window?: unknown }).window = prevWin;
+    if (prevRaf === undefined) delete (globalThis as { requestAnimationFrame?: unknown }).requestAnimationFrame;
+    else (globalThis as { requestAnimationFrame?: unknown }).requestAnimationFrame = prevRaf;
+    if (prevRO === undefined) delete (globalThis as { ResizeObserver?: unknown }).ResizeObserver;
+    else (globalThis as { ResizeObserver?: unknown }).ResizeObserver = prevRO;
   }
 });
 

@@ -4,6 +4,12 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { parameters } from '../apps/jam909/jam909-audiograph-params.ts';
 import {
+  Jam909AudioGraph,
+  computeDrumRenderDuration,
+  isDrumSynthParameter,
+} from '../apps/jam909/jam909-audiograph.ts';
+import { TR909Ride, createBitCrushCurve } from '../apps/jam909/devices/TR909Ride.ts';
+import {
   DRUM_PAD_NOTE_NAMES,
   DRUM_TO_MIDI_NOTE,
   DRUM_TRACKS,
@@ -300,6 +306,315 @@ test('Jam909 SOUND tab groups Multiband Compressor, Compressor, and Limiter in M
       masterBusSection.includes(`id="${requiredId}"`),
       `Expected #${requiredId} inside #master-bus-fx`,
     );
+  }
+});
+
+test('Jam909 defaults distortion oversample to none, classifies synth vs mixer params, and sizes offline durations tightly', () => {
+  assert.equal(parameters.distortion.oversample.value, 'none');
+
+  // Only sound-shaping voice parameters should trigger live mode & offline re-render
+  assert.equal(isDrumSynthParameter('BD.decay'), true);
+  assert.equal(isDrumSynthParameter('BD.tune'), true);
+  assert.equal(isDrumSynthParameter('BD.pitchDecay'), true);
+  assert.equal(isDrumSynthParameter('RC.decay'), true);
+  assert.equal(isDrumSynthParameter('BD.level'), false);
+  assert.equal(isDrumSynthParameter('BD.drive'), false);
+  assert.equal(isDrumSynthParameter('BD.reverb'), false);
+  assert.equal(isDrumSynthParameter('reverb.decay'), false);
+  assert.equal(isDrumSynthParameter('distortion.distortion'), false);
+
+  // Tight offline render duration scales with current decay
+  const prevRcDecay = parameters.RC.decay.value;
+  try {
+    parameters.RC.decay.value = 0.5;
+    assert.ok(computeDrumRenderDuration('RC', parameters) <= 0.85);
+    parameters.RC.decay.value = 4.0;
+    assert.equal(computeDrumRenderDuration('RC', parameters), 4.0);
+  } finally {
+    parameters.RC.decay.value = prevRcDecay;
+  }
+
+  // 6-bit staircase transfer curve matches quantization step 2^-(6-1) = 1/32
+  const curve = createBitCrushCurve(6, 2048);
+  assert.equal(curve.length, 2048);
+  assert.equal(curve[0], -1);
+  assert.equal(curve[curve.length - 1], 1);
+  const step = Math.pow(0.5, 5);
+  for (let i = 0; i < curve.length; i += 64) {
+    assert.ok(curve[i] >= -1 && curve[i] <= 1);
+    const steps = curve[i] / step;
+    assert.ok(Math.abs(steps - Math.round(steps)) < 1e-5);
+  }
+});
+
+test('Jam909AudioGraph mounts zero idle live synths, avoids BitCrusher worklet, serializes mono offline bakes, and plays native AudioBufferSourceNode hits', async () => {
+  const prevTone = (globalThis as { Tone?: unknown }).Tone;
+
+  let synthConstructCount = 0;
+  let synthDisposeCount = 0;
+  let bitCrusherConstructCount = 0;
+  let waveShaperConstructCount = 0;
+  let reverbDecaySets = 0;
+  let reverbPreDelaySets = 0;
+  let activeOfflineCount = 0;
+  let maxConcurrentOffline = 0;
+  const offlineChannels: number[] = [];
+  let disposedBuffers = 0;
+  const startedNativeHits: Array<{ gain: number; time: number; stopped: boolean }> = [];
+
+  class MockNode {
+    gain = { value: 1 };
+    frequency = { value: 0 };
+    Q = { value: 1 };
+    detune = { value: 0 };
+    volume = { value: 0 };
+    pan = { value: 0 };
+    envelope = { attack: 0.001, decay: 0.1, sustain: 0, release: 0.1 };
+    modulationEnvelope = { attack: 0.001, decay: 0.1, sustain: 0, release: 0.1 };
+    noise = { type: 'white' as const };
+    oversample: 'none' | '2x' | '4x' = 'none';
+    connect() {
+      return this;
+    }
+    disconnect() {
+      return this;
+    }
+    chain(..._nodes: unknown[]) {
+      return this;
+    }
+    toDestination() {
+      return this;
+    }
+    triggerAttack() {}
+    triggerAttackRelease() {}
+    triggerRelease() {}
+    dispose() {}
+  }
+
+  class MockVoiceNode extends MockNode {
+    constructor() {
+      super();
+      synthConstructCount += 1;
+    }
+    override dispose() {
+      synthDisposeCount += 1;
+    }
+  }
+
+  const mockRawCtx = {
+    currentTime: 10,
+    createGain() {
+      let gainValue = 1;
+      return {
+        gain: {
+          get value() {
+            return gainValue;
+          },
+          set value(v: number) {
+            gainValue = v;
+          },
+          setValueAtTime(v: number) {
+            gainValue = v;
+          },
+          cancelScheduledValues() {},
+          linearRampToValueAtTime(v: number) {
+            gainValue = v;
+          },
+        },
+        connect() {
+          return this;
+        },
+        disconnect() {},
+      };
+    },
+    createBufferSource() {
+      let hitRecord: { gain: number; time: number; stopped: boolean } | null = null;
+      let targetGain: { gain: { value: number } } | null = null;
+      return {
+        buffer: null as unknown,
+        onended: null as (() => void) | null,
+        connect(dest: { gain: { value: number } }) {
+          targetGain = dest;
+          return dest;
+        },
+        disconnect() {},
+        start(time = 0) {
+          hitRecord = { gain: targetGain?.gain.value ?? 1, time, stopped: false };
+          startedNativeHits.push(hitRecord);
+        },
+        stop() {
+          if (hitRecord) hitRecord.stopped = true;
+        },
+      };
+    },
+  };
+
+  (globalThis as { Tone?: unknown }).Tone = {
+    now: () => 10,
+    connect: () => {},
+    getContext: () => ({ rawContext: mockRawCtx }),
+    Split: MockNode,
+    Merge: MockNode,
+    MultibandCompressor: class extends MockNode {
+      lowFrequency = { value: 200 };
+      highFrequency = { value: 2000 };
+      low = { threshold: { value: 0 }, attack: { value: 0.01 }, release: { value: 0.1 }, ratio: { value: 4 }, knee: { value: 6 } };
+      mid = { threshold: { value: 0 }, attack: { value: 0.01 }, release: { value: 0.1 }, ratio: { value: 3 }, knee: { value: 4 } };
+      high = { threshold: { value: -12 }, attack: { value: 0.01 }, release: { value: 0.1 }, ratio: { value: 2.5 }, knee: { value: 3 } };
+    },
+    Compressor: class extends MockNode {
+      threshold = { value: -30 };
+      knee = { value: 20 };
+      ratio = { value: 3 };
+      attack = { value: 0.03 };
+      release = { value: 0.1 };
+    },
+    Limiter: class extends MockNode {
+      threshold = { value: -1 };
+    },
+    Gain: class extends MockNode {
+      constructor(val = 1) {
+        super();
+        this.gain = { value: val };
+      }
+    },
+    Reverb: class extends MockNode {
+      private _decay: number;
+      private _preDelay: number;
+      constructor(opts?: { decay?: number; preDelay?: number }) {
+        super();
+        this._decay = opts?.decay ?? 1.5;
+        this._preDelay = opts?.preDelay ?? 0.01;
+      }
+      get decay() {
+        return this._decay;
+      }
+      set decay(v: number) {
+        reverbDecaySets += 1;
+        this._decay = v;
+      }
+      get preDelay() {
+        return this._preDelay;
+      }
+      set preDelay(v: number) {
+        reverbPreDelaySets += 1;
+        this._preDelay = v;
+      }
+    },
+    Distortion: class extends MockNode {
+      distortion: number;
+      constructor(opts?: number | { distortion?: number; oversample?: 'none' | '2x' | '4x' }) {
+        super();
+        this.distortion = typeof opts === 'number' ? opts : (opts?.distortion ?? 0.4);
+        this.oversample = typeof opts === 'object' && opts?.oversample ? opts.oversample : 'none';
+      }
+    },
+    WaveShaper: class extends MockNode {
+      constructor() {
+        super();
+        waveShaperConstructCount += 1;
+      }
+    },
+    BitCrusher: class extends MockNode {
+      constructor() {
+        super();
+        bitCrusherConstructCount += 1;
+      }
+    },
+    Synth: MockVoiceNode,
+    FMSynth: MockVoiceNode,
+    MembraneSynth: MockVoiceNode,
+    MetalSynth: MockVoiceNode,
+    NoiseSynth: MockVoiceNode,
+    Filter: MockNode,
+    Channel: MockNode,
+    Offline: async (cb: () => void | Promise<void>, duration: number, channels = 2) => {
+      activeOfflineCount += 1;
+      maxConcurrentOffline = Math.max(maxConcurrentOffline, activeOfflineCount);
+      offlineChannels.push(channels);
+      try {
+        await cb();
+        await new Promise((resolve) => setTimeout(resolve, 2));
+        const fakeAudioBuf = { duration, numberOfChannels: channels } as unknown as AudioBuffer;
+        return {
+          duration,
+          loaded: true,
+          get: () => fakeAudioBuf,
+          dispose: () => {
+            disposedBuffers += 1;
+          },
+        };
+      } finally {
+        activeOfflineCount -= 1;
+      }
+    },
+  };
+
+  try {
+    const graph = new Jam909AudioGraph();
+
+    // 1. Zero live drum synths mounted on startup (all 10 channel proxies stay lightweight)
+    assert.equal(synthConstructCount, 0, 'No live drum synth voices should be created on startup');
+    assert.equal(bitCrusherConstructCount, 0, 'BitCrusher AudioWorklet must not be created');
+    assert.equal(Object.keys(graph.devices.instruments).length, 10);
+
+    // 2. Duplicate startup reverb values do not trigger redundant Reverb.generate() calls
+    const origDecay = parameters.reverb.decay.value;
+    const origPreDelay = parameters.reverb.preDelay.value;
+    graph.updateDeviceParameterValue('reverb', 'decay', origDecay);
+    graph.updateDeviceParameterValue('reverb', 'preDelay', origPreDelay);
+    graph.flushPendingReverbUpdates();
+    assert.equal(reverbDecaySets, 0);
+    assert.equal(reverbPreDelaySets, 0);
+
+    // Rapid reverb changes coalesce into a single update when flushed
+    graph.updateDeviceParameterValue('reverb', 'decay', 0.3);
+    graph.updateDeviceParameterValue('reverb', 'decay', 0.5);
+    graph.updateDeviceParameterValue('reverb', 'decay', 0.7);
+    assert.equal(reverbDecaySets, 0, 'Reverb decay should be debounced');
+    graph.flushPendingReverbUpdates();
+    assert.equal(reverbDecaySets, 1);
+    graph.updateDeviceParameterValue('reverb', 'decay', origDecay);
+    graph.flushPendingReverbUpdates();
+
+    // 3. TR909Ride uses native WaveShaper instead of BitCrusher AudioWorklet
+    const ride = new TR909Ride();
+    assert.equal(bitCrusherConstructCount, 0);
+    assert.ok(waveShaperConstructCount >= 1);
+    assert.equal(ride.bitCrusher.oversample, 'none');
+    ride.dispose();
+
+    // 4. prerenderAllDrums serializes Tone.Offline calls in mono and disposes temporary voices
+    await graph.prerenderAllDrums();
+    assert.equal(maxConcurrentOffline, 1, 'Tone.Offline renders must never run concurrently');
+    assert.equal(offlineChannels.length, 10);
+    assert.ok(
+      offlineChannels.every((ch) => ch === 1),
+      'All drum offline renders must be mono (1 channel)',
+    );
+    assert.equal(bitCrusherConstructCount, 0);
+    assert.equal(synthConstructCount, synthDisposeCount, 'Every offline voice must be disposed');
+
+    // Re-rendering a drum disposes its previous ToneAudioBuffer
+    await graph.enqueueDrumRender('BD');
+    assert.equal(disposedBuffers, 1);
+
+    // 5. Baked hits play via native AudioBufferSourceNode with velocity & OH choke
+    graph.triggerDrumHit('OH', 10.1, true);
+    graph.triggerDrumHit('BD', 10.2, false);
+    assert.equal(startedNativeHits.length, 2);
+    assert.equal(startedNativeHits[0].gain, 1);
+    assert.equal(startedNativeHits[1].gain, 0.7);
+    assert.equal(startedNativeHits[0].stopped, false);
+
+    // CH chokes active OH hit
+    graph.triggerDrumHit('CH', 10.3, false);
+    assert.equal(startedNativeHits[0].stopped, true);
+
+    graph.dispose();
+  } finally {
+    if (prevTone === undefined) delete (globalThis as { Tone?: unknown }).Tone;
+    else (globalThis as { Tone?: unknown }).Tone = prevTone;
   }
 });
 

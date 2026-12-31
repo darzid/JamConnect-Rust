@@ -134,10 +134,22 @@ export class MultibandCompressorControl {
 
   private _isRunning = false;
   private _rafId: number | null = null;
-  private _boundLoop: () => void;
+  private _lastFrameMs = 0;
+  private _boundLoop: (timestamp: number) => void;
 
   private _meterBay: HTMLElement | null = null;
   private _ledDots: HTMLElement[] = [];
+  private _meterEls: Record<MultibandBandName, HTMLElement | null> = {
+    low: null,
+    mid: null,
+    high: null,
+  };
+  private _lastMeterHeightText: Record<MultibandBandName, string> = {
+    low: '',
+    mid: '',
+    high: '',
+  };
+  private _lastLitLeds = -1;
 
   constructor(options: MultibandCompressorControlOptions) {
     this._compressor = options.compressor;
@@ -153,10 +165,16 @@ export class MultibandCompressorControl {
       'multibandCompressor.highThreshold': this._getDefault('multibandCompressor.highThreshold', -12),
     };
 
-    this._boundLoop = () => {
+    this._boundLoop = (timestamp: number) => {
       if (!this._isRunning) return;
-      this.updateMeters();
       this._rafId = requestAnimationFrame(this._boundLoop);
+      if (timestamp - this._lastFrameMs < 33) return;
+      this._lastFrameMs = timestamp;
+      // Skip DOM updates when the meter bay is hidden inside an inactive tab.
+      if (this._meterBay && 'offsetParent' in this._meterBay && this._meterBay.offsetParent === null) {
+        return;
+      }
+      this.updateMeters();
     };
 
     this._bindDom();
@@ -219,6 +237,7 @@ export class MultibandCompressorControl {
   start(): void {
     if (this._isRunning) return;
     this._isRunning = true;
+    this._lastFrameMs = 0;
     this.updateMeters(false);
     if (typeof requestAnimationFrame === 'function') {
       this._rafId = requestAnimationFrame(this._boundLoop);
@@ -260,19 +279,27 @@ export class MultibandCompressorControl {
         this._smoothedReductionPct[band] = decayed < 0.15 ? 0 : decayed;
       }
 
-      const meterEl = this._getEl(`meter-${band}`);
+      const meterEl = this._meterEls[band] ?? this._getEl(`meter-${band}`);
       if (meterEl) {
-        meterEl.style.height = `${this._smoothedReductionPct[band].toFixed(1)}%`;
+        this._meterEls[band] = meterEl;
+        const nextHeight = `${this._smoothedReductionPct[band].toFixed(1)}%`;
+        if (nextHeight !== this._lastMeterHeightText[band]) {
+          this._lastMeterHeightText[band] = nextHeight;
+          meterEl.style.height = nextHeight;
+        }
       }
     }
 
     const peakDb = Math.max(rawLowDb, rawMidDb, rawHighDb);
     const litLeds = reductionDbToLitLedCount(peakDb, this._ledDots.length || 5);
-    for (let i = 0; i < this._ledDots.length; i += 1) {
-      const dot = this._ledDots[i];
-      const active = i < litLeds;
-      dot.classList.toggle('bg-led-cyan', active);
-      dot.classList.toggle('bg-led-cyan-dim', !active);
+    if (litLeds !== this._lastLitLeds) {
+      this._lastLitLeds = litLeds;
+      for (let i = 0; i < this._ledDots.length; i += 1) {
+        const dot = this._ledDots[i];
+        const active = i < litLeds;
+        dot.classList.toggle('bg-led-cyan', active);
+        dot.classList.toggle('bg-led-cyan-dim', !active);
+      }
     }
 
     return {

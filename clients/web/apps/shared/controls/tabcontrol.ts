@@ -6,6 +6,7 @@ export class TabControl {
   tabs: NodeListOf<HTMLElement>;
   tabsByTitle: Record<string, HTMLElement>;
   tabButtonsByTitle: Record<string, HTMLButtonElement>;
+  onTabChange: ((tabTitle: string) => void) | null = null;
 
   constructor() {
     this.activeTab = null;
@@ -67,5 +68,6 @@ export class TabControl {
     tab.classList.add('active-tab');
     tabButton.classList.add('active-led');
     this.activeTab = tab.title;
+    this.onTabChange?.(this.activeTab);
   }
 }

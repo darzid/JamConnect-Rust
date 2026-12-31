@@ -23,6 +23,7 @@ export class Visualizer extends VisualizerBase {
   strokeColor: string;
   waveAnalyser!: ToneAnalyserLike;
 
+  private _analyserGain: ToneGainLike | null = null;
   private _oscillatorFrequency: number;
   private _spectrumBars: number;
   private _spectrumBarSpacing: number;
@@ -36,7 +37,7 @@ export class Visualizer extends VisualizerBase {
     super(input, canvasElementId, options);
 
     this.strokeColor = options.strokeColor || '#22c55e';
-    this._oscillatorFrequency = options.oscillatorFrequency || 2048;
+    this._oscillatorFrequency = options.oscillatorFrequency || 512;
     this._spectrumBars = options.spectrumBars || 16;
     this._spectrumBarSpacing = options.spectrumBarSpacing || 2;
     this.type = options.type || VisualizerType.Oscilloscope;
@@ -63,7 +64,34 @@ export class Visualizer extends VisualizerBase {
         : VisualizerType.Oscilloscope;
   }
 
+  private _disposeAnalyser(): void {
+    if (this._analyserGain) {
+      try {
+        (this.input as { disconnect?: (dest?: unknown) => void }).disconnect?.(this._analyserGain);
+      } catch {
+        // Ignore if source does not support selective disconnect.
+      }
+      try {
+        this._analyserGain.disconnect?.();
+        (this._analyserGain as { dispose?: () => void }).dispose?.();
+      } catch {
+        // Ignore cleanup errors.
+      }
+      this._analyserGain = null;
+    }
+    if (this.waveAnalyser) {
+      try {
+        this.waveAnalyser.disconnect?.();
+        (this.waveAnalyser as { dispose?: () => void }).dispose?.();
+      } catch {
+        // Ignore cleanup errors.
+      }
+    }
+  }
+
   createAnalyser(): void {
+    this._disposeAnalyser();
+
     this.waveAnalyser =
       this._type === VisualizerType.Oscilloscope
         ? new Tone.Waveform(this._oscillatorFrequency)
@@ -71,18 +99,14 @@ export class Visualizer extends VisualizerBase {
 
     const volumeBoost = this._type === VisualizerType.SpectrumAnalyser ? 10 : 1;
     const gain = new Tone.Gain(volumeBoost);
+    this._analyserGain = gain;
     this.input.connect(gain);
     gain.connect(this.waveAnalyser);
+  }
 
-    if (this._type === VisualizerType.Oscilloscope) {
-      this.ctx.lineWidth = 2;
-      this.ctx.strokeStyle = this.strokeColor;
-      this.ctx.shadowBlur = 8;
-      this.ctx.shadowColor = this.strokeColor;
-    } else {
-      this.ctx.shadowBlur = 0;
-      this.ctx.shadowColor = 'transparent';
-    }
+  override dispose(): void {
+    super.dispose();
+    this._disposeAnalyser();
   }
 
   override draw(): void {
@@ -95,6 +119,8 @@ export class Visualizer extends VisualizerBase {
   }
 
   drawOscillator(values: Float32Array): void {
+    this.ctx.lineWidth = 2;
+    this.ctx.strokeStyle = this.strokeColor;
     this.ctx.beginPath();
 
     const sliceWidth = this.canvas.width / values.length;
