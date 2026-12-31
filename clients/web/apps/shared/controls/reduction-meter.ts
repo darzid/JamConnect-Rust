@@ -21,6 +21,9 @@ export class ReductionMeter extends VisualizerBase {
   MAX_DB: number;
   GAP: number;
   private _direction: ReductionMeterDirection;
+  private _pendingValue = 0;
+  private _lastActiveMask = -1;
+  private _lastSizeKey = '';
 
   constructor(
     input: ConnectableAudioSource,
@@ -37,9 +40,31 @@ export class ReductionMeter extends VisualizerBase {
     this._direction = options.direction || Direction.Horizontal;
   }
 
-  override draw(): void {
+  private _computeActiveCount(value: number): number {
+    let activeCount = 0;
+    for (let i = 0; i < this.TOTAL_BLOCKS; i++) {
+      const blockDb = this.MIN_DB + (i / (this.TOTAL_BLOCKS - 1)) * (this.MAX_DB - this.MIN_DB);
+      if (value >= blockDb) activeCount += 1;
+    }
+    return activeCount;
+  }
+
+  override shouldDraw(): boolean {
     const rawValue = this.input.reduction ?? 0;
     const value = Array.isArray(rawValue) ? Math.max(...rawValue) : rawValue;
+    this._pendingValue = value;
+    const activeCount = this._computeActiveCount(value);
+    const sizeKey = `${this.canvas.width}x${this.canvas.height}`;
+    if (activeCount === this._lastActiveMask && sizeKey === this._lastSizeKey) {
+      return false;
+    }
+    this._lastActiveMask = activeCount;
+    this._lastSizeKey = sizeKey;
+    return true;
+  }
+
+  override draw(): void {
+    const value = this._pendingValue;
 
     const blockWidth =
       this._direction === Direction.Horizontal

@@ -3,6 +3,33 @@ export interface TR909RideOptions {
   tune?: number;
 }
 
+const DEFAULT_BITCRUSH_CURVE_SAMPLES = 2048;
+let cachedSixBitCurve: Float32Array | null = null;
+
+/**
+ * Generates a staircase transfer curve equivalent to N-bit PCM quantization
+ * (`step * floor(x / step + 0.5)`), running natively in C++ via `WaveShaperNode`
+ * instead of Tone.js's per-sample JS `AudioWorklet` (`Tone.BitCrusher`).
+ */
+export function createBitCrushCurve(bits = 6, samples = DEFAULT_BITCRUSH_CURVE_SAMPLES): Float32Array {
+  if (bits === 6 && samples === DEFAULT_BITCRUSH_CURVE_SAMPLES && cachedSixBitCurve) {
+    return cachedSixBitCurve;
+  }
+  const clampedBits = Math.max(1, Math.min(16, bits));
+  const step = Math.pow(0.5, clampedBits - 1);
+  const count = Math.max(2, samples);
+  const curve = new Float32Array(count);
+  for (let i = 0; i < count; i++) {
+    const x = (i * 2) / (count - 1) - 1;
+    const quantized = step * Math.floor(x / step + 0.5);
+    curve[i] = Math.max(-1, Math.min(1, quantized));
+  }
+  if (bits === 6 && samples === DEFAULT_BITCRUSH_CURVE_SAMPLES) {
+    cachedSixBitCurve = curve;
+  }
+  return curve;
+}
+
 export class TR909Ride {
   output: ToneGainLike;
   stick: ToneSynthLike;
@@ -14,7 +41,7 @@ export class TR909Ride {
   washGain: ToneGainLike;
   cymbalMixer: ToneGainLike;
   bodyFilter: ToneFilterNode;
-  bitCrusher: ToneBitCrusherNode;
+  bitCrusher: ToneWaveShaperNode;
 
   note?: string;
   padNote?: string;
@@ -96,10 +123,13 @@ export class TR909Ride {
       rolloff: -12,
     });
 
-    // 6. 6-bit Quantization (Roland 909 PCM ROM character)
-    this.bitCrusher = new Tone.BitCrusher({
-      bits: 6,
-    });
+    // 6. 6-bit Quantization (Roland 909 PCM ROM character via native WaveShaperNode)
+    const shaper = new Tone.WaveShaper(
+      createBitCrushCurve(6),
+      DEFAULT_BITCRUSH_CURVE_SAMPLES,
+    ) as unknown as ToneWaveShaperNode;
+    shaper.oversample = 'none';
+    this.bitCrusher = shaper;
 
     // Routing chain
     this.cymbalMixer.chain(this.bodyFilter, this.bitCrusher, this.output);

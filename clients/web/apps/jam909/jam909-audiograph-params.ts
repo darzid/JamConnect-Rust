@@ -611,7 +611,7 @@ export const parameters: Jam909Parameters = {
       },
     },
     oversample: {
-      value: '4x',
+      value: 'none',
       deviceParameter: 'oversample',
       options: ['none', '2x', '4x'],
       optionNames: ['none', '2x', '4x'],

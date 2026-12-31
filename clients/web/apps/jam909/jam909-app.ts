@@ -12,7 +12,11 @@ import type {
   SequencerPreset,
   SequencerStep,
 } from '../shared/types.ts';
-import { type DrumVoiceLike, Jam909AudioGraph } from './jam909-audiograph.ts';
+import {
+  Jam909AudioGraph,
+  configureJam909AudioContext,
+  isDrumSynthParameter,
+} from './jam909-audiograph.ts';
 import type { Jam909Parameters } from './jam909-audiograph-params.ts';
 import {
   DRUM_TO_MIDI_NOTE,
@@ -20,6 +24,7 @@ import {
   jam909PatternCodec,
   midiNoteToDrum,
   padNoteToMidiNote,
+  type DrumInstrumentName,
 } from './jam909-codec.ts';
 import { JAM909_PRESET_FILES, Jam909Sequencer } from './jam909-sequencer.ts';
 
@@ -41,7 +46,11 @@ export class Jam909App extends JamConnectApp {
   compReductionMeter: ReductionMeter | null = null;
   limiterReductionMeter: ReductionMeter | null = null;
 
+  private _paramDisplayEls: Map<string, HTMLElement> = new Map();
+  private _padButtonsByInst: Map<string, HTMLButtonElement[]> = new Map();
+
   constructor() {
+    configureJam909AudioContext();
     const audioGraph = new Jam909AudioGraph();
     super(audioGraph, {
       appType: 'jam909',
@@ -83,6 +92,18 @@ export class Jam909App extends JamConnectApp {
       button.title = button.innerText;
     });
     this.mixerToggle?.addEventListener('click', () => this.expandCollapseAllDevices());
+
+    document.querySelectorAll<HTMLElement>('span[data-parameter]').forEach((el) => {
+      const paramId = el.dataset.parameter;
+      if (paramId) this._paramDisplayEls.set(paramId, el);
+    });
+    document.querySelectorAll<HTMLButtonElement>('button[data-pad-inst]').forEach((btn) => {
+      const inst = btn.dataset.padInst;
+      if (!inst) return;
+      const list = this._padButtonsByInst.get(inst) ?? [];
+      list.push(btn);
+      this._padButtonsByInst.set(inst, list);
+    });
 
     try {
       const mbParams = this.jam909AudioGraph.jam909Params.multibandCompressor;
@@ -132,6 +153,10 @@ export class Jam909App extends JamConnectApp {
     } catch {
       this.limiterReductionMeter = null;
     }
+
+    this.tabControl.onTabChange = (tabTitle) => {
+      this._syncSoundTabMeters(tabTitle);
+    };
 
     this.setupParameterControls();
   }
@@ -366,9 +391,23 @@ export class Jam909App extends JamConnectApp {
         // Level meter optional in minimal/headless markup.
       }
     }
-    this.multibandControl?.start();
-    this.compReductionMeter?.start();
-    this.limiterReductionMeter?.start();
+    this._syncSoundTabMeters(this.tabControl.activeTab);
+    void this._prerenderAllDrums();
+  }
+
+  private _syncSoundTabMeters(activeTab: string | null): void {
+    const showSoundMeters = this.audioGraph.isAudioStarted && activeTab === 'SOUND';
+    if (showSoundMeters) {
+      this.multibandControl?.start();
+      this.compReductionMeter?.invalidateSize();
+      this.compReductionMeter?.start();
+      this.limiterReductionMeter?.invalidateSize();
+      this.limiterReductionMeter?.start();
+    } else {
+      this.multibandControl?.stop();
+      this.compReductionMeter?.stop();
+      this.limiterReductionMeter?.stop();
+    }
   }
 
   expandCollapseAllDevices(): void {
@@ -420,31 +459,7 @@ export class Jam909App extends JamConnectApp {
   }
 
   playDrum(instrumentName: string, time: number, accent: boolean): void {
-    const isLive = this.jam909AudioGraph.liveMode[instrumentName];
-    const velocity = accent ? 1 : 0.7;
-
-    // Hi-hat choke group: CH stops OH immediately.
-    if (instrumentName === 'CH') {
-      const ohLive = this.jam909AudioGraph.devices.instruments.OH as DrumVoiceLike | undefined;
-      const ohPlayer = this.jam909AudioGraph.players.OH;
-      ohLive?.triggerRelease?.(time);
-      if (ohPlayer && ohPlayer.loaded) {
-        ohPlayer.stop(time);
-      }
-    }
-
-    const player = this.jam909AudioGraph.players[instrumentName];
-    if (!isLive && player && player.loaded) {
-      player.start(time, 0);
-      return;
-    }
-
-    const instrument = this.jam909AudioGraph.devices.instruments[
-      instrumentName
-    ] as DrumVoiceLike | undefined;
-    if (instrument) {
-      this.jam909AudioGraph.playDrum(instrument, time, velocity);
-    }
+    this.jam909AudioGraph.triggerDrumHit(instrumentName, time, accent);
   }
 
   override onParameterChange(
@@ -454,33 +469,14 @@ export class Jam909App extends JamConnectApp {
     parameterDisplayValue: string | null = null,
   ): void {
     if (parameterDisplayValue !== null) {
-      const displayEl = document.querySelector<HTMLElement>(
-        `span[data-parameter="${parameterId}"]`,
-      );
-      if (displayEl) {
+      let displayEl = this._paramDisplayEls.get(parameterId) ?? null;
+      if (!displayEl) {
+        displayEl = document.querySelector<HTMLElement>(`span[data-parameter="${parameterId}"]`);
+        if (displayEl) this._paramDisplayEls.set(parameterId, displayEl);
+      }
+      if (displayEl && displayEl.textContent !== parameterDisplayValue) {
         displayEl.textContent = parameterDisplayValue;
       }
-    }
-
-    const [instrumentName] = parameterId.split('.');
-    if (
-      this.audioGraph.isAudioStarted &&
-      this.jam909AudioGraph.devices.instruments[instrumentName]
-    ) {
-      // 1. Instantly switch to live synthesis while tweaking this voice.
-      if (this.jam909AudioGraph.liveMode[instrumentName] !== undefined) {
-        this.jam909AudioGraph.liveMode[instrumentName] = true;
-      }
-
-      // 2. Clear pending debounce timer.
-      if (this.renderDebounceTimers[instrumentName]) {
-        clearTimeout(this.renderDebounceTimers[instrumentName]);
-      }
-
-      // 3. Debounce offline sample re-render after user pauses tweaking.
-      this.renderDebounceTimers[instrumentName] = setTimeout(() => {
-        void this._rerenderDrumSample(instrumentName);
-      }, 400);
     }
 
     super.onParameterChange(
@@ -489,29 +485,52 @@ export class Jam909App extends JamConnectApp {
       parameterValue,
       parameterDisplayValue,
     );
+
+    if (this.audioGraph.isAudioStarted && isDrumSynthParameter(parameterId)) {
+      const [instrumentName] = parameterId.split('.');
+      if (isDrumInstrumentName(instrumentName)) {
+        // 1. Lazily mount live synth for immediate audition while tweaking this voice.
+        this.jam909AudioGraph.enterLiveMode(instrumentName);
+
+        // 2. Clear pending debounce timer.
+        if (this.renderDebounceTimers[instrumentName]) {
+          clearTimeout(this.renderDebounceTimers[instrumentName]);
+        }
+
+        // 3. Debounce serialized offline sample re-render after user pauses tweaking.
+        this.renderDebounceTimers[instrumentName] = setTimeout(() => {
+          void this._rerenderDrumSample(instrumentName);
+        }, 400);
+      }
+    }
   }
 
-  private async _rerenderDrumSample(instrumentName: string): Promise<void> {
-    const buttons = document.querySelectorAll<HTMLButtonElement>(
-      `button[data-pad-inst="${instrumentName}"]`,
-    );
-    buttons.forEach((button) => button.classList.add('rendering'));
-    try {
-      const newBuffer = await this.jam909AudioGraph.renderDrumBuffer(
-        instrumentName,
-        this.jam909AudioGraph.params,
-      );
-      const player = this.jam909AudioGraph.players[instrumentName];
-      if (player) {
-        player.buffer = newBuffer;
-        this.jam909AudioGraph.sampleBuffers[instrumentName] = newBuffer;
-      }
-      this.jam909AudioGraph.liveMode[instrumentName] = false;
-    } catch (err) {
-      console.error(`Failed to render drum sample ${instrumentName}`, err);
-    } finally {
-      buttons.forEach((button) => button.classList.remove('rendering'));
-    }
+  private _setInstrumentRenderingState(instrumentName: DrumInstrumentName, rendering: boolean): void {
+    const buttons = this._padButtonsByInst.get(instrumentName);
+    if (!buttons) return;
+    buttons.forEach((button) => button.classList.toggle('rendering', rendering));
+  }
+
+  private _prerenderAllDrums(): Promise<void> {
+    return this.jam909AudioGraph.prerenderAllDrums({
+      onStart: (inst) => this._setInstrumentRenderingState(inst, true),
+      onComplete: (inst) => this._setInstrumentRenderingState(inst, false),
+      onError: (inst, err) => {
+        this._setInstrumentRenderingState(inst, false);
+        console.error(`Failed to pre-render drum sample ${inst}`, err);
+      },
+    });
+  }
+
+  private _rerenderDrumSample(instrumentName: DrumInstrumentName): Promise<void> {
+    return this.jam909AudioGraph.enqueueDrumRender(instrumentName, {
+      onStart: (inst) => this._setInstrumentRenderingState(inst, true),
+      onComplete: (inst) => this._setInstrumentRenderingState(inst, false),
+      onError: (inst, err) => {
+        this._setInstrumentRenderingState(inst, false);
+        console.error(`Failed to render drum sample ${inst}`, err);
+      },
+    });
   }
 
   private async _loadBuiltInPresets(): Promise<void> {

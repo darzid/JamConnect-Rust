@@ -91,9 +91,15 @@ interface ToneBitCrusherNode extends ToneDisposableNode {
   bits: ToneSignalLike | number;
 }
 
+interface ToneWaveShaperNode extends ToneDisposableNode {
+  oversample?: 'none' | '2x' | '4x';
+  curve?: Float32Array | null;
+}
+
 interface ToneAudioBufferLike {
   duration: number;
   loaded: boolean;
+  get?(): AudioBuffer | undefined;
   dispose?(): void;
 }
 
@@ -128,5 +134,10 @@ interface ToneGlobal {
   ) => ToneDistortionNode;
   BitCrusher: new (options?: number | { bits?: number }) => ToneBitCrusherNode;
   Player: new (url?: string | ToneAudioBufferLike) => TonePlayerNode;
-  Offline(callback: () => void | Promise<void>, duration: number): Promise<ToneAudioBufferLike>;
+  Offline(
+    callback: () => void | Promise<void>,
+    duration: number,
+    channels?: number,
+    sampleRate?: number,
+  ): Promise<ToneAudioBufferLike>;
 }

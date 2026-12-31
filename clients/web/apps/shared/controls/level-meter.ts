@@ -22,6 +22,9 @@ export class LevelMeter extends VisualizerBase {
   GAP: number;
   meter: ToneMeterLike;
   private _direction: LevelMeterDirection;
+  private _pendingActiveBlocks = 0;
+  private _lastDrawnActiveBlocks = -1;
+  private _lastSizeKey = '';
 
   constructor(
     input: ConnectableAudioSource,
@@ -41,9 +44,30 @@ export class LevelMeter extends VisualizerBase {
     this._direction = options.direction || Direction.Horizontal;
   }
 
-  override draw(): void {
+  private _sampleActiveBlocks(): number {
     const rawValue = this.meter.getValue();
     const value = Array.isArray(rawValue) ? Math.max(...rawValue) : rawValue;
+    if (!Number.isFinite(value) || value < this.MIN_DB) return 0;
+    const span = this.MAX_DB - this.MIN_DB;
+    if (span <= 0) return this.TOTAL_BLOCKS;
+    const ratio = (value - this.MIN_DB) / span;
+    return Math.min(this.TOTAL_BLOCKS, Math.max(0, Math.floor(ratio * (this.TOTAL_BLOCKS - 1)) + 1));
+  }
+
+  override shouldDraw(): boolean {
+    const activeBlocks = this._sampleActiveBlocks();
+    this._pendingActiveBlocks = activeBlocks;
+    const sizeKey = `${this.canvas.width}x${this.canvas.height}`;
+    if (activeBlocks === this._lastDrawnActiveBlocks && sizeKey === this._lastSizeKey) {
+      return false;
+    }
+    this._lastDrawnActiveBlocks = activeBlocks;
+    this._lastSizeKey = sizeKey;
+    return true;
+  }
+
+  override draw(): void {
+    const activeBlocks = this._pendingActiveBlocks;
 
     const blockWidth =
       this._direction === Direction.Horizontal
@@ -57,7 +81,7 @@ export class LevelMeter extends VisualizerBase {
 
     for (let i = 0; i < this.TOTAL_BLOCKS; i++) {
       const blockDb = this.MIN_DB + (i / (this.TOTAL_BLOCKS - 1)) * (this.MAX_DB - this.MIN_DB);
-      const isActive = value >= blockDb;
+      const isActive = i < activeBlocks;
 
       this.setFillStyle(blockDb, isActive);
 
