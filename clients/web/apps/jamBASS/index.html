@@ -260,6 +260,11 @@
             <span id="label-play">PLAY</span>
           </button>
 
+          <button id="btn-record" type="button" data-record-state="idle" aria-pressed="false" class="tactile-key-dark jc-record-btn flex items-center justify-center gap-2 px-4 h-14 rounded font-mono font-bold text-xs text-oled-on-surface border border-oled-outline uppercase tracking-wider cursor-pointer" title="Record live audio to WAV (arm before play, or press while playing to start at next bar)">
+            <span class="jc-record-dot" aria-hidden="true"></span>
+            <span class="jc-record-label">REC</span>
+          </button>
+
           <button id="btn-open-wav" class="tactile-key-dark flex items-center justify-center gap-1.5 px-4 h-14 rounded font-mono font-bold text-xs text-oled-blue border border-oled-outline hover:border-oled-blue cursor-pointer" title="Render & Export Loop to 16-bit Stereo WAV">
             <span class="material-symbols-outlined text-lg">download</span>
             <span>WAV</span>

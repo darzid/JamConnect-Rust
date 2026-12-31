@@ -3494,6 +3494,7 @@ const bridge = new JamSessionBridge({
   defaultBpm: DEFAULT_BPM,
   themeColorName: 'sky',
   jamTabContainerId: 'jam-tab-root',
+  recordButtonId: 'btn-record',
   params: jamBassParameters,
   patternCodec: jamBassPatternCodec,
   callbacks: {

@@ -136,15 +136,20 @@
       <!-- Transport & Master Strip -->
       <section id="transport-bar" aria-label="Transport and master controls" class="rounded brushed-gunmetal-recess border border-metal-gunmetal-border p-gutter-md grid grid-cols-[auto_1fr] items-center gap-gutter-md">
 
-        <div class="flex items-center">
-          <button id="play-btn" type="button" class="tactile-key-dark inline-flex flex-col items-center justify-center gap-gutter-xs w-24 h-20 rounded text-oled-on-surface border border-oled-outline uppercase tracking-wider">
+        <div class="flex items-center gap-gutter-xs">
+          <button id="play-btn" type="button" class="tactile-key-dark inline-flex flex-col items-center justify-center gap-gutter-xs w-20 h-20 rounded text-oled-on-surface border border-oled-outline uppercase tracking-wider">
             <span class="material-symbols-outlined text-headline-lg text-oled-gold" aria-hidden="true" style="font-variation-settings: 'FILL' 1;">play_arrow</span>
             <span class="font-label text-label-lg">PLAY</span>
           </button>
 
-          <button id="stop-btn" type="button" class="tactile-key-dark inline-flex flex-col items-center justify-center gap-gutter-xs w-24 h-20 rounded text-oled-on-surface border border-oled-outline uppercase tracking-wider">
+          <button id="stop-btn" type="button" class="tactile-key-dark inline-flex flex-col items-center justify-center gap-gutter-xs w-20 h-20 rounded text-oled-on-surface border border-oled-outline uppercase tracking-wider">
             <span class="material-symbols-outlined text-headline-lg text-oled-amber" aria-hidden="true" style="font-variation-settings: 'FILL' 1;">stop</span>
             <span class="font-label text-label-lg">STOP</span>
+          </button>
+
+          <button id="record-btn" type="button" data-record-state="idle" aria-pressed="false" class="tactile-key-dark jc-record-btn inline-flex flex-col items-center justify-center gap-gutter-xs w-16 h-20 rounded text-oled-on-surface border border-oled-outline uppercase tracking-wider" title="Record live audio to WAV (arm before play, or press while playing to start at next bar)">
+            <span class="jc-record-dot" aria-hidden="true"></span>
+            <span class="jc-record-label font-label text-label-sm">REC</span>
           </button>
         </div>
 
