@@ -66,6 +66,22 @@ html, body {
     0 2px 4px rgba(0, 0, 0, 0.25);
 }
 
+/* Brushed Silver Recessed Deck (Jam303-style Master Bus FX cards) */
+.brushed-silver-recess {
+  background-image:
+    repeating-linear-gradient(
+      0deg,
+      rgba(255, 255, 255, 0.05) 0px,
+      rgba(255, 255, 255, 0.05) 1px,
+      rgba(15, 23, 42, 0.03) 1px,
+      rgba(15, 23, 42, 0.03) 2px
+    ),
+    linear-gradient(180deg, #C3CCD8 0%, #D4DCE6 100%);
+  box-shadow:
+    inset 0 1px 2px rgba(15, 23, 42, 0.18),
+    0 1px 0 rgba(255, 255, 255, 0.6);
+}
+
 /* OLED Bezel */
 .oled-bezel {
   box-shadow:
@@ -151,6 +167,15 @@ html, body {
   user-select: none;
 }
 
+.touch-drag {
+  touch-action: none;
+}
+
+.no-select {
+  user-select: none;
+  -webkit-user-select: none;
+}
+
 /* Studio Range Sliders */
 .studio-range {
   -webkit-appearance: none;
@@ -218,8 +243,6 @@ html, body {
 #RC-knobs.expanded { grid-row: span 5; }
 #reverb-knobs.expanded { grid-row: span 3; }
 #distortion-knobs.expanded { grid-row: span 2; }
-#compressor-knobs.expanded { grid-row: span 6; }
-#limiter-knobs.expanded { grid-row: span 3; }
 
 /* Sample Re-render Indicator */
 button.rendering {

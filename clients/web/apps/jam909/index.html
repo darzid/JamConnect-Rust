@@ -43,6 +43,16 @@
             'light-primary': '#9F3D00',
             'light-secondary': '#006E2D',
             'light-on-surface': '#1B1C1A',
+            'aluminum': '#CBD0D6',
+            'aluminum-dark': '#9BA3AE',
+            'aluminum-border': '#848C96',
+            'header-bar': '#121418',
+            'header-lavender': '#B89EFF',
+            'header-muted': '#8B929A',
+            'display-black': '#07080A',
+            'led-cyan': '#4DD0E1',
+            'led-cyan-dim': '#163A42',
+            'ink-dark': '#181B20',
           },
           borderRadius: {
             'xs': '4px',
@@ -75,6 +85,10 @@
             'mono-lg': ['22px', { lineHeight: '26px', letterSpacing: '-0.25px', fontWeight: '700' }],
             'mono-md': ['13px', { lineHeight: '18px', letterSpacing: '0px', fontWeight: '600' }],
             'mono-sm': ['11px', { lineHeight: '14px', letterSpacing: '0.25px', fontWeight: '500' }],
+            'module-title': ['13px', { lineHeight: '16px', letterSpacing: '0.12em', fontWeight: '600' }],
+            'knob-label': ['11px', { lineHeight: '14px', letterSpacing: '0.06em', fontWeight: '600' }],
+            'knob-value': ['12px', { lineHeight: '16px', letterSpacing: '0px', fontWeight: '500' }],
+            'scale-mono': ['10px', { lineHeight: '12px', letterSpacing: '0px', fontWeight: '500' }],
           },
         },
       },
@@ -271,16 +285,289 @@
                   <button type="button" class="jam-pad device-knobs-title w-full text-center py-0.5 rounded-full bg-oled-surface text-oled-green font-label text-label-sm uppercase">REVERB</button>
                 </div>
 
-                <div id="compressor-knobs" class="expanded device-knobs effect-knobs brushed-silver-tile rounded p-gutter-sm flex flex-col items-center gap-gutter-xs border border-metal-silver-border">
-                  <button type="button" class="jam-pad device-knobs-title w-full text-center py-0.5 rounded-full bg-oled-surface text-oled-green font-label text-label-sm uppercase">COMP</button>
-                  <canvas id="comp-reductionmeter-canvas" width="96" height="12" style="background: black; border: 2pt solid black; border-radius: 2pt;" class="w-full h-3 block"></canvas>
+              </div>
+
+              <!-- Master Bus FX (Multiband Compressor, Master Compressor, Master Limiter — unaffected by Minimize) -->
+              <div id="master-bus-fx" class="flex flex-col gap-gutter-sm pt-gutter-md border-t border-metal-gunmetal-border">
+                <div class="flex items-center justify-between">
+                  <span class="font-label text-label-sm uppercase tracking-wider text-oled-on-surface/80">MASTER BUS FX</span>
                 </div>
 
-                <div id="limiter-knobs" class="expanded device-knobs effect-knobs brushed-silver-tile rounded p-gutter-sm flex flex-col items-center gap-gutter-xs border border-metal-silver-border">
-                  <button type="button" class="jam-pad device-knobs-title w-full text-center py-0.5 rounded-full bg-oled-surface text-oled-green font-label text-label-sm uppercase">LIMITER</button>
-                  <canvas id="limiter-reductionmeter-canvas" width="96" height="12" style="background: black; border: 2pt solid black; border-radius: 2pt;" class="w-full h-3 block"></canvas>
-                </div>
+                <div id="master-bus-effects" class="grid grid-cols-1 sm:grid-cols-2 gap-gutter-md">
+                  <div id="multibandCompressor" class="sm:col-span-2 rounded brushed-silver-recess border border-metal-silver-border p-gutter-md flex flex-col gap-3 no-select">
+                    <!-- Module Header Bar -->
+                    <div class="rounded-sm bg-header-bar border border-oled-outline px-3 py-2 flex items-center justify-between gap-2">
+                      <span class="font-mono text-module-title uppercase text-header-lavender">MULTIBAND COMPRESSOR</span>
+                      <div class="flex items-center gap-2">
+                        <!-- Cyan LED Gain Reduction Dots -->
+                        <div id="mb-led-strip" class="flex items-center gap-1" aria-hidden="true">
+                          <span class="w-1.5 h-1.5 rounded-full bg-led-cyan-dim"></span>
+                          <span class="w-1.5 h-1.5 rounded-full bg-led-cyan-dim"></span>
+                          <span class="w-1.5 h-1.5 rounded-full bg-led-cyan-dim"></span>
+                          <span class="w-1.5 h-1.5 rounded-full bg-led-cyan-dim"></span>
+                          <span class="w-1.5 h-1.5 rounded-full bg-led-cyan-dim"></span>
+                        </div>
+                        <span class="font-mono text-scale-mono text-header-muted uppercase">FX</span>
+                      </div>
+                    </div>
 
+                    <!-- Black Display Bay: 3-Band Bar Diagram + Draggable Crossover Separators -->
+                    <section aria-label="3-Band Threshold and Crossover Display" class="bg-display-black rounded-md border border-aluminum-dark p-2.5 flex flex-col gap-1.5">
+                      <div class="flex items-stretch gap-1.5">
+                        <!-- Left dB Scale (0 to -100) -->
+                        <div class="w-7 shrink-0 flex flex-col justify-between py-0.5 text-right pr-1">
+                          <span class="font-mono text-scale-mono tabular-nums text-header-muted">0</span>
+                          <span class="font-mono text-scale-mono tabular-nums text-header-muted">-20</span>
+                          <span class="font-mono text-scale-mono tabular-nums text-header-muted">-40</span>
+                          <span class="font-mono text-scale-mono tabular-nums text-header-muted">-60</span>
+                          <span class="font-mono text-scale-mono tabular-nums text-header-muted">-80</span>
+                          <span class="font-mono text-scale-mono tabular-nums text-header-muted">-100</span>
+                        </div>
+
+                        <!-- 3-Bar Black Canvas -->
+                        <div id="mb-meter-bay" class="touch-drag relative flex-1 h-[250px] bg-display-black border border-led-cyan-dim rounded-sm flex items-stretch overflow-hidden">
+                          <!-- Horizontal dB Gridlines -->
+                          <div class="pointer-events-none absolute inset-0 flex flex-col justify-between">
+                            <div class="border-t border-transparent"></div>
+                            <div class="border-t border-dashed border-led-cyan-dim"></div>
+                            <div class="border-t border-dashed border-led-cyan-dim"></div>
+                            <div class="border-t border-dashed border-led-cyan-dim"></div>
+                            <div class="border-t border-dashed border-led-cyan-dim"></div>
+                            <div class="border-t border-transparent"></div>
+                          </div>
+
+                          <!-- BAND 1: LOW -->
+                          <div id="mb-band-low" data-band="low" role="slider" tabindex="0" aria-label="Low Band Threshold" aria-valuemin="-100" aria-valuemax="0" aria-valuenow="0" class="touch-drag relative flex flex-col justify-end cursor-ns-resize" style="width: 33.33%;">
+                            <div class="pointer-events-none absolute top-1.5 left-1.5 flex flex-col gap-0.5 z-20 bg-display-black/90 px-1 py-0.5 rounded-sm">
+                              <span id="mb-band-label-low" class="font-mono text-scale-mono uppercase text-aluminum">LOW</span>
+                              <span id="mb-thresh-readout-low" class="font-mono text-scale-mono tabular-nums text-aluminum">0 dB</span>
+                            </div>
+                            <div id="mb-bar-low" class="relative w-full bg-led-cyan/10 border-t-2 border-aluminum-dark" style="height: 100%;">
+                              <div id="mb-meter-low" class="pointer-events-none absolute bottom-0 left-2 right-2 bg-led-cyan/45 rounded-t-sm" style="height: 0%;"></div>
+                              <div id="mb-handle-low" class="absolute left-1/2 -translate-x-1/2 w-8 h-4 rounded-sm bg-aluminum-dark text-display-black flex items-center justify-center z-10" style="top: 2px;">
+                                <span class="block w-4 h-0.5 bg-display-black rounded-full"></span>
+                              </div>
+                            </div>
+                          </div>
+
+                          <!-- CROSSOVER 1 SEPARATOR -->
+                          <div id="mb-xover-1" role="separator" aria-orientation="vertical" aria-label="Low crossover frequency" aria-valuemin="100" aria-valuemax="500" aria-valuenow="200" tabindex="0" class="touch-drag relative w-5 -mx-2 shrink-0 z-30 flex flex-col items-center justify-center cursor-ew-resize">
+                            <div class="w-0.5 h-full bg-header-lavender"></div>
+                            <div class="pointer-events-none absolute bottom-1.5 px-1 py-0.5 rounded-sm bg-header-bar border border-header-lavender whitespace-nowrap">
+                              <span id="mb-xover-1-label" class="font-mono text-scale-mono tabular-nums text-header-lavender">200Hz</span>
+                            </div>
+                          </div>
+
+                          <!-- BAND 2: MID -->
+                          <div id="mb-band-mid" data-band="mid" role="slider" tabindex="0" aria-label="Mid Band Threshold" aria-valuemin="-100" aria-valuemax="0" aria-valuenow="0" class="touch-drag relative flex flex-col justify-end cursor-ns-resize" style="width: 33.33%;">
+                            <div class="pointer-events-none absolute top-1.5 left-1.5 flex flex-col gap-0.5 z-20 bg-display-black/90 px-1 py-0.5 rounded-sm">
+                              <span id="mb-band-label-mid" class="font-mono text-scale-mono uppercase text-aluminum">MID</span>
+                              <span id="mb-thresh-readout-mid" class="font-mono text-scale-mono tabular-nums text-aluminum">0 dB</span>
+                            </div>
+                            <div id="mb-bar-mid" class="relative w-full bg-led-cyan/10 border-t-2 border-aluminum-dark" style="height: 100%;">
+                              <div id="mb-meter-mid" class="pointer-events-none absolute bottom-0 left-2 right-2 bg-led-cyan/45 rounded-t-sm" style="height: 0%;"></div>
+                              <div id="mb-handle-mid" class="absolute left-1/2 -translate-x-1/2 w-8 h-4 rounded-sm bg-aluminum-dark text-display-black flex items-center justify-center z-10" style="top: 2px;">
+                                <span class="block w-4 h-0.5 bg-display-black rounded-full"></span>
+                              </div>
+                            </div>
+                          </div>
+
+                          <!-- CROSSOVER 2 SEPARATOR -->
+                          <div id="mb-xover-2" role="separator" aria-orientation="vertical" aria-label="High crossover frequency" aria-valuemin="600" aria-valuemax="15000" aria-valuenow="2000" tabindex="0" class="touch-drag relative w-5 -mx-2 shrink-0 z-30 flex flex-col items-center justify-center cursor-ew-resize">
+                            <div class="w-0.5 h-full bg-header-lavender"></div>
+                            <div class="pointer-events-none absolute bottom-1.5 px-1 py-0.5 rounded-sm bg-header-bar border border-header-lavender whitespace-nowrap">
+                              <span id="mb-xover-2-label" class="font-mono text-scale-mono tabular-nums text-header-lavender">2.0k</span>
+                            </div>
+                          </div>
+
+                          <!-- BAND 3: HIGH -->
+                          <div id="mb-band-high" data-band="high" role="slider" tabindex="0" aria-label="High Band Threshold" aria-valuemin="-100" aria-valuemax="0" aria-valuenow="-12" class="touch-drag relative flex-1 flex flex-col justify-end cursor-ns-resize">
+                            <div class="pointer-events-none absolute top-1.5 left-1.5 flex flex-col gap-0.5 z-20 bg-display-black/90 px-1 py-0.5 rounded-sm">
+                              <span id="mb-band-label-high" class="font-mono text-scale-mono uppercase text-led-cyan">HIGH</span>
+                              <span id="mb-thresh-readout-high" class="font-mono text-scale-mono tabular-nums text-aluminum">-12 dB</span>
+                            </div>
+                            <div id="mb-bar-high" class="relative w-full bg-led-cyan/25 border-t-2 border-led-cyan" style="height: 88%;">
+                              <div id="mb-meter-high" class="pointer-events-none absolute bottom-0 left-2 right-2 bg-led-cyan/45 rounded-t-sm" style="height: 0%;"></div>
+                              <div id="mb-handle-high" class="absolute left-1/2 -translate-x-1/2 w-8 h-4 rounded-sm bg-led-cyan text-display-black flex items-center justify-center z-10" style="top: -10px;">
+                                <span class="block w-4 h-0.5 bg-display-black rounded-full"></span>
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+
+                      <!-- Bottom Frequency Axis -->
+                      <div class="flex items-center justify-between pl-8 pr-1">
+                        <span class="font-mono text-scale-mono tabular-nums text-header-muted">20 Hz</span>
+                        <span id="mb-axis-xover-1" class="font-mono text-scale-mono tabular-nums text-header-lavender">200.0 Hz</span>
+                        <span id="mb-axis-xover-2" class="font-mono text-scale-mono tabular-nums text-header-lavender">2000.0 Hz</span>
+                        <span class="font-mono text-scale-mono tabular-nums text-header-muted">20 kHz</span>
+                      </div>
+                    </section>
+
+                    <!-- 3 Columns Below the 3 Bars: LOW, MID, HIGH — each with Attack, Release, Ratio, Knee -->
+                    <section aria-label="Per-Band Dynamics Knobs" class="grid grid-cols-3 gap-2 pt-1 pb-1">
+                      <!-- COLUMN 1: LOW -->
+                      <div class="bg-aluminum-dark/25 border border-aluminum-border rounded-md p-2 flex flex-col items-center gap-2">
+                        <div class="w-full bg-header-bar rounded-sm py-1 text-center">
+                          <span class="font-mono text-scale-mono uppercase text-led-cyan">LOW</span>
+                        </div>
+
+                        <div class="flex flex-col items-center gap-0.5">
+                          <span class="font-label text-knob-label uppercase text-ink-dark">ATTACK</span>
+                          <div class="metal-knob-bezel w-14 h-14 rounded-full p-1 flex items-center justify-center">
+                            <div id="multibandCompressor.lowAttack" data-value="0.012" role="slider" tabindex="0" aria-label="Low Attack" aria-valuemin="0.1" aria-valuemax="100" aria-valuenow="12" class="knob-dial w-full h-full rounded-full bg-display-black border border-oled-outline relative">
+                              <span class="absolute top-1 left-1/2 -translate-x-1/2 w-1 h-3.5 rounded-full bg-led-cyan"></span>
+                            </div>
+                          </div>
+                          <span data-parameter="multibandCompressor.lowAttack" class="font-mono text-knob-value tabular-nums text-ink-dark">12.0 ms</span>
+                        </div>
+
+                        <div class="flex flex-col items-center gap-0.5">
+                          <span class="font-label text-knob-label uppercase text-ink-dark">RELEASE</span>
+                          <div class="metal-knob-bezel w-14 h-14 rounded-full p-1 flex items-center justify-center">
+                            <div id="multibandCompressor.lowRelease" data-value="0.18" role="slider" tabindex="0" aria-label="Low Release" aria-valuemin="10" aria-valuemax="1000" aria-valuenow="180" class="knob-dial w-full h-full rounded-full bg-display-black border border-oled-outline relative">
+                              <span class="absolute top-1 left-1/2 -translate-x-1/2 w-1 h-3.5 rounded-full bg-led-cyan"></span>
+                            </div>
+                          </div>
+                          <span data-parameter="multibandCompressor.lowRelease" class="font-mono text-knob-value tabular-nums text-ink-dark">180 ms</span>
+                        </div>
+
+                        <div class="flex flex-col items-center gap-0.5">
+                          <span class="font-label text-knob-label uppercase text-ink-dark">RATIO</span>
+                          <div class="metal-knob-bezel w-14 h-14 rounded-full p-1 flex items-center justify-center">
+                            <div id="multibandCompressor.lowRatio" data-value="4" role="slider" tabindex="0" aria-label="Low Ratio" aria-valuemin="1" aria-valuemax="20" aria-valuenow="4" class="knob-dial w-full h-full rounded-full bg-display-black border border-oled-outline relative">
+                              <span class="absolute top-1 left-1/2 -translate-x-1/2 w-1 h-3.5 rounded-full bg-led-cyan"></span>
+                            </div>
+                          </div>
+                          <span data-parameter="multibandCompressor.lowRatio" class="font-mono text-knob-value tabular-nums text-ink-dark">4.00</span>
+                        </div>
+
+                        <div class="flex flex-col items-center gap-0.5">
+                          <span class="font-label text-knob-label uppercase text-ink-dark">KNEE</span>
+                          <div class="metal-knob-bezel w-14 h-14 rounded-full p-1 flex items-center justify-center">
+                            <div id="multibandCompressor.lowKnee" data-value="6" role="slider" tabindex="0" aria-label="Low Knee" aria-valuemin="0" aria-valuemax="24" aria-valuenow="6" class="knob-dial w-full h-full rounded-full bg-display-black border border-oled-outline relative">
+                              <span class="absolute top-1 left-1/2 -translate-x-1/2 w-1 h-3.5 rounded-full bg-led-cyan"></span>
+                            </div>
+                          </div>
+                          <span data-parameter="multibandCompressor.lowKnee" class="font-mono text-knob-value tabular-nums text-ink-dark">6.00</span>
+                        </div>
+                      </div>
+
+                      <!-- COLUMN 2: MID -->
+                      <div class="bg-aluminum-dark/25 border border-aluminum-border rounded-md p-2 flex flex-col items-center gap-2">
+                        <div class="w-full bg-header-bar rounded-sm py-1 text-center">
+                          <span class="font-mono text-scale-mono uppercase text-header-lavender">MID</span>
+                        </div>
+
+                        <div class="flex flex-col items-center gap-0.5">
+                          <span class="font-label text-knob-label uppercase text-ink-dark">ATTACK</span>
+                          <div class="metal-knob-bezel w-14 h-14 rounded-full p-1 flex items-center justify-center">
+                            <div id="multibandCompressor.midAttack" data-value="0.008" role="slider" tabindex="0" aria-label="Mid Attack" aria-valuemin="0.1" aria-valuemax="100" aria-valuenow="8" class="knob-dial w-full h-full rounded-full bg-display-black border border-oled-outline relative">
+                              <span class="absolute top-1 left-1/2 -translate-x-1/2 w-1 h-3.5 rounded-full bg-led-cyan"></span>
+                            </div>
+                          </div>
+                          <span data-parameter="multibandCompressor.midAttack" class="font-mono text-knob-value tabular-nums text-ink-dark">8.0 ms</span>
+                        </div>
+
+                        <div class="flex flex-col items-center gap-0.5">
+                          <span class="font-label text-knob-label uppercase text-ink-dark">RELEASE</span>
+                          <div class="metal-knob-bezel w-14 h-14 rounded-full p-1 flex items-center justify-center">
+                            <div id="multibandCompressor.midRelease" data-value="0.15" role="slider" tabindex="0" aria-label="Mid Release" aria-valuemin="10" aria-valuemax="1000" aria-valuenow="150" class="knob-dial w-full h-full rounded-full bg-display-black border border-oled-outline relative">
+                              <span class="absolute top-1 left-1/2 -translate-x-1/2 w-1 h-3.5 rounded-full bg-led-cyan"></span>
+                            </div>
+                          </div>
+                          <span data-parameter="multibandCompressor.midRelease" class="font-mono text-knob-value tabular-nums text-ink-dark">150 ms</span>
+                        </div>
+
+                        <div class="flex flex-col items-center gap-0.5">
+                          <span class="font-label text-knob-label uppercase text-ink-dark">RATIO</span>
+                          <div class="metal-knob-bezel w-14 h-14 rounded-full p-1 flex items-center justify-center">
+                            <div id="multibandCompressor.midRatio" data-value="3" role="slider" tabindex="0" aria-label="Mid Ratio" aria-valuemin="1" aria-valuemax="20" aria-valuenow="3" class="knob-dial w-full h-full rounded-full bg-display-black border border-oled-outline relative">
+                              <span class="absolute top-1 left-1/2 -translate-x-1/2 w-1 h-3.5 rounded-full bg-led-cyan"></span>
+                            </div>
+                          </div>
+                          <span data-parameter="multibandCompressor.midRatio" class="font-mono text-knob-value tabular-nums text-ink-dark">3.00</span>
+                        </div>
+
+                        <div class="flex flex-col items-center gap-0.5">
+                          <span class="font-label text-knob-label uppercase text-ink-dark">KNEE</span>
+                          <div class="metal-knob-bezel w-14 h-14 rounded-full p-1 flex items-center justify-center">
+                            <div id="multibandCompressor.midKnee" data-value="4" role="slider" tabindex="0" aria-label="Mid Knee" aria-valuemin="0" aria-valuemax="24" aria-valuenow="4" class="knob-dial w-full h-full rounded-full bg-display-black border border-oled-outline relative">
+                              <span class="absolute top-1 left-1/2 -translate-x-1/2 w-1 h-3.5 rounded-full bg-led-cyan"></span>
+                            </div>
+                          </div>
+                          <span data-parameter="multibandCompressor.midKnee" class="font-mono text-knob-value tabular-nums text-ink-dark">4.00</span>
+                        </div>
+                      </div>
+
+                      <!-- COLUMN 3: HIGH -->
+                      <div class="bg-aluminum-dark/25 border border-aluminum-border rounded-md p-2 flex flex-col items-center gap-2">
+                        <div class="w-full bg-header-bar rounded-sm py-1 text-center">
+                          <span class="font-mono text-scale-mono uppercase text-aluminum">HIGH</span>
+                        </div>
+
+                        <div class="flex flex-col items-center gap-0.5">
+                          <span class="font-label text-knob-label uppercase text-ink-dark">ATTACK</span>
+                          <div class="metal-knob-bezel w-14 h-14 rounded-full p-1 flex items-center justify-center">
+                            <div id="multibandCompressor.highAttack" data-value="0.004" role="slider" tabindex="0" aria-label="High Attack" aria-valuemin="0.1" aria-valuemax="100" aria-valuenow="4" class="knob-dial w-full h-full rounded-full bg-display-black border border-oled-outline relative">
+                              <span class="absolute top-1 left-1/2 -translate-x-1/2 w-1 h-3.5 rounded-full bg-led-cyan"></span>
+                            </div>
+                          </div>
+                          <span data-parameter="multibandCompressor.highAttack" class="font-mono text-knob-value tabular-nums text-ink-dark">4.0 ms</span>
+                        </div>
+
+                        <div class="flex flex-col items-center gap-0.5">
+                          <span class="font-label text-knob-label uppercase text-ink-dark">RELEASE</span>
+                          <div class="metal-knob-bezel w-14 h-14 rounded-full p-1 flex items-center justify-center">
+                            <div id="multibandCompressor.highRelease" data-value="0.11" role="slider" tabindex="0" aria-label="High Release" aria-valuemin="10" aria-valuemax="1000" aria-valuenow="110" class="knob-dial w-full h-full rounded-full bg-display-black border border-oled-outline relative">
+                              <span class="absolute top-1 left-1/2 -translate-x-1/2 w-1 h-3.5 rounded-full bg-led-cyan"></span>
+                            </div>
+                          </div>
+                          <span data-parameter="multibandCompressor.highRelease" class="font-mono text-knob-value tabular-nums text-ink-dark">110 ms</span>
+                        </div>
+
+                        <div class="flex flex-col items-center gap-0.5">
+                          <span class="font-label text-knob-label uppercase text-ink-dark">RATIO</span>
+                          <div class="metal-knob-bezel w-14 h-14 rounded-full p-1 flex items-center justify-center">
+                            <div id="multibandCompressor.highRatio" data-value="2.5" role="slider" tabindex="0" aria-label="High Ratio" aria-valuemin="1" aria-valuemax="20" aria-valuenow="2.5" class="knob-dial w-full h-full rounded-full bg-display-black border border-oled-outline relative">
+                              <span class="absolute top-1 left-1/2 -translate-x-1/2 w-1 h-3.5 rounded-full bg-led-cyan"></span>
+                            </div>
+                          </div>
+                          <span data-parameter="multibandCompressor.highRatio" class="font-mono text-knob-value tabular-nums text-ink-dark">2.50</span>
+                        </div>
+
+                        <div class="flex flex-col items-center gap-0.5">
+                          <span class="font-label text-knob-label uppercase text-ink-dark">KNEE</span>
+                          <div class="metal-knob-bezel w-14 h-14 rounded-full p-1 flex items-center justify-center">
+                            <div id="multibandCompressor.highKnee" data-value="3" role="slider" tabindex="0" aria-label="High Knee" aria-valuemin="0" aria-valuemax="24" aria-valuenow="3" class="knob-dial w-full h-full rounded-full bg-display-black border border-oled-outline relative">
+                              <span class="absolute top-1 left-1/2 -translate-x-1/2 w-1 h-3.5 rounded-full bg-led-cyan"></span>
+                            </div>
+                          </div>
+                          <span data-parameter="multibandCompressor.highKnee" class="font-mono text-knob-value tabular-nums text-ink-dark">3.00</span>
+                        </div>
+                      </div>
+                    </section>
+                  </div>
+
+                  <div id="compressor" class="rounded brushed-silver-recess border border-metal-silver-border p-gutter-md flex flex-col gap-gutter-sm">
+                    <div class="rounded-sm bg-oled-surface border border-oled-outline px-gutter-sm py-gutter-xs flex items-center justify-between">
+                      <span class="font-mono text-mono-sm text-oled-purple tracking-widest uppercase">Compressor</span>
+                      <canvas id="comp-reductionmeter-canvas" style="background: black; border: 2pt solid black; border-radius: 2pt; margin-left: 30px; margin-right: 10px" class="w-full h-3 block"></canvas>
+                      <span class="font-mono text-[10px] text-oled-on-surface/60">FX</span>
+                    </div>
+                    <div id="compressor-knobs" class="w-full grid grid-cols-3 gap-gutter-sm pt-gutter-xs"></div>
+                  </div>
+
+                  <div id="limiter" class="rounded brushed-silver-recess border border-metal-silver-border p-gutter-md flex flex-col gap-gutter-sm">
+                    <div class="rounded-sm bg-oled-surface border border-oled-outline px-gutter-sm py-gutter-xs flex items-center justify-between">
+                      <span class="font-mono text-mono-sm text-oled-purple tracking-widest uppercase">Limiter</span>
+                      <canvas id="limiter-reductionmeter-canvas" style="background: black; border: 2pt solid black; border-radius: 2pt; margin-left: 30px; margin-right: 10px" class="w-full h-3 block"></canvas>
+                      <span class="font-mono text-[10px] text-oled-on-surface/60">FX</span>
+                    </div>
+                    <div id="limiter-knobs" class="w-full grid grid-cols-2 gap-gutter-sm pt-gutter-xs"></div>
+                  </div>
+                </div>
               </div>
             </div>
           </div>
