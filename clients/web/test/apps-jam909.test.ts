@@ -136,9 +136,40 @@ test('ParameterCcBridge maps all Jam909 parameters to unique CCs 0..127 and clam
     totalParams += Object.keys(parameters[dev]).length;
   }
 
-  assert.equal(totalParams, 61);
+  assert.equal(totalParams, 78);
   assert.equal(bridge.specs.length, totalParams);
   assert.ok(bridge.specs.length <= MAX_CC_SLOTS);
+
+  // Verify multibandCompressor parameter definitions & device bindings
+  assert.deepEqual(parameters.multibandCompressor.lowFrequency, {
+    value: 200,
+    deviceParameter: 'lowFrequency.value',
+    range: { min: 100, max: 500, displayValueUnit: 'Hz' },
+  });
+  assert.deepEqual(parameters.multibandCompressor.highFrequency, {
+    value: 2000,
+    deviceParameter: 'highFrequency.value',
+    range: { min: 600, max: 15000, displayValueUnit: 'Hz' },
+  });
+  assert.deepEqual(parameters.multibandCompressor.lowThreshold, {
+    value: 0,
+    deviceParameter: 'low.threshold.value',
+    range: { min: -100, max: 0, displayValueUnit: 'db' },
+  });
+  assert.deepEqual(parameters.multibandCompressor.midThreshold, {
+    value: 0,
+    deviceParameter: 'mid.threshold.value',
+    range: { min: -100, max: 0, displayValueUnit: 'db' },
+  });
+  assert.deepEqual(parameters.multibandCompressor.highThreshold, {
+    value: -12,
+    deviceParameter: 'high.threshold.value',
+    range: { min: -100, max: 0, displayValueUnit: 'db' },
+  });
+  assert.equal(parameters.multibandCompressor.lowAttack.deviceParameter, 'low.attack.value');
+  assert.equal(parameters.multibandCompressor.midRelease.deviceParameter, 'mid.release.value');
+  assert.equal(parameters.multibandCompressor.highRatio.deviceParameter, 'high.ratio.value');
+  assert.equal(parameters.multibandCompressor.highKnee.deviceParameter, 'high.knee.value');
 
   // Every CC is unique and within 0..127
   const usedCcs = new Set<number>();
@@ -220,3 +251,55 @@ test('Jam909 index.html removes legacy scripts/SW and keeps unified JAM tab + MI
     assert.ok(html.includes(required), `index.html must contain ${required}`);
   }
 });
+
+test('Jam909 SOUND tab groups Multiband Compressor, Compressor, and Limiter in Master Bus FX unaffected by Minimize', () => {
+  const html = readFileSync(
+    fileURLToPath(new URL('../apps/jam909/index.html', import.meta.url)),
+    'utf8',
+  );
+
+  const rotaryIdx = html.indexOf('id="rotary-knobs"');
+  const masterBusIdx = html.indexOf('id="master-bus-fx"');
+  const mbIdx = html.indexOf('id="multibandCompressor"');
+  const compIdx = html.indexOf('id="compressor"');
+  const limIdx = html.indexOf('id="limiter"');
+
+  assert.ok(rotaryIdx >= 0, 'Expected #rotary-knobs in jam909/index.html');
+  assert.ok(masterBusIdx > rotaryIdx, 'Expected #master-bus-fx below #rotary-knobs');
+  assert.ok(mbIdx > masterBusIdx, 'Expected #multibandCompressor inside #master-bus-fx');
+  assert.ok(compIdx > mbIdx, 'Expected #compressor after #multibandCompressor');
+  assert.ok(limIdx > compIdx, 'Expected #limiter after #compressor');
+
+  // Compressor and Limiter must no longer live inside #rotary-knobs
+  const rotarySection = html.slice(rotaryIdx, masterBusIdx);
+  assert.ok(!rotarySection.includes('id="compressor-knobs"'));
+  assert.ok(!rotarySection.includes('id="limiter-knobs"'));
+
+  // Master Bus FX cards must not carry .device-knobs or .device-knobs-title (so Minimize ignores them)
+  const seqTabIdx = html.indexOf('<!-- PANEL 3: SEQUENCER -->');
+  const masterBusSection = html.slice(masterBusIdx, seqTabIdx > masterBusIdx ? seqTabIdx : undefined);
+  assert.ok(!masterBusSection.includes('device-knobs'));
+
+  for (const requiredId of [
+    'mb-led-strip',
+    'mb-meter-bay',
+    'mb-meter-low',
+    'mb-meter-mid',
+    'mb-meter-high',
+    'mb-xover-1',
+    'mb-xover-2',
+    'multibandCompressor.lowAttack',
+    'multibandCompressor.midRatio',
+    'multibandCompressor.highKnee',
+    'compressor-knobs',
+    'limiter-knobs',
+    'comp-reductionmeter-canvas',
+    'limiter-reductionmeter-canvas',
+  ]) {
+    assert.ok(
+      masterBusSection.includes(`id="${requiredId}"`),
+      `Expected #${requiredId} inside #master-bus-fx`,
+    );
+  }
+});
+

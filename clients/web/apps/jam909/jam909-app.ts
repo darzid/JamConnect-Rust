@@ -1,4 +1,9 @@
+import { Knob } from '../shared/controls/knob.ts';
 import { LevelMeter } from '../shared/controls/level-meter.ts';
+import {
+  MultibandCompressorControl,
+  type MultibandDiagramParameterId,
+} from '../shared/controls/multiband-compressor-control.ts';
 import { ReductionMeter } from '../shared/controls/reduction-meter.ts';
 import { JamConnectApp } from '../shared/jamconnect-app.ts';
 import type {
@@ -8,6 +13,7 @@ import type {
   SequencerStep,
 } from '../shared/types.ts';
 import { type DrumVoiceLike, Jam909AudioGraph } from './jam909-audiograph.ts';
+import type { Jam909Parameters } from './jam909-audiograph-params.ts';
 import {
   DRUM_TO_MIDI_NOTE,
   isDrumInstrumentName,
@@ -31,6 +37,7 @@ export class Jam909App extends JamConnectApp {
   deviceKnobs: NodeListOf<HTMLElement>;
   deviceKnobTitleButtons: NodeListOf<HTMLElement>;
 
+  multibandControl: MultibandCompressorControl | null = null;
   compReductionMeter: ReductionMeter | null = null;
   limiterReductionMeter: ReductionMeter | null = null;
 
@@ -78,6 +85,36 @@ export class Jam909App extends JamConnectApp {
     this.mixerToggle?.addEventListener('click', () => this.expandCollapseAllDevices());
 
     try {
+      const mbParams = this.jam909AudioGraph.jam909Params.multibandCompressor;
+      this.multibandControl = new MultibandCompressorControl({
+        compressor: this.audioGraph.masterMultibandCompressor,
+        parameterDefs: {
+          'multibandCompressor.lowFrequency': mbParams.lowFrequency,
+          'multibandCompressor.highFrequency': mbParams.highFrequency,
+          'multibandCompressor.lowThreshold': mbParams.lowThreshold,
+          'multibandCompressor.midThreshold': mbParams.midThreshold,
+          'multibandCompressor.highThreshold': mbParams.highThreshold,
+        },
+        onParameterChange: (
+          parameterId: MultibandDiagramParameterId,
+          value: number,
+          displayValue: string,
+        ) => {
+          const [, paramName] = parameterId.split('.');
+          const def =
+            this.jam909AudioGraph.jam909Params.multibandCompressor[
+              paramName as keyof Jam909Parameters['multibandCompressor']
+            ];
+          if (def) {
+            this.onParameterChange(parameterId, def, value, displayValue);
+          }
+        },
+      });
+    } catch {
+      this.multibandControl = null;
+    }
+
+    try {
       this.compReductionMeter = new ReductionMeter(
         this.audioGraph.devices.effects.compressor,
         'comp-reductionmeter-canvas',
@@ -108,15 +145,51 @@ export class Jam909App extends JamConnectApp {
     _parameterControlMapping: AudioParameterDefinition,
   ): void {
     const [deviceName, parameterName] = parameterId.split('.');
+    if (deviceName === 'multibandCompressor') return;
     const deviceKnobs = document.getElementById(`${deviceName}-knobs`);
     if (!deviceKnobs) return;
+    if (deviceName === 'compressor' || deviceName === 'limiter') {
+      deviceKnobs.appendChild(this.createMasterBusKnobElement(deviceName, parameterName));
+      return;
+    }
     deviceKnobs.appendChild(this.createKnobElement(deviceName, parameterName));
+  }
+
+  createMasterBusKnobElement(deviceName: string, parameterName: string): HTMLElement {
+    const parameterId = `${deviceName}.${parameterName}`;
+
+    const wrap = document.createElement('div');
+    wrap.className = 'flex flex-col items-center gap-gutter-xs';
+
+    const label = document.createElement('span');
+    label.className = 'font-label text-label-sm uppercase tracking-wider text-light-on-surface';
+    label.textContent = parameterName.toUpperCase();
+
+    const bezel = document.createElement('div');
+    bezel.className = 'w-16 h-16 rounded-full metal-knob-bezel p-1 flex items-center justify-center';
+
+    const dial = document.createElement('div');
+    dial.id = parameterId;
+    dial.dataset.value = '0.4';
+    dial.className = 'knob-dial w-full h-full rounded-full bg-oled-surface border border-oled-outline relative';
+
+    const indicator = document.createElement('span');
+    indicator.className = 'absolute top-1.5 left-1/2 -translate-x-1/2 w-1 h-3.5 rounded-full bg-oled-blue';
+
+    dial.appendChild(indicator);
+    bezel.appendChild(dial);
+
+    const readout = document.createElement('span');
+    readout.className = 'font-mono text-mono-sm tabular-nums text-light-on-surface';
+    readout.dataset.parameter = parameterId;
+    readout.textContent = '--';
+
+    wrap.append(label, bezel, readout);
+    return wrap;
   }
 
   createKnobElement(deviceName: string, parameterName: string): HTMLElement {
     const mixerKnobs: Record<string, string> = {
-      compressor: 'threshold',
-      limiter: 'threshold',
       reverb: 'decay',
       distortion: 'distortion',
       '*': 'level',
@@ -155,6 +228,79 @@ export class Jam909App extends JamConnectApp {
     wrapper.appendChild(readout);
 
     return wrapper;
+  }
+
+  override setupParameterKnob(
+    parameterId: string,
+    def: AudioParameterDefinition,
+    defaultValue: number,
+  ): void {
+    if (MultibandCompressorControl.handlesParameter(parameterId)) {
+      this.multibandControl?.setParameterValue(parameterId, defaultValue, true);
+      return;
+    }
+
+    if (parameterId.startsWith('multibandCompressor.')) {
+      const min = def.range?.min ?? 0;
+      const max = def.range?.max ?? 1;
+      const step = def.range?.step ?? null;
+      const multiplier = def.range?.displayValueMultiplier ?? 1;
+
+      const formatMbValue = (val: number): string => {
+        if (parameterId.endsWith('Attack')) {
+          return `${(val * multiplier).toFixed(1)} ms`;
+        }
+        if (parameterId.endsWith('Release')) {
+          return `${Math.round(val * multiplier)} ms`;
+        }
+        return val.toFixed(2);
+      };
+
+      const knob = new Knob(
+        parameterId,
+        (val) => {
+          const el = document.getElementById(parameterId);
+          if (el) {
+            const ariaVal =
+              parameterId.endsWith('Attack')
+                ? Number((val * multiplier).toFixed(1))
+                : parameterId.endsWith('Release')
+                  ? Math.round(val * multiplier)
+                  : Number(val.toFixed(2));
+            el.setAttribute('aria-valuenow', String(ariaVal));
+          }
+          this.onParameterChange(parameterId, def, val, formatMbValue(val));
+        },
+        defaultValue,
+        min,
+        max,
+        step,
+      );
+
+      knob.knob.addEventListener('keydown', (e: KeyboardEvent) => {
+        const delta = (step ?? (max - min) / 100) * (e.shiftKey ? 5 : 1);
+        if (e.key === 'ArrowUp' || e.key === 'ArrowRight') {
+          e.preventDefault();
+          knob.value = knob.value + delta;
+        } else if (e.key === 'ArrowDown' || e.key === 'ArrowLeft') {
+          e.preventDefault();
+          knob.value = knob.value - delta;
+        }
+      });
+
+      this.parameterControls.knobs[parameterId] = knob;
+      return;
+    }
+
+    super.setupParameterKnob(parameterId, def, defaultValue);
+  }
+
+  override applyDeviceParameterChange(parameterId: string, value: unknown): void {
+    if (this.multibandControl?.handlesParameter(parameterId) && typeof value === 'number') {
+      this.multibandControl.setParameterValue(parameterId, value, true);
+      return;
+    }
+    super.applyDeviceParameterChange(parameterId, value);
   }
 
   override createParameterSwitch(
@@ -220,6 +366,7 @@ export class Jam909App extends JamConnectApp {
         // Level meter optional in minimal/headless markup.
       }
     }
+    this.multibandControl?.start();
     this.compReductionMeter?.start();
     this.limiterReductionMeter?.start();
   }
