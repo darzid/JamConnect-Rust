@@ -233,6 +233,7 @@ struct ChannelHandles {
 }
 
 struct PeerHandle {
+    generation: u64,
     pc: RtcPeerConnection,
     realtime: Option<ChannelHandles>,
     reliable: Option<ChannelHandles>,
@@ -311,6 +312,8 @@ pub struct WasmWebRtcTransport {
     config: WasmTransportConfig,
     peers: Rc<RefCell<BTreeMap<PeerId, PeerHandle>>>,
     next_peer_id: Rc<Cell<PeerId>>,
+    next_peer_gen: Rc<Cell<u64>>,
+    transport_gen: Rc<Cell<u64>>,
     on_event: EventHandler,
     audio_peers: Rc<RefCell<BTreeMap<PeerId, AudioPeerHandle>>>,
     early_audio_ice: Rc<RefCell<BTreeMap<PeerId, Vec<PendingAudioIce>>>>,
@@ -328,6 +331,8 @@ impl WasmWebRtcTransport {
             config,
             peers: Rc::new(RefCell::new(BTreeMap::new())),
             next_peer_id: Rc::new(Cell::new(1)),
+            next_peer_gen: Rc::new(Cell::new(1)),
+            transport_gen: Rc::new(Cell::new(1)),
             on_event: Rc::new(on_event),
             audio_peers: Rc::new(RefCell::new(BTreeMap::new())),
             early_audio_ice: Rc::new(RefCell::new(BTreeMap::new())),
@@ -338,6 +343,8 @@ impl WasmWebRtcTransport {
 
     /// Close all active peer connections and detach JS callbacks.
     pub fn close_all(&mut self) {
+        self.transport_gen
+            .set(self.transport_gen.get().wrapping_add(1));
         let mut peers = self.peers.borrow_mut();
         for handle in peers.values_mut() {
             handle.close_and_detach();
@@ -511,8 +518,11 @@ impl WebRtcTransport for WasmWebRtcTransport {
     type Error = WasmTransportError;
 
     async fn create_offer(&mut self) -> Result<(PeerId, String), Self::Error> {
+        let transport_gen = self.transport_gen.get();
         let peer_id = self.next_peer_id.get();
         self.next_peer_id.set(peer_id.saturating_add(1));
+        let peer_gen = self.next_peer_gen.get();
+        self.next_peer_gen.set(peer_gen.wrapping_add(1));
 
         let pc = self.build_peer_connection()?;
         let readiness = Rc::new(RefCell::new(DualChannelReadiness::default()));
@@ -545,38 +555,65 @@ impl WebRtcTransport for WasmWebRtcTransport {
             Rc::clone(&self.on_event),
         );
 
-        let offer_val = JsFuture::from(pc.create_offer()).await.map_err(js_err)?;
-        let offer_sdp = Reflect::get(&offer_val, &JsValue::from_str("sdp"))
-            .map_err(js_err)?
-            .as_string()
-            .ok_or(WasmTransportError::MissingLocalDescription)?;
+        let mut handle = PeerHandle {
+            generation: peer_gen,
+            pc: pc.clone(),
+            realtime: Some(realtime),
+            reliable: Some(reliable),
+            readiness: Rc::clone(&readiness),
+            _on_data_channel: None,
+            _on_ice_connection_state_change: Some(on_ice_state),
+            _on_connection_state_change: Some(on_conn_state),
+        };
+
+        let offer_val = match JsFuture::from(pc.create_offer()).await {
+            Ok(v) => v,
+            Err(e) => {
+                handle.close_and_detach();
+                return Err(js_err(e));
+            }
+        };
+        let offer_sdp = match Reflect::get(&offer_val, &JsValue::from_str("sdp"))
+            .map_err(js_err)
+            .and_then(|v| {
+                v.as_string()
+                    .ok_or(WasmTransportError::MissingLocalDescription)
+            }) {
+            Ok(sdp) => sdp,
+            Err(e) => {
+                handle.close_and_detach();
+                return Err(e);
+            }
+        };
 
         let desc = RtcSessionDescriptionInit::new(RtcSdpType::Offer);
         desc.set_sdp(&offer_sdp);
-        JsFuture::from(pc.set_local_description(&desc))
-            .await
-            .map_err(js_err)?;
+        if let Err(e) = JsFuture::from(pc.set_local_description(&desc)).await {
+            handle.close_and_detach();
+            return Err(js_err(e));
+        }
 
-        wait_for_ice_gathering(&pc, self.config.ice_gather_timeout_ms).await?;
+        if let Err(e) = wait_for_ice_gathering(&pc, self.config.ice_gather_timeout_ms).await {
+            handle.close_and_detach();
+            return Err(e);
+        }
 
-        let gathered_sdp = pc
-            .local_description()
-            .ok_or(WasmTransportError::MissingLocalDescription)?
-            .sdp();
+        // If `close_all()` ran while awaiting ICE gathering, discard this orphaned PC cleanly.
+        if self.transport_gen.get() != transport_gen {
+            handle.close_and_detach();
+            return Err(WasmTransportError::JsError(
+                "transport closed while gathering invite ICE candidates".to_string(),
+            ));
+        }
+
+        let Some(local_desc) = pc.local_description() else {
+            handle.close_and_detach();
+            return Err(WasmTransportError::MissingLocalDescription);
+        };
+        let gathered_sdp = local_desc.sdp();
 
         let readiness_check = Rc::clone(&readiness);
-        self.peers.borrow_mut().insert(
-            peer_id,
-            PeerHandle {
-                pc,
-                realtime: Some(realtime),
-                reliable: Some(reliable),
-                readiness,
-                _on_data_channel: None,
-                _on_ice_connection_state_change: Some(on_ice_state),
-                _on_connection_state_change: Some(on_conn_state),
-            },
-        );
+        self.peers.borrow_mut().insert(peer_id, handle);
 
         let mut ready_events = Vec::new();
         if rt_open {
@@ -601,8 +638,11 @@ impl WebRtcTransport for WasmWebRtcTransport {
     }
 
     async fn accept_offer(&mut self, remote_sdp: &str) -> Result<(PeerId, String), Self::Error> {
+        let transport_gen = self.transport_gen.get();
         let peer_id = HOST_PEER_ID;
         self.close(peer_id);
+        let peer_gen = self.next_peer_gen.get();
+        self.next_peer_gen.set(peer_gen.wrapping_add(1));
 
         let pc = self.build_peer_connection()?;
         let readiness = Rc::new(RefCell::new(DualChannelReadiness::default()));
@@ -632,7 +672,11 @@ impl WebRtcTransport for WasmWebRtcTransport {
                     Rc::clone(&readiness_ref),
                     Rc::clone(&on_event_ref),
                 );
-                let stored = if let Some(peer) = peers_ref.borrow_mut().get_mut(&peer_id) {
+                let stored = if let Some(peer) = peers_ref
+                    .borrow_mut()
+                    .get_mut(&peer_id)
+                    .filter(|p| p.generation == peer_gen)
+                {
                     match kind {
                         ChannelKind::Realtime => peer.realtime = Some(handles),
                         ChannelKind::Reliable => peer.reliable = Some(handles),
@@ -660,6 +704,7 @@ impl WebRtcTransport for WasmWebRtcTransport {
         self.peers.borrow_mut().insert(
             peer_id,
             PeerHandle {
+                generation: peer_gen,
                 pc: pc.clone(),
                 realtime: None,
                 reliable: None,
@@ -670,25 +715,69 @@ impl WebRtcTransport for WasmWebRtcTransport {
             },
         );
 
+        let is_still_active = || {
+            self.transport_gen.get() == transport_gen
+                && self
+                    .peers
+                    .borrow()
+                    .get(&peer_id)
+                    .is_some_and(|h| h.generation == peer_gen)
+        };
+
         let remote_desc = RtcSessionDescriptionInit::new(RtcSdpType::Offer);
         remote_desc.set_sdp(remote_sdp);
-        JsFuture::from(pc.set_remote_description(&remote_desc))
-            .await
-            .map_err(js_err)?;
+        if let Err(e) = JsFuture::from(pc.set_remote_description(&remote_desc)).await {
+            if is_still_active() {
+                self.close(peer_id);
+            }
+            return Err(js_err(e));
+        }
+        if !is_still_active() {
+            return Err(WasmTransportError::JsError(
+                "offer acceptance superseded or closed".to_string(),
+            ));
+        }
 
-        let answer_val = JsFuture::from(pc.create_answer()).await.map_err(js_err)?;
-        let answer_sdp = Reflect::get(&answer_val, &JsValue::from_str("sdp"))
-            .map_err(js_err)?
-            .as_string()
-            .ok_or(WasmTransportError::MissingLocalDescription)?;
+        let answer_val = match JsFuture::from(pc.create_answer()).await {
+            Ok(v) => v,
+            Err(e) => {
+                if is_still_active() {
+                    self.close(peer_id);
+                }
+                return Err(js_err(e));
+            }
+        };
+        let answer_sdp = match Reflect::get(&answer_val, &JsValue::from_str("sdp"))
+            .map_err(js_err)
+            .and_then(|v| {
+                v.as_string()
+                    .ok_or(WasmTransportError::MissingLocalDescription)
+            }) {
+            Ok(sdp) => sdp,
+            Err(e) => {
+                if is_still_active() {
+                    self.close(peer_id);
+                }
+                return Err(e);
+            }
+        };
 
         let local_desc = RtcSessionDescriptionInit::new(RtcSdpType::Answer);
         local_desc.set_sdp(&answer_sdp);
-        JsFuture::from(pc.set_local_description(&local_desc))
-            .await
-            .map_err(js_err)?;
+        if let Err(e) = JsFuture::from(pc.set_local_description(&local_desc)).await {
+            if is_still_active() {
+                self.close(peer_id);
+            }
+            return Err(js_err(e));
+        }
 
         wait_for_ice_gathering(&pc, self.config.ice_gather_timeout_ms).await?;
+
+        if !is_still_active() {
+            return Err(WasmTransportError::JsError(
+                "offer acceptance superseded or closed while gathering ICE candidates".to_string(),
+            ));
+        }
 
         let gathered_sdp = pc
             .local_description()
@@ -1204,6 +1293,12 @@ async fn wait_for_ice_gathering(
         );
         pc_clone.set_onicecandidate(Some(on_cand.as_ref().unchecked_ref()));
         on_cand.forget();
+
+        if pc_clone.ice_gathering_state() == RtcIceGatheringState::Complete && !*settled.borrow() {
+            *settled.borrow_mut() = true;
+            let _ = resolve_rc.call0(&JsValue::NULL);
+            return;
+        }
 
         if let Some(window) = web_sys::window() {
             let settled_timer = Rc::clone(&settled);

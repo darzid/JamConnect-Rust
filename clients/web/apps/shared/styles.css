@@ -184,6 +184,9 @@ main { margin-top: 0pt; }
   letter-spacing: 0.06em;
   color: #94a3b8;
 }
+.jc-jam-tab .jc-input,
+.jc-jam-tab .jc-textarea,
+.jc-jam-tab .jc-select,
 .jc-input,
 .jc-textarea,
 .jc-select {
@@ -191,14 +194,15 @@ main { margin-top: 0pt; }
   box-sizing: border-box;
   border-radius: 6px;
   border: 1px solid #334155;
-  background: #0f172a;
+  background-color: #0f172a;
   color: #f1f5f9;
   padding: 6px 8px;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 12px;
 }
-.jc-input {
-  color: black;
+.jc-jam-tab .jc-input::placeholder,
+.jc-jam-tab .jc-textarea::placeholder {
+  color: #64748b;
 }
 .jc-textarea { min-height: 62px; resize: vertical; }
 .jc-btn {

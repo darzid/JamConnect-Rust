@@ -94,6 +94,8 @@ export class JamTabController {
   private _appliedMixerMasterRoomId: string | null = null;
   private _pendingReopenAssignLocalMixer = false;
   private _lastRoomsSignature = '';
+  private _startingSession: 'host' | 'guest' | null = null;
+  private _copyFeedbackTimer: ReturnType<typeof setTimeout> | null = null;
 
   // DOM refs
   private _statusDot: HTMLElement | null = null;
@@ -179,6 +181,10 @@ export class JamTabController {
     if (this._displayNameDebounce !== null) {
       clearTimeout(this._displayNameDebounce);
       this._displayNameDebounce = null;
+    }
+    if (this._copyFeedbackTimer !== null) {
+      clearTimeout(this._copyFeedbackTimer);
+      this._copyFeedbackTimer = null;
     }
     this.mixer.destroy();
   }
@@ -311,16 +317,14 @@ export class JamTabController {
     this._hostBtn.type = 'button';
     this._hostBtn.dataset.jcAction = 'host';
     this._hostBtn.addEventListener('click', () => {
-      this.showError(null);
-      void this._callbacks.onStartHost(this.getDisplayName());
+      void this._startSessionWithGuard('host');
     });
 
     this._guestBtn = el('button', 'jc-btn jc-btn-secondary', 'Join Session');
     this._guestBtn.type = 'button';
     this._guestBtn.dataset.jcAction = 'guest';
     this._guestBtn.addEventListener('click', () => {
-      this.showError(null);
-      void this._callbacks.onStartGuest(this.getDisplayName());
+      void this._startSessionWithGuard('guest');
     });
 
     this._disconnectBtn = el('button', 'jc-btn jc-btn-danger', 'Disconnect');
@@ -573,10 +577,31 @@ export class JamTabController {
     this._copyPayloadBtn = el('button', 'jc-btn jc-btn-secondary', 'Copy Payload');
     this._copyPayloadBtn.type = 'button';
     this._copyPayloadBtn.addEventListener('click', () => {
-      if (!this._payloadOut?.value) return;
-      void navigator.clipboard?.writeText(this._payloadOut.value).catch(() => {
+      const value = this._payloadOut?.value;
+      if (!value) return;
+      const showCopied = () => {
+        if (!this._copyPayloadBtn) return;
+        this._copyPayloadBtn.textContent = 'Copied!';
+        if (this._copyFeedbackTimer !== null) {
+          clearTimeout(this._copyFeedbackTimer);
+        }
+        this._copyFeedbackTimer = setTimeout(() => {
+          this._copyFeedbackTimer = null;
+          if (this._copyPayloadBtn) {
+            this._copyPayloadBtn.textContent = 'Copy Payload';
+          }
+        }, 1500);
+      };
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        void navigator.clipboard
+          .writeText(value)
+          .then(showCopied)
+          .catch(() => {
+            this._payloadOut?.select();
+          });
+      } else {
         this._payloadOut?.select();
-      });
+      }
     });
     this._qrPanel.append(this._qrBox, this._payloadOut, this._copyPayloadBtn);
     this._signalingSection.appendChild(this._qrPanel);
@@ -671,11 +696,48 @@ export class JamTabController {
     this._root.replaceChildren(wrap);
   }
 
+  private async _startSessionWithGuard(role: 'host' | 'guest'): Promise<void> {
+    if (this._startingSession !== null || this.controller.getState().role !== 'idle') {
+      return;
+    }
+    this.showError(null);
+    this._startingSession = role;
+    this._syncStartButtons(false);
+    try {
+      const displayName = this.getDisplayName();
+      if (role === 'host') {
+        await this._callbacks.onStartHost(displayName);
+      } else {
+        await this._callbacks.onStartGuest(displayName);
+      }
+    } finally {
+      this._startingSession = null;
+      this._syncStartButtons(this.controller.getState().role !== 'idle');
+    }
+  }
+
+  private _syncStartButtons(connected: boolean): void {
+    const busy = this._startingSession !== null;
+    if (this._hostBtn) {
+      this._hostBtn.hidden = connected;
+      this._hostBtn.disabled = busy;
+      this._hostBtn.textContent =
+        this._startingSession === 'host' ? 'Starting Host...' : 'Host Session';
+    }
+    if (this._guestBtn) {
+      this._guestBtn.hidden = connected;
+      this._guestBtn.disabled = busy;
+      this._guestBtn.textContent =
+        this._startingSession === 'guest' ? 'Starting Guest...' : 'Join Session';
+    }
+  }
+
   private _submitIncomingPayload(): void {
     const payload = this._payloadIn?.value.trim() ?? '';
     if (!payload) return;
-    this.showError(null);
     const state = this.controller.getState();
+    if (state.signalingBusy) return;
+    this.showError(null);
     const task =
       state.role === 'host'
         ? this.controller.completeHandshake(payload)
@@ -724,13 +786,20 @@ export class JamTabController {
   render(state: ModalViewState): void {
     if (!this._root) return;
     const connected = state.role !== 'idle';
+    const remoteGuestCount =
+      state.role === 'host' ? state.peers.filter((p) => p.peerId !== 0).length : 0;
 
     if (this._statusDot) {
-      this._statusDot.className = connected
-        ? state.syncQuality?.locked
+      if (!connected) {
+        this._statusDot.className = 'jc-status-dot';
+      } else if (state.role === 'host') {
+        this._statusDot.className =
+          remoteGuestCount > 0 ? 'jc-status-dot connected' : 'jc-status-dot waiting';
+      } else {
+        this._statusDot.className = state.syncQuality?.locked
           ? 'jc-status-dot connected'
-          : 'jc-status-dot waiting'
-        : 'jc-status-dot';
+          : 'jc-status-dot waiting';
+      }
     }
     if (this._roleBadge) {
       this._roleBadge.textContent =
@@ -741,6 +810,14 @@ export class JamTabController {
       if (!connected) {
         this._syncBadge.textContent = 'Standalone';
         this._syncBadge.className = 'jc-badge';
+      } else if (state.role === 'host') {
+        if (remoteGuestCount > 0) {
+          this._syncBadge.textContent = `Clock Authority · ${remoteGuestCount} ${remoteGuestCount === 1 ? 'guest' : 'guests'}`;
+          this._syncBadge.className = 'jc-badge jc-badge-ok';
+        } else {
+          this._syncBadge.textContent = 'Waiting for peers';
+          this._syncBadge.className = 'jc-badge';
+        }
       } else if (state.syncQuality) {
         const rttMs = (state.syncQuality.rttUs / 1000).toFixed(1);
         this._syncBadge.textContent = state.syncQuality.locked
@@ -748,13 +825,12 @@ export class JamTabController {
           : `Syncing · ${rttMs} ms`;
         this._syncBadge.className = state.syncQuality.locked ? 'jc-badge jc-badge-ok' : 'jc-badge';
       } else {
-        this._syncBadge.textContent = state.role === 'host' ? 'Waiting for peers' : 'Connecting';
+        this._syncBadge.textContent = state.connected ? 'Syncing' : 'Connecting';
         this._syncBadge.className = 'jc-badge';
       }
     }
 
-    if (this._hostBtn) this._hostBtn.hidden = connected;
-    if (this._guestBtn) this._guestBtn.hidden = connected;
+    this._syncStartButtons(connected);
     if (this._disconnectBtn) this._disconnectBtn.hidden = !connected;
 
     if (this._latencySlider && this._latencyVal) {
@@ -785,6 +861,16 @@ export class JamTabController {
       }
       if (this._createInviteBtn) {
         this._createInviteBtn.hidden = state.role !== 'host';
+        this._createInviteBtn.disabled = state.signalingBusy;
+        this._createInviteBtn.textContent =
+          state.signalingPhase === 'creatingInvite'
+            ? 'Gathering ICE...'
+            : state.pendingInvite
+              ? 'New Invite (JC1)'
+              : 'Create Invite (JC1)';
+      }
+      if (this._scanBtn) {
+        this._scanBtn.disabled = state.signalingBusy;
       }
       if (this._payloadInLabel) {
         this._payloadInLabel.textContent =
@@ -793,8 +879,16 @@ export class JamTabController {
             : 'Paste Host Invite (JC1:...)';
       }
       if (this._submitPayloadBtn) {
-        this._submitPayloadBtn.textContent =
-          state.role === 'host' ? 'Complete Handshake' : 'Accept Invite';
+        this._submitPayloadBtn.disabled =
+          state.signalingBusy || (state.role === 'host' && !state.pendingInvite);
+        if (state.signalingPhase === 'completingHandshake') {
+          this._submitPayloadBtn.textContent = 'Applying Answer...';
+        } else if (state.signalingPhase === 'acceptingInvite') {
+          this._submitPayloadBtn.textContent = 'Gathering ICE...';
+        } else {
+          this._submitPayloadBtn.textContent =
+            state.role === 'host' ? 'Complete Handshake' : 'Accept Invite';
+        }
       }
     }
 

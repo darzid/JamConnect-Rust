@@ -45,10 +45,12 @@ export {
   JamConnectModalElement,
   registerJamConnectModal,
   renderPeerRosterSafe,
+  type JamConnectControllerOptions,
   type ModalViewState,
   type ParamControlState,
   type RenderPeerRosterOptions,
   type SessionRole,
+  type SignalingPhase,
 } from './jam-connect-modal.ts';
 export {
   createJamConnectorLoader,
