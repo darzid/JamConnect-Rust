@@ -1,8 +1,14 @@
+import { Knob } from '../shared/controls/knob.ts';
+import {
+  MultibandCompressorControl,
+  type MultibandDiagramParameterId,
+} from '../shared/controls/multiband-compressor-control.ts';
 import { ReductionMeter } from '../shared/controls/reduction-meter.ts';
 import { resolveNoteDurationSeconds } from '../shared/hardware-midi.ts';
 import { JamConnectApp } from '../shared/jamconnect-app.ts';
 import type { AudioParameterDefinition, SequencerStep } from '../shared/types.ts';
 import { Jam303AudioGraph } from './jam303-audiograph.ts';
+import type { Jam303Parameters } from './jam303-audiograph-params.ts';
 import { jam303PatternCodec, midiNoteToName, noteNameToMidi } from './jam303-codec.ts';
 import { Jam303Sequencer } from './jam303-sequencer.ts';
 
@@ -22,6 +28,7 @@ export class Jam303App extends JamConnectApp {
   declare audioGraph: Jam303AudioGraph;
   readonly jam303Sequencer: Jam303Sequencer;
 
+  multibandControl: MultibandCompressorControl | null = null;
   compReductionMeter: ReductionMeter | null = null;
   limiterReductionMeter: ReductionMeter | null = null;
 
@@ -78,6 +85,32 @@ export class Jam303App extends JamConnectApp {
     seq.isTransportPlaying = () => this.isSequencerPlaying;
     this.jam303Sequencer = seq;
     this.sequencer = seq;
+
+    try {
+      const mbParams = this.audioGraph.params.multibandCompressor;
+      this.multibandControl = new MultibandCompressorControl({
+        compressor: this.audioGraph.masterMultibandCompressor,
+        parameterDefs: {
+          'multibandCompressor.lowFrequency': mbParams.lowFrequency,
+          'multibandCompressor.highFrequency': mbParams.highFrequency,
+          'multibandCompressor.lowThreshold': mbParams.lowThreshold,
+          'multibandCompressor.midThreshold': mbParams.midThreshold,
+          'multibandCompressor.highThreshold': mbParams.highThreshold,
+        },
+        onParameterChange: (parameterId: MultibandDiagramParameterId, value: number, displayValue: string) => {
+          const [, paramName] = parameterId.split('.');
+          const def =
+            this.audioGraph.params.multibandCompressor[
+              paramName as keyof Jam303Parameters['multibandCompressor']
+            ];
+          if (def) {
+            this.onParameterChange(parameterId, def, value, displayValue);
+          }
+        },
+      });
+    } catch {
+      this.multibandControl = null;
+    }
 
     try {
       this.compReductionMeter = new ReductionMeter(
@@ -171,6 +204,7 @@ export class Jam303App extends JamConnectApp {
     _parameterControlMapping: AudioParameterDefinition,
   ): void {
     const [deviceName, parameterName] = parameterId.split('.');
+    if (deviceName === 'multibandCompressor') return;
     const deviceKnobs = document.getElementById(`${deviceName}-knobs`);
     if (!deviceKnobs) return;
 
@@ -204,6 +238,79 @@ export class Jam303App extends JamConnectApp {
 
     wrap.append(label, bezel, readout);
     deviceKnobs.appendChild(wrap);
+  }
+
+  override setupParameterKnob(
+    parameterId: string,
+    def: AudioParameterDefinition,
+    defaultValue: number,
+  ): void {
+    if (MultibandCompressorControl.handlesParameter(parameterId)) {
+      this.multibandControl?.setParameterValue(parameterId, defaultValue, true);
+      return;
+    }
+
+    if (parameterId.startsWith('multibandCompressor.')) {
+      const min = def.range?.min ?? 0;
+      const max = def.range?.max ?? 1;
+      const step = def.range?.step ?? null;
+      const multiplier = def.range?.displayValueMultiplier ?? 1;
+
+      const formatMbValue = (val: number): string => {
+        if (parameterId.endsWith('Attack')) {
+          return `${(val * multiplier).toFixed(1)} ms`;
+        }
+        if (parameterId.endsWith('Release')) {
+          return `${Math.round(val * multiplier)} ms`;
+        }
+        return val.toFixed(2);
+      };
+
+      const knob = new Knob(
+        parameterId,
+        (val) => {
+          const el = document.getElementById(parameterId);
+          if (el) {
+            const ariaVal =
+              parameterId.endsWith('Attack')
+                ? Number((val * multiplier).toFixed(1))
+                : parameterId.endsWith('Release')
+                  ? Math.round(val * multiplier)
+                  : Number(val.toFixed(2));
+            el.setAttribute('aria-valuenow', String(ariaVal));
+          }
+          this.onParameterChange(parameterId, def, val, formatMbValue(val));
+        },
+        defaultValue,
+        min,
+        max,
+        step,
+      );
+
+      knob.knob.addEventListener('keydown', (e: KeyboardEvent) => {
+        const delta = (step ?? (max - min) / 100) * (e.shiftKey ? 5 : 1);
+        if (e.key === 'ArrowUp' || e.key === 'ArrowRight') {
+          e.preventDefault();
+          knob.value = knob.value + delta;
+        } else if (e.key === 'ArrowDown' || e.key === 'ArrowLeft') {
+          e.preventDefault();
+          knob.value = knob.value - delta;
+        }
+      });
+
+      this.parameterControls.knobs[parameterId] = knob;
+      return;
+    }
+
+    super.setupParameterKnob(parameterId, def, defaultValue);
+  }
+
+  override applyDeviceParameterChange(parameterId: string, value: unknown): void {
+    if (this.multibandControl?.handlesParameter(parameterId) && typeof value === 'number') {
+      this.multibandControl.setParameterValue(parameterId, value, true);
+      return;
+    }
+    super.applyDeviceParameterChange(parameterId, value);
   }
 
   override createParameterSwitch(
@@ -262,6 +369,7 @@ export class Jam303App extends JamConnectApp {
 
   override onAudioInitialized(): void {
     super.onAudioInitialized();
+    this.multibandControl?.start();
     this.compReductionMeter?.start();
     this.limiterReductionMeter?.start();
     if (this.isSequencerPlaying) {

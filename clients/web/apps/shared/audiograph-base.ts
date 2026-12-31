@@ -20,7 +20,7 @@ export class AudioGraphBase {
   deviceGains: Record<string, ToneGainLike>;
   groupBus: ToneAudioNodeLike;
   merge: ToneAudioNodeLike;
-  masterMultibandCompressor: ToneAudioNodeLike;
+  masterMultibandCompressor: ToneMultibandCompressorLike;
   masterCompressor: ToneAudioNodeLike;
   masterLimiter: ToneAudioNodeLike;
   makeupGain: ToneGainLike;

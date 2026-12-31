@@ -88,6 +88,18 @@ export interface Jam303Parameters extends AudioGraphParameters {
     lowThreshold: AudioParameterDefinition;
     midThreshold: AudioParameterDefinition;
     highThreshold: AudioParameterDefinition;
+    lowAttack: AudioParameterDefinition;
+    lowRelease: AudioParameterDefinition;
+    lowRatio: AudioParameterDefinition;
+    lowKnee: AudioParameterDefinition;
+    midAttack: AudioParameterDefinition;
+    midRelease: AudioParameterDefinition;
+    midRatio: AudioParameterDefinition;
+    midKnee: AudioParameterDefinition;
+    highAttack: AudioParameterDefinition;
+    highRelease: AudioParameterDefinition;
+    highRatio: AudioParameterDefinition;
+    highKnee: AudioParameterDefinition;
   };
   compressor: {
     threshold: AudioParameterDefinition;
@@ -330,6 +342,126 @@ export const parameters: Jam303Parameters = {
         min: -100,
         max: 0,
         displayValueUnit: 'db',
+      },
+    },
+    lowAttack: {
+      value: 0.012,
+      deviceParameter: 'low.attack.value',
+      range: {
+        min: 0.0001,
+        max: 0.1,
+        step: 0.0001,
+        displayValueMultiplier: 1000,
+        displayValueUnit: 'ms',
+      },
+    },
+    lowRelease: {
+      value: 0.18,
+      deviceParameter: 'low.release.value',
+      range: {
+        min: 0.01,
+        max: 1,
+        step: 0.005,
+        displayValueMultiplier: 1000,
+        displayValueUnit: 'ms',
+      },
+    },
+    lowRatio: {
+      value: 4,
+      deviceParameter: 'low.ratio.value',
+      range: {
+        min: 1,
+        max: 20,
+        step: 0.1,
+      },
+    },
+    lowKnee: {
+      value: 6,
+      deviceParameter: 'low.knee.value',
+      range: {
+        min: 0,
+        max: 24,
+        step: 0.5,
+      },
+    },
+    midAttack: {
+      value: 0.008,
+      deviceParameter: 'mid.attack.value',
+      range: {
+        min: 0.0001,
+        max: 0.1,
+        step: 0.0001,
+        displayValueMultiplier: 1000,
+        displayValueUnit: 'ms',
+      },
+    },
+    midRelease: {
+      value: 0.15,
+      deviceParameter: 'mid.release.value',
+      range: {
+        min: 0.01,
+        max: 1,
+        step: 0.005,
+        displayValueMultiplier: 1000,
+        displayValueUnit: 'ms',
+      },
+    },
+    midRatio: {
+      value: 3,
+      deviceParameter: 'mid.ratio.value',
+      range: {
+        min: 1,
+        max: 20,
+        step: 0.1,
+      },
+    },
+    midKnee: {
+      value: 4,
+      deviceParameter: 'mid.knee.value',
+      range: {
+        min: 0,
+        max: 24,
+        step: 0.5,
+      },
+    },
+    highAttack: {
+      value: 0.004,
+      deviceParameter: 'high.attack.value',
+      range: {
+        min: 0.0001,
+        max: 0.1,
+        step: 0.0001,
+        displayValueMultiplier: 1000,
+        displayValueUnit: 'ms',
+      },
+    },
+    highRelease: {
+      value: 0.11,
+      deviceParameter: 'high.release.value',
+      range: {
+        min: 0.01,
+        max: 1,
+        step: 0.005,
+        displayValueMultiplier: 1000,
+        displayValueUnit: 'ms',
+      },
+    },
+    highRatio: {
+      value: 2.5,
+      deviceParameter: 'high.ratio.value',
+      range: {
+        min: 1,
+        max: 20,
+        step: 0.1,
+      },
+    },
+    highKnee: {
+      value: 3,
+      deviceParameter: 'high.knee.value',
+      range: {
+        min: 0,
+        max: 24,
+        step: 0.5,
       },
     },
   },

@@ -115,7 +115,7 @@ test('ParameterCcBridge preserves all Jam303 hardware MIDI CCs and fits within 1
   const bridge = new ParameterCcBridge(parameters);
 
   assert.ok(bridge.specs.length > 0 && bridge.specs.length <= MAX_CC_SLOTS);
-  assert.equal(bridge.specs.length, 31);
+  assert.equal(bridge.specs.length, 43);
 
   // Verify multibandCompressor parameter definitions & device bindings
   assert.deepEqual(parameters.multibandCompressor.lowFrequency, {
@@ -143,6 +143,18 @@ test('ParameterCcBridge preserves all Jam303 hardware MIDI CCs and fits within 1
     deviceParameter: 'high.threshold.value',
     range: { min: -100, max: 0, displayValueUnit: 'db' },
   });
+  assert.equal(parameters.multibandCompressor.lowAttack.deviceParameter, 'low.attack.value');
+  assert.equal(parameters.multibandCompressor.lowRelease.deviceParameter, 'low.release.value');
+  assert.equal(parameters.multibandCompressor.lowRatio.deviceParameter, 'low.ratio.value');
+  assert.equal(parameters.multibandCompressor.lowKnee.deviceParameter, 'low.knee.value');
+  assert.equal(parameters.multibandCompressor.midAttack.deviceParameter, 'mid.attack.value');
+  assert.equal(parameters.multibandCompressor.midRelease.deviceParameter, 'mid.release.value');
+  assert.equal(parameters.multibandCompressor.midRatio.deviceParameter, 'mid.ratio.value');
+  assert.equal(parameters.multibandCompressor.midKnee.deviceParameter, 'mid.knee.value');
+  assert.equal(parameters.multibandCompressor.highAttack.deviceParameter, 'high.attack.value');
+  assert.equal(parameters.multibandCompressor.highRelease.deviceParameter, 'high.release.value');
+  assert.equal(parameters.multibandCompressor.highRatio.deviceParameter, 'high.ratio.value');
+  assert.equal(parameters.multibandCompressor.highKnee.deviceParameter, 'high.knee.value');
 
   // Verify compressor.release maps to release.value (regression guard for legacy typo)
   assert.equal(parameters.compressor.release.deviceParameter, 'release.value');
@@ -218,17 +230,46 @@ test('midiNoteToName converts MIDI note numbers accurately with clamping', () =>
   assert.equal(midiNoteToName(200), 'G9');
 });
 
-test('Jam303 SOUND tab places Multiband Compressor group before Compressor', () => {
+test('Jam303 SOUND tab places interactive Multiband Compressor UI with per-band reduction bars and knobs before Compressor', () => {
   const html = fs.readFileSync(
     fileURLToPath(new URL('../apps/jam303/index.html', import.meta.url)),
     'utf8',
   );
   const mbIdx = html.indexOf('id="multibandCompressor"');
-  const mbKnobsIdx = html.indexOf('id="multibandCompressor-knobs"');
   const compIdx = html.indexOf('id="compressor"');
 
   assert.ok(mbIdx >= 0, 'Expected #multibandCompressor div in jam303/index.html');
-  assert.ok(mbKnobsIdx > mbIdx, 'Expected #multibandCompressor-knobs inside #multibandCompressor');
-  assert.ok(compIdx > mbKnobsIdx, 'Expected #multibandCompressor to appear before #compressor');
+  assert.ok(compIdx > mbIdx, 'Expected #multibandCompressor to appear before #compressor');
+
+  const mbSection = html.slice(mbIdx, compIdx);
+  for (const requiredId of [
+    'mb-led-strip',
+    'mb-meter-bay',
+    'mb-band-low',
+    'mb-band-mid',
+    'mb-band-high',
+    'mb-meter-low',
+    'mb-meter-mid',
+    'mb-meter-high',
+    'mb-xover-1',
+    'mb-xover-2',
+    'multibandCompressor.lowAttack',
+    'multibandCompressor.lowRelease',
+    'multibandCompressor.lowRatio',
+    'multibandCompressor.lowKnee',
+    'multibandCompressor.midAttack',
+    'multibandCompressor.midRelease',
+    'multibandCompressor.midRatio',
+    'multibandCompressor.midKnee',
+    'multibandCompressor.highAttack',
+    'multibandCompressor.highRelease',
+    'multibandCompressor.highRatio',
+    'multibandCompressor.highKnee',
+  ]) {
+    assert.ok(
+      mbSection.includes(`id="${requiredId}"`),
+      `Expected #${requiredId} inside #multibandCompressor`,
+    );
+  }
 });
 
