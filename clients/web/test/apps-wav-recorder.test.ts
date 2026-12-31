@@ -13,7 +13,11 @@ import {
   createWebAudioCaptureBackend,
   encodePcmToWav,
   encodePcmToWavBlob,
+  formatFileSize,
   formatRecordingDuration,
+  sanitizeWavFilename,
+  saveWavToDisk,
+  showSaveRecordingDialog,
   type PcmCaptureBackend,
   type PcmCaptureChunk,
   type RecordedWavResult,
@@ -640,13 +644,316 @@ test('JamSessionBridge integrates LiveWavRecorder for both armed-before-play and
   assert.equal(fakeBackend.disposed, true);
 });
 
-test('all five JamConnect demo apps link the shared Record to WAV button cleanly in markup and wiring', () => {
+test('sanitizeWavFilename and formatFileSize format and sanitize values safely', () => {
+  assert.equal(sanitizeWavFilename('my-acid-jam', 'fallback.wav'), 'my-acid-jam.wav');
+  assert.equal(sanitizeWavFilename('acid.WAV', 'fallback.wav'), 'acid.WAV');
+  assert.equal(sanitizeWavFilename(' ../evil:name*? ', 'fallback.wav'), 'evilname.wav');
+  assert.equal(sanitizeWavFilename('   ', 'jam303-124bpm.wav'), 'jam303-124bpm.wav');
+
+  assert.equal(formatFileSize(0), '0 B');
+  assert.equal(formatFileSize(512), '512 B');
+  assert.equal(formatFileSize(1024 * 420), '420 KB');
+  assert.equal(formatFileSize(1024 * 1024 * 2.5), '2.5 MB');
+});
+
+test('saveWavToDisk uses File System Access showSaveFilePicker when available and handles cancel/fallback', async () => {
+  const wavBlob = encodePcmToWavBlob([new Float32Array([0.5])], [new Float32Array([-0.5])], 48000);
+
+  // 1. Native picker writes blob cleanly
+  const writtenBlobs: Blob[] = [];
+  let closed = false;
+  let capturedSuggestedName = '';
+  const pickerWin = {
+    async showSaveFilePicker(opts: { suggestedName?: string }) {
+      capturedSuggestedName = opts.suggestedName ?? '';
+      return {
+        async createWritable() {
+          return {
+            async write(data: Blob) {
+              writtenBlobs.push(data);
+            },
+            async close() {
+              closed = true;
+            },
+          };
+        },
+      };
+    },
+  } as unknown as Window;
+
+  const pickerOutcome = await saveWavToDisk(wavBlob, 'my-live-take', { win: pickerWin });
+  assert.equal(pickerOutcome, 'picker');
+  assert.equal(capturedSuggestedName, 'my-live-take.wav');
+  assert.equal(writtenBlobs.length, 1);
+  assert.equal(closed, true);
+
+  // 2. User cancels OS picker -> returns 'cancelled' without fallback download
+  let anchorClicks = 0;
+  const fakeDoc = {
+    body: {
+      appendChild() {},
+    },
+    createElement() {
+      return {
+        href: '',
+        download: '',
+        style: {},
+        click() {
+          anchorClicks += 1;
+        },
+        remove() {},
+      };
+    },
+  } as unknown as Document;
+
+  const cancelWin = {
+    async showSaveFilePicker() {
+      const err = new Error('User cancelled');
+      err.name = 'AbortError';
+      throw err;
+    },
+  } as unknown as Window;
+
+  const cancelOutcome = await saveWavToDisk(wavBlob, 'take.wav', { win: cancelWin, doc: fakeDoc });
+  assert.equal(cancelOutcome, 'cancelled');
+  assert.equal(anchorClicks, 0);
+
+  // 3. No showSaveFilePicker (e.g. Edge Android / Firefox / Safari) -> triggers <a download> synchronously
+  const noPickerWin = {} as unknown as Window;
+  const fallbackOutcome = await saveWavToDisk(wavBlob, 'mobile-take', {
+    win: noPickerWin,
+    doc: fakeDoc,
+  });
+  assert.equal(fallbackOutcome, 'download');
+  assert.equal(anchorClicks, 1);
+});
+
+test('showSaveRecordingDialog renders preview, editable filename, Save to Disk action, and cleans up on close', async () => {
+  interface MiniNode {
+    tag: string;
+    className: string;
+    textContent: string;
+    value: string;
+    type: string;
+    src: string;
+    controls: boolean;
+    dataset: Record<string, string>;
+    attributes: Record<string, string>;
+    children: MiniNode[];
+    removed: boolean;
+    paused: boolean;
+    listeners: Map<string, Set<(ev?: unknown) => void>>;
+    appendChild(child: MiniNode): MiniNode;
+    remove(): void;
+    pause(): void;
+    setAttribute(k: string, v: string): void;
+    addEventListener(type: string, cb: (ev?: unknown) => void): void;
+    dispatch(type: string, ev?: unknown): void;
+  }
+
+  const makeNode = (tag: string): MiniNode => {
+    const node: MiniNode = {
+      tag,
+      className: '',
+      textContent: '',
+      value: '',
+      type: '',
+      src: '',
+      controls: false,
+      dataset: {},
+      attributes: {},
+      children: [],
+      removed: false,
+      paused: false,
+      listeners: new Map(),
+      appendChild(child: MiniNode) {
+        node.children.push(child);
+        return child;
+      },
+      remove() {
+        node.removed = true;
+      },
+      pause() {
+        node.paused = true;
+      },
+      setAttribute(k: string, v: string) {
+        node.attributes[k] = v;
+      },
+      addEventListener(type: string, cb: (ev?: unknown) => void) {
+        let set = node.listeners.get(type);
+        if (!set) {
+          set = new Set();
+          node.listeners.set(type, set);
+        }
+        set.add(cb);
+      },
+      dispatch(type: string, ev?: unknown) {
+        for (const cb of node.listeners.get(type) ?? []) {
+          cb(ev);
+        }
+      },
+    };
+    return node;
+  };
+
+  const body = makeNode('body');
+  const created: MiniNode[] = [];
+  const docListeners = new Map<string, Set<(ev?: unknown) => void>>();
+  const fakeDoc = {
+    body,
+    createElement(tag: string) {
+      const n = makeNode(tag);
+      created.push(n);
+      return n;
+    },
+    addEventListener(type: string, cb: (ev?: unknown) => void) {
+      let set = docListeners.get(type);
+      if (!set) {
+        set = new Set();
+        docListeners.set(type, set);
+      }
+      set.add(cb);
+    },
+    removeEventListener(type: string, cb: (ev?: unknown) => void) {
+      docListeners.get(type)?.delete(cb);
+    },
+  } as unknown as Document;
+
+  const wavBlob = encodePcmToWavBlob([new Float32Array(4800)], [new Float32Array(4800)], 48000);
+  const result: RecordedWavResult = {
+    blob: wavBlob,
+    filename: 'jam303-124bpm-20261231-233417.wav',
+    durationSec: 0.1,
+    sampleRate: 48000,
+    frameCount: 4800,
+  };
+
+  const savedCalls: Array<{ blob: Blob; filename: string }> = [];
+  let closedCallbackFired = false;
+
+  const handle = showSaveRecordingDialog(result, {
+    doc: fakeDoc,
+    onSave: async (blob, filename) => {
+      savedCalls.push({ blob, filename });
+      return 'download' as const;
+    },
+    onClose: () => {
+      closedCallbackFired = true;
+    },
+  });
+
+  assert.equal(body.children.length, 1);
+  const audioEl = created.find((n) => n.tag === 'audio');
+  assert.ok(audioEl && audioEl.controls === true, 'dialog should render <audio controls> preview');
+
+  const inputEl = created.find((n) => n.tag === 'input');
+  assert.ok(inputEl);
+  assert.equal(inputEl.value, result.filename);
+  inputEl.value = 'acid-live-take';
+
+  const saveBtn = created.find((n) => n.dataset.jcSaveAction === 'save');
+  const discardBtn = created.find((n) => n.dataset.jcSaveAction === 'discard');
+  const statusEl = created.find((n) => n.className === 'jc-save-modal-status');
+  assert.ok(saveBtn && discardBtn && statusEl);
+
+  saveBtn.dispatch('click');
+  await new Promise((r) => setTimeout(r, 10));
+
+  assert.equal(savedCalls.length, 1);
+  assert.equal(savedCalls[0].filename, 'acid-live-take.wav');
+  assert.equal(inputEl.value, 'acid-live-take.wav');
+  assert.match(statusEl.textContent, /Saved acid-live-take\.wav/);
+  assert.equal(discardBtn.textContent, 'Done');
+
+  handle.close();
+  assert.equal(body.children[0].removed, true);
+  assert.equal(audioEl.paused, true);
+  assert.equal(closedCallbackFired, true);
+});
+
+test('createWebAudioCaptureBackend uses Tone.getContext() AudioWorklet helpers under Tone.js 15', async () => {
+  const globalObj = globalThis as unknown as { Tone?: unknown };
+  const prevTone = globalObj.Tone;
+
+  const addedModules: string[] = [];
+  const createdWorklets: Array<{ name: string; options?: AudioWorkletNodeOptions }> = [];
+  const postedMessages: unknown[] = [];
+
+  const fakeWorkletNode = {
+    port: {
+      onmessage: null as ((ev: MessageEvent) => void) | null,
+      postMessage(msg: unknown) {
+        postedMessages.push(msg);
+        const typed = msg as { type?: string };
+        if (typed.type === 'stop') {
+          fakeWorkletNode.port.onmessage?.({
+            data: {
+              type: 'chunk',
+              left: new Float32Array([0.4, -0.4]),
+              right: new Float32Array([-0.4, 0.4]),
+            },
+          } as MessageEvent);
+          fakeWorkletNode.port.onmessage?.({ data: { type: 'stopped' } } as MessageEvent);
+        }
+      },
+    },
+    connect() {},
+    disconnect() {},
+  };
+
+  const fakeRawCtx = {
+    sampleRate: 48000,
+    destination: { id: 'dest' },
+    createGain() {
+      return { gain: { value: 1 }, connect() {}, disconnect() {} };
+    },
+  } as unknown as AudioContext;
+
+  const fakeSource = {
+    connect() {},
+    disconnect() {},
+  } as unknown as AudioNode;
+
+  globalObj.Tone = {
+    getContext() {
+      return {
+        rawContext: fakeRawCtx,
+        async addAudioWorkletModule(url: string) {
+          addedModules.push(url);
+        },
+        createAudioWorkletNode(name: string, options?: AudioWorkletNodeOptions) {
+          createdWorklets.push({ name, options });
+          return fakeWorkletNode;
+        },
+      };
+    },
+  };
+
+  try {
+    const backend = await createWebAudioCaptureBackend(fakeRawCtx, fakeSource);
+    assert.equal(addedModules.length, 1);
+    assert.equal(createdWorklets.length, 1);
+    assert.equal(createdWorklets[0].name, 'jamconnect-wav-recorder-processor');
+
+    backend.start(1.5);
+    const chunks = await backend.stop();
+    assert.equal(chunks.length, 1);
+    assert.equal(chunks[0].left.length, 2);
+    assert.deepEqual(postedMessages[0], { type: 'start', startTimeSec: 1.5 });
+
+    backend.dispose();
+  } finally {
+    globalObj.Tone = prevTone;
+  }
+});
+
+test('all five JamConnect demo apps link compact stacked PLAY/REC buttons cleanly in markup and wiring', () => {
   const jamConnectApps = [
-    { name: 'jam303', path: '../apps/jam303/index.html', id: 'record-btn' },
-    { name: 'jam909', path: '../apps/jam909/index.html', id: 'record-btn' },
-    { name: 'jamFM', path: '../apps/jamFM/index.html', id: 'record-btn' },
-    { name: 'jamBREAKZ', path: '../apps/jamBREAKZ/index.html', id: 'btn-record' },
-    { name: 'jamBASS', path: '../apps/jamBASS/index.html', id: 'btn-record' },
+    { name: 'jam303', path: '../apps/jam303/index.html', id: 'record-btn', playId: 'play-btn' },
+    { name: 'jam909', path: '../apps/jam909/index.html', id: 'record-btn', playId: 'play-btn' },
+    { name: 'jamFM', path: '../apps/jamFM/index.html', id: 'record-btn', playId: 'play-btn' },
+    { name: 'jamBREAKZ', path: '../apps/jamBREAKZ/index.html', id: 'btn-record', playId: 'btn-play' },
+    { name: 'jamBASS', path: '../apps/jamBASS/index.html', id: 'btn-record', playId: 'btn-play' },
   ];
 
   for (const app of jamConnectApps) {
@@ -655,6 +962,16 @@ test('all five JamConnect demo apps link the shared Record to WAV button cleanly
     assert.ok(html.includes('jc-record-btn'), `${app.name} should apply shared jc-record-btn class`);
     assert.ok(html.includes('jc-record-dot'), `${app.name} should include shared jc-record-dot`);
     assert.ok(html.includes('jc-record-label'), `${app.name} should include shared jc-record-label`);
+
+    // Verify PLAY and REC are stacked in a vertical flex-col column (REC directly under PLAY)
+    const playIdx = html.indexOf(`id="${app.playId}"`);
+    const recIdx = html.indexOf(`id="${app.id}"`);
+    assert.ok(playIdx > 0 && recIdx > playIdx, `${app.name} should place REC after PLAY`);
+    const precedingChunk = html.slice(Math.max(0, playIdx - 160), playIdx);
+    assert.ok(
+      precedingChunk.includes('flex-col'),
+      `${app.name} should stack PLAY and REC inside a flex-col container`,
+    );
   }
 
   const breakzApp = readFileSync(

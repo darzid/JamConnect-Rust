@@ -2,7 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-12-25
-- **Related Issues:** `#64`, `#65`, `#66`, `#67`, `#74`, `#75`, `#76`, `#81`, `#105`, `#112`
+- **Related Issues:** `#64`, `#65`, `#66`, `#67`, `#74`, `#75`, `#76`, `#81`, `#105`, `#112`, `#115`
 
 ## Context
 The original `darzid/JamConnectDemoApps` repository hosts **Jam303**, **Jam909**, and **JamFM** (inheriting legacy `JamConnectApp`), plus standalone Tone.js apps **JamBREAKZ** and **JamBASS**, all built on legacy PeerJS, runtime SystemJS + TS4 transpilation, `qrcodejs`, `html5-qrcode`, `eruda`, and `Tone.Transport`-driven sync. Migrating each app independently would duplicate `JamConnector` session wiring, QR/text-blob pairing, latency compensation, parameter control consent, and Audio Mixer UI across five codebases.
@@ -54,11 +54,12 @@ The original `darzid/JamConnectDemoApps` repository hosts **Jam303**, **Jam909**
    - **Outgoing MIDI:** `ClockLookaheadScheduler` drives 24-PPQN Timing Clock (`0xF8`), Start (`0xFA`, shifted `-0.1 ms` before pulse 0), mid-song SPP (`0xF2`) + Continue (`0xFB`), and Stop (`0xFC`, flushing active notes first) in both offline and connected JamConnect sessions, offset by the per-app MIDI Latency Compensation slider. Sequencer/live notes and parameter changes (7-bit CC via `ParameterCcBridge`) are sent to the selected MIDI Output with AudioContext-to-Web-MIDI timestamp conversion.
    - **Incoming MIDI:** Handles 1-byte System Real-Time messages (`0xFA` Start, `0xFB` Continue, `0xFC` Stop, `0xF8` 24-PPQN Clock with smoothed BPM estimation and outlier filtering) as well as channel Note On/Off (`0x90`/`0x80`) and Control Change (`0xB0`), with loopback and CC echo suppression so hardware input never feeds back into the same output port.
 
-9. **Shared Live Record-to-WAV Capture (`#112`, `clients/web/apps/shared/wav-recorder.ts`):**
+9. **Shared Live Record-to-WAV Capture (`#112`, `#115`, `clients/web/apps/shared/wav-recorder.ts`):**
    - Captures real-time stereo PCM directly from each app's active Web Audio master tap (`AudioGraphBase.getMixerSourceNode()` for Jam303/Jam909/JamFM, and `MasterAudioTap.getMixerSourceNode()` for JamBREAKZ/JamBASS) — never an `OfflineAudioContext` — so live knob tweaks, fills, and FX changes are recorded faithfully.
-   - Uses an inline `AudioWorkletProcessor` (`jamconnect-wav-recorder-processor`) routed through a silent zero-gain sink for sample-accurate start slicing without main-thread glitches, with an automatic `ScriptProcessorNode` fallback for non-secure HTTP LAN contexts.
-   - Owned and wired centrally in `JamConnectApp` and `JamSessionBridge` (coupled to `ClockLookaheadScheduler`'s `onPlayingChanged` and `onStep` hooks): arming while stopped starts capture immediately when Play triggers (local, remote JamConnect, or MIDI Start), while pressing Record during playback queues capture (`waiting` / `BAR 1`) to start sample-accurately on the next bar boundary (`stepIdx === 0`), latching onto an upcoming lookahead Step 1 when lead time permits. Stopping via Record (while playback continues) or Stop encodes 16-bit stereo RIFF/WAVE PCM (`encodePcmToWav`) and triggers browser download.
-   - Individual apps only link the Record button markup (`#record-btn` / `#btn-record` with shared `.jc-record-btn` CSS states).
+   - Uses an inline `AudioWorkletProcessor` (`jamconnect-wav-recorder-processor`) loaded through `Tone.getContext().addAudioWorkletModule()` / `createAudioWorkletNode()` under Tone.js 15's `standardized-audio-context` (or native `AudioWorkletNode` when standalone), routed through a silent zero-gain sink for sample-accurate start slicing, with an automatic `ScriptProcessorNode` fallback for non-secure HTTP LAN contexts.
+   - Owned and wired centrally in `JamConnectApp` and `JamSessionBridge` (coupled to `ClockLookaheadScheduler`'s `onPlayingChanged` and `onStep` hooks): arming while stopped starts capture immediately when Play triggers (local, remote JamConnect, or MIDI Start), while pressing Record during playback queues capture (`waiting` / `BAR 1`) to start sample-accurately on the next bar boundary (`stepIdx === 0`), latching onto an upcoming lookahead Step 1 when lead time permits.
+   - Stopping via Record (while playback continues) or Stop encodes 16-bit stereo RIFF/WAVE PCM (`encodePcmToWav`) and opens the shared **Save Recording** dialog (`showSaveRecordingDialog`) with `<audio controls>` playback preview, editable filename, and a user-gesture **Save to Disk** action (`saveWavToDisk`: native File System Access `showSaveFilePicker` when supported, with synchronous `<a download>` fallback for mobile browsers).
+   - Individual apps stack compact half-height PLAY/STOP above REC (`#record-btn` / `#btn-record` with shared `.jc-record-btn` CSS states) so horizontal sliders retain full width on mobile screens.
 
 ## Consequences
 - Adding or updating sync, consent, mixer, hibernation, hardware MIDI, live WAV recording, or pairing behavior updates all five migrated apps from a single shared module.

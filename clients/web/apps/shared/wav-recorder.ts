@@ -45,6 +45,12 @@ export interface AudioTapSource {
 
 export type RecorderStateListener = (state: RecorderState, elapsedSec: number) => void;
 
+export type SaveWavOutcome = 'picker' | 'download' | 'cancelled';
+
+export interface SaveRecordingDialogHandle {
+  close(): void;
+}
+
 export interface LiveWavRecorderOptions {
   appName: string;
   ensureAudioReady: () => Promise<void> | void;
@@ -59,13 +65,20 @@ export interface LiveWavRecorderOptions {
   scheduleUiAt?: (audioTimeSec: number, callback: () => void) => () => void;
   /** Optional capture backend factory (defaults to `createWebAudioCaptureBackend`). */
   createCaptureBackend?: (ctx: AudioContext, sourceNode: AudioNode) => Promise<PcmCaptureBackend>;
-  /** Optional download hook (defaults to `triggerWavDownload`). */
+  /**
+   * Optional direct download override (used in tests or headless integrations).
+   * When omitted in a browser with `document.body`, finishing a recording opens
+   * the shared Save Recording dialog so the user can preview and click Save to Disk.
+   */
   downloadWav?: (blob: Blob, filename: string) => void;
-  /** Optional callback fired whenever a WAV recording finishes and is saved. */
+  /** Optional custom dialog presenter override (defaults to `showSaveRecordingDialog`). */
+  presentRecording?: (result: RecordedWavResult) => SaveRecordingDialogHandle | void;
+  /** Optional callback fired whenever a WAV recording finishes and is ready/saved. */
   onSaved?: (result: RecordedWavResult) => void;
   /** Optional callback fired if recording initialization or saving fails. */
   onError?: (error: Error) => void;
   doc?: Document;
+  win?: Window;
 }
 
 const WORKLET_PROCESSOR_NAME = 'jamconnect-wav-recorder-processor';
@@ -265,6 +278,29 @@ export function formatRecordingDuration(seconds: number): string {
 }
 
 /**
+ * Sanitizes a user-edited WAV filename, removing unsafe path characters and
+ * guaranteeing a `.wav` file extension.
+ */
+export function sanitizeWavFilename(input: string, fallback: string): string {
+  const cleaned = input
+    .replace(/[\u0000-\u001f<>:"/\\|?*]+/g, '')
+    .trim()
+    .replace(/^\.+/, '');
+  const base = cleaned || fallback || 'recording.wav';
+  return /\.wav$/i.test(base) ? base : `${base}.wav`;
+}
+
+/**
+ * Formats a byte size into a compact human-readable label (e.g. `420 KB`, `2.4 MB`).
+ */
+export function formatFileSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+/**
  * Triggers a browser download for a WAV Blob and revokes the object URL cleanly.
  */
 export function triggerWavDownload(blob: Blob, filename: string, doc?: Document): void {
@@ -289,7 +325,289 @@ export function triggerWavDownload(blob: Blob, filename: string, doc?: Document)
   }, 5000);
 }
 
-async function ensureWorkletModuleLoaded(ctx: AudioContext): Promise<void> {
+interface SaveFilePickerWritableLike {
+  write(data: Blob): Promise<void>;
+  close(): Promise<void>;
+}
+
+interface SaveFilePickerHandleLike {
+  createWritable(): Promise<SaveFilePickerWritableLike>;
+}
+
+type ShowSaveFilePickerFn = (options?: {
+  suggestedName?: string;
+  types?: Array<{ description?: string; accept: Record<string, string[]> }>;
+}) => Promise<SaveFilePickerHandleLike>;
+
+/**
+ * Saves a WAV Blob to disk from a user click gesture.
+ *
+ * Uses the native File System Access API (`showSaveFilePicker`) when available
+ * for an OS "Save As…" dialog, and falls back synchronously to `<a download>`
+ * on mobile/other browsers (such as Edge Android, Chrome Android, Firefox, and Safari).
+ */
+export async function saveWavToDisk(
+  blob: Blob,
+  filename: string,
+  options?: { doc?: Document; win?: Window },
+): Promise<SaveWavOutcome> {
+  const safeName = sanitizeWavFilename(filename, 'recording.wav');
+  const targetWin = (options?.win ?? (typeof window !== 'undefined' ? window : null)) as
+    | (Window & { showSaveFilePicker?: ShowSaveFilePickerFn })
+    | null;
+
+  if (targetWin && typeof targetWin.showSaveFilePicker === 'function') {
+    try {
+      const handle = await targetWin.showSaveFilePicker({
+        suggestedName: safeName,
+        types: [
+          {
+            description: 'WAV Audio',
+            accept: { 'audio/wav': ['.wav'] },
+          },
+        ],
+      });
+      const writable = await handle.createWritable();
+      await writable.write(blob);
+      await writable.close();
+      return 'picker';
+    } catch (err) {
+      if (err && typeof err === 'object' && (err as { name?: string }).name === 'AbortError') {
+        return 'cancelled';
+      }
+      // Fall through to standard browser download if picker is blocked/unsupported.
+    }
+  }
+
+  triggerWavDownload(blob, safeName, options?.doc);
+  return 'download';
+}
+
+let activeSaveDialog: SaveRecordingDialogHandle | null = null;
+
+/**
+ * Displays a shared hardware-styled Save Recording dialog after a live WAV take
+ * finishes, providing audio playback preview, an editable filename, and an explicit
+ * "Save to Disk" button backed by `saveWavToDisk()`.
+ */
+export function showSaveRecordingDialog(
+  result: RecordedWavResult,
+  options?: {
+    doc?: Document;
+    win?: Window;
+    onSave?: (blob: Blob, filename: string) => Promise<SaveWavOutcome> | SaveWavOutcome | void;
+    onClose?: () => void;
+  },
+): SaveRecordingDialogHandle {
+  const targetDoc = options?.doc ?? (typeof document !== 'undefined' ? document : null);
+  if (!targetDoc || !targetDoc.body) {
+    return { close() {} };
+  }
+
+  if (activeSaveDialog) {
+    activeSaveDialog.close();
+    activeSaveDialog = null;
+  }
+
+  const previewUrl =
+    typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function'
+      ? URL.createObjectURL(result.blob)
+      : null;
+
+  const backdrop = targetDoc.createElement('div');
+  backdrop.className = 'jc-save-modal-backdrop';
+  backdrop.setAttribute('role', 'dialog');
+  backdrop.setAttribute('aria-modal', 'true');
+  backdrop.setAttribute('aria-label', 'Save recorded WAV');
+
+  const card = targetDoc.createElement('div');
+  card.className = 'jc-save-modal';
+
+  // Header
+  const header = targetDoc.createElement('div');
+  header.className = 'jc-save-modal-header';
+
+  const titleWrap = targetDoc.createElement('div');
+  titleWrap.className = 'jc-save-modal-title-wrap';
+  const led = targetDoc.createElement('span');
+  led.className = 'jc-save-modal-led';
+  led.setAttribute('aria-hidden', 'true');
+  const title = targetDoc.createElement('h3');
+  title.className = 'jc-save-modal-title';
+  title.textContent = 'RECORDING READY';
+  titleWrap.appendChild(led);
+  titleWrap.appendChild(title);
+
+  const closeX = targetDoc.createElement('button');
+  closeX.type = 'button';
+  closeX.className = 'jc-save-modal-close';
+  closeX.setAttribute('aria-label', 'Close');
+  closeX.textContent = '×';
+  header.appendChild(titleWrap);
+  header.appendChild(closeX);
+
+  // Meta pills
+  const metaRow = targetDoc.createElement('div');
+  metaRow.className = 'jc-save-modal-meta';
+  const khz = (result.sampleRate / 1000).toFixed(result.sampleRate % 1000 === 0 ? 0 : 1);
+  const metaValues = [
+    formatRecordingDuration(result.durationSec),
+    `${khz} kHz · 16-bit Stereo`,
+    formatFileSize(result.blob.size),
+  ];
+  for (const val of metaValues) {
+    const chip = targetDoc.createElement('span');
+    chip.className = 'jc-badge';
+    chip.textContent = val;
+    metaRow.appendChild(chip);
+  }
+
+  // Audio preview
+  const audioEl = targetDoc.createElement('audio');
+  audioEl.className = 'jc-save-modal-audio';
+  audioEl.controls = true;
+  if (previewUrl) {
+    audioEl.src = previewUrl;
+  }
+
+  // Filename input
+  const field = targetDoc.createElement('div');
+  field.className = 'jc-field';
+  const label = targetDoc.createElement('label');
+  label.className = 'jc-label';
+  label.textContent = 'FILENAME';
+  const input = targetDoc.createElement('input');
+  input.type = 'text';
+  input.className = 'jc-input jc-save-modal-filename';
+  input.value = result.filename;
+  input.setAttribute('aria-label', 'WAV filename');
+  field.appendChild(label);
+  field.appendChild(input);
+
+  // Status feedback
+  const statusEl = targetDoc.createElement('div');
+  statusEl.className = 'jc-save-modal-status';
+  statusEl.textContent = '';
+
+  // Action buttons
+  const actions = targetDoc.createElement('div');
+  actions.className = 'jc-save-modal-actions';
+
+  const discardBtn = targetDoc.createElement('button');
+  discardBtn.type = 'button';
+  discardBtn.className = 'jc-btn jc-btn-secondary';
+  discardBtn.dataset.jcSaveAction = 'discard';
+  discardBtn.textContent = 'Discard';
+
+  const saveBtn = targetDoc.createElement('button');
+  saveBtn.type = 'button';
+  saveBtn.className = 'jc-btn jc-btn-primary';
+  saveBtn.dataset.jcSaveAction = 'save';
+  saveBtn.textContent = 'Save to Disk';
+
+  actions.appendChild(discardBtn);
+  actions.appendChild(saveBtn);
+
+  card.appendChild(header);
+  card.appendChild(metaRow);
+  card.appendChild(audioEl);
+  card.appendChild(field);
+  card.appendChild(statusEl);
+  card.appendChild(actions);
+  backdrop.appendChild(card);
+
+  let closed = false;
+  const onKeyDown = (ev: KeyboardEvent): void => {
+    if (ev.key === 'Escape') {
+      ev.preventDefault();
+      handle.close();
+    }
+  };
+
+  const handle: SaveRecordingDialogHandle = {
+    close(): void {
+      if (closed) return;
+      closed = true;
+      try {
+        audioEl.pause?.();
+      } catch {
+        // Ignore pause errors in headless DOMs.
+      }
+      if (previewUrl && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+        try {
+          URL.revokeObjectURL(previewUrl);
+        } catch {
+          // Ignore revoke errors.
+        }
+      }
+      targetDoc.removeEventListener?.('keydown', onKeyDown as EventListener);
+      backdrop.remove();
+      if (activeSaveDialog === handle) {
+        activeSaveDialog = null;
+      }
+      options?.onClose?.();
+    },
+  };
+
+  closeX.addEventListener('click', () => handle.close());
+  discardBtn.addEventListener('click', () => handle.close());
+  backdrop.addEventListener('click', (ev: Event) => {
+    if (ev.target === backdrop) {
+      handle.close();
+    }
+  });
+
+  saveBtn.addEventListener('click', () => {
+    const filename = sanitizeWavFilename(input.value, result.filename);
+    input.value = filename;
+    const saver =
+      options?.onSave ??
+      ((wavBlob: Blob, wavName: string) =>
+        saveWavToDisk(wavBlob, wavName, { doc: targetDoc, win: options?.win }));
+
+    void Promise.resolve(saver(result.blob, filename))
+      .then((outcome) => {
+        if (closed) return;
+        if (outcome === 'cancelled') {
+          statusEl.textContent = 'Save cancelled.';
+          return;
+        }
+        statusEl.textContent = `Saved ${filename}`;
+        discardBtn.textContent = 'Done';
+      })
+      .catch((err: unknown) => {
+        if (closed) return;
+        const msg = err instanceof Error ? err.message : String(err);
+        statusEl.textContent = `Could not save: ${msg}`;
+      });
+  });
+
+  targetDoc.addEventListener?.('keydown', onKeyDown as EventListener);
+  targetDoc.body.appendChild(backdrop);
+  activeSaveDialog = handle;
+  return handle;
+}
+
+function getMatchingToneContext(ctx: AudioContext): ToneContextLike | null {
+  if (typeof Tone === 'undefined' || typeof Tone.getContext !== 'function') {
+    return null;
+  }
+  const toneCtx = Tone.getContext();
+  if (
+    toneCtx &&
+    toneCtx.rawContext === ctx &&
+    typeof toneCtx.addAudioWorkletModule === 'function' &&
+    typeof toneCtx.createAudioWorkletNode === 'function'
+  ) {
+    return toneCtx;
+  }
+  return null;
+}
+
+async function ensureWorkletModuleLoaded(
+  ctx: AudioContext,
+  toneCtx: ToneContextLike | null,
+): Promise<void> {
   if (registeredWorkletContexts.has(ctx)) return;
   let pending = workletRegistrationPromises.get(ctx);
   if (!pending) {
@@ -297,7 +615,11 @@ async function ensureWorkletModuleLoaded(ctx: AudioContext): Promise<void> {
       const blob = new Blob([WORKLET_PROCESSOR_SOURCE], { type: 'application/javascript' });
       const url = URL.createObjectURL(blob);
       try {
-        await ctx.audioWorklet.addModule(url);
+        if (toneCtx?.addAudioWorkletModule) {
+          await toneCtx.addAudioWorkletModule(url);
+        } else {
+          await ctx.audioWorklet.addModule(url);
+        }
         registeredWorkletContexts.add(ctx);
       } finally {
         URL.revokeObjectURL(url);
@@ -316,16 +638,20 @@ async function ensureWorkletModuleLoaded(ctx: AudioContext): Promise<void> {
 async function createAudioWorkletBackend(
   ctx: AudioContext,
   sourceNode: AudioNode,
+  toneCtx: ToneContextLike | null,
 ): Promise<PcmCaptureBackend> {
-  await ensureWorkletModuleLoaded(ctx);
+  await ensureWorkletModuleLoaded(ctx, toneCtx);
 
-  const workletNode = new AudioWorkletNode(ctx, WORKLET_PROCESSOR_NAME, {
+  const nodeOptions: AudioWorkletNodeOptions = {
     numberOfInputs: 1,
     numberOfOutputs: 1,
     channelCount: 2,
     channelCountMode: 'explicit',
     channelInterpretation: 'speakers',
-  });
+  };
+  const workletNode = toneCtx?.createAudioWorkletNode
+    ? toneCtx.createAudioWorkletNode(WORKLET_PROCESSOR_NAME, nodeOptions)
+    : new AudioWorkletNode(ctx, WORKLET_PROCESSOR_NAME, nodeOptions);
   const silentGain = ctx.createGain();
   silentGain.gain.value = 0;
 
@@ -507,13 +833,16 @@ export async function createWebAudioCaptureBackend(
   ctx: AudioContext,
   sourceNode: AudioNode,
 ): Promise<PcmCaptureBackend> {
-  if (
+  const toneCtx = getMatchingToneContext(ctx);
+  const canUseToneWorklet = Boolean(toneCtx);
+  const canUseNativeWorklet =
     typeof AudioWorkletNode !== 'undefined' &&
-    ctx.audioWorklet &&
-    typeof ctx.audioWorklet.addModule === 'function'
-  ) {
+    Boolean(ctx.audioWorklet) &&
+    typeof ctx.audioWorklet.addModule === 'function';
+
+  if (canUseToneWorklet || canUseNativeWorklet) {
     try {
-      return await createAudioWorkletBackend(ctx, sourceNode);
+      return await createAudioWorkletBackend(ctx, sourceNode, toneCtx);
     } catch {
       // Fall through to ScriptProcessorNode fallback.
     }
@@ -537,6 +866,7 @@ export class LiveWavRecorder {
   private _backendPromise: Promise<PcmCaptureBackend | null> | null = null;
   private _backendCtx: AudioContext | null = null;
   private _backendSource: AudioNode | null = null;
+  private _activeDialog: SaveRecordingDialogHandle | null = null;
 
   private _pendingArmStart = false;
   private _captureActive = false;
@@ -706,6 +1036,14 @@ export class LiveWavRecorder {
         if (this._disposed) return null;
         const src = this._opts.getAudioSource();
         if (!src) return null;
+
+        if (src.ctx.state === 'suspended' && typeof src.ctx.resume === 'function') {
+          try {
+            await src.ctx.resume();
+          } catch {
+            // Ignore autoplay restriction errors; Play click will resume.
+          }
+        }
 
         if (this._backend && (this._backendCtx !== src.ctx || this._backendSource !== src.sourceNode)) {
           this._backend.dispose();
@@ -913,11 +1251,6 @@ export class LiveWavRecorder {
       const filename = buildRecordingFilename(this._opts.appName, this._opts.getBpm());
       const durationSec = frameCount / sampleRate;
 
-      const download =
-        this._opts.downloadWav ??
-        ((wavBlob: Blob, wavName: string) => triggerWavDownload(wavBlob, wavName, this._opts.doc));
-      download(blob, filename);
-
       const result: RecordedWavResult = {
         blob,
         filename,
@@ -925,6 +1258,28 @@ export class LiveWavRecorder {
         sampleRate,
         frameCount,
       };
+
+      if (this._opts.downloadWav) {
+        this._opts.downloadWav(blob, filename);
+      } else if (this._opts.presentRecording) {
+        this._activeDialog?.close();
+        this._activeDialog = this._opts.presentRecording(result) ?? null;
+      } else {
+        const targetDoc = this._opts.doc ?? (typeof document !== 'undefined' ? document : null);
+        if (targetDoc?.body) {
+          this._activeDialog?.close();
+          this._activeDialog = showSaveRecordingDialog(result, {
+            doc: targetDoc,
+            win: this._opts.win,
+            onClose: () => {
+              this._activeDialog = null;
+            },
+          });
+        } else {
+          triggerWavDownload(blob, filename, this._opts.doc);
+        }
+      }
+
       this._opts.onSaved?.(result);
       return result;
     } catch (err) {
@@ -980,7 +1335,7 @@ export class LiveWavRecorder {
         titleText = 'Queued — recording starts at the next bar (Step 1). Click to cancel.';
       } else if (state === 'recording') {
         labelText = formatRecordingDuration(elapsedSec);
-        titleText = 'Recording live WAV — click to stop and save (or press Stop)';
+        titleText = 'Recording live WAV — click to stop and open Save to Disk (or press Stop)';
       }
 
       button.title = titleText;
@@ -1004,6 +1359,8 @@ export class LiveWavRecorder {
     this._disposed = true;
     this._clearScheduledUi();
     this._stopElapsedTimer();
+    this._activeDialog?.close();
+    this._activeDialog = null;
     this._pendingArmStart = false;
     this._captureActive = false;
     this._scheduledStartSec = null;

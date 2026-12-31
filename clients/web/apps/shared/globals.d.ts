@@ -67,6 +67,8 @@ interface ToneContextLike {
   rawContext?: AudioContext;
   currentTime?: number;
   createMediaStreamDestination?(): MediaStreamAudioDestinationNode;
+  addAudioWorkletModule?(url: string): Promise<void>;
+  createAudioWorkletNode?(name: string, options?: AudioWorkletNodeOptions): AudioWorkletNode;
   [key: string]: unknown;
 }
 
