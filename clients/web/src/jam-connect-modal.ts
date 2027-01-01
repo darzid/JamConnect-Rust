@@ -922,6 +922,9 @@ const MODAL_STYLES = `
 .jc-perm-label { display: inline-flex; align-items: center; gap: 4px; cursor: pointer; }
 .jc-error { color: #fda4af; background: #4c0519; border: 1px solid #9f1239; border-radius: 6px; padding: 6px 8px; font-size: 12px; }
 .jc-video { width: 100%; max-width: 280px; border-radius: 8px; border: 1px solid #334155; }
+.jc-latency-controls { display: flex; align-items: center; gap: 6px; flex: 1; min-width: 180px; }
+.jc-latency-controls input[type="range"] { flex: 1; min-width: 0; }
+.jc-step-btn { min-width: 28px; height: 28px; padding: 0; display: inline-flex; align-items: center; justify-content: center; font-size: 14px; line-height: 1; flex-shrink: 0; touch-action: manipulation; }
 `;
 
 const BaseElement: typeof HTMLElement =
@@ -1001,7 +1004,11 @@ export class JamConnectModalElement extends BaseElement {
       </div>
       <div id="jc-latency-row" class="jc-row" hidden>
         <label for="jc-latency-slider">Audio Latency Comp: <span id="jc-latency-val">0 ms</span></label>
-        <input id="jc-latency-slider" type="range" min="-200" max="200" step="1" value="0" />
+        <div class="jc-latency-controls">
+          <button id="jc-latency-dec" class="jc-btn jc-btn-secondary jc-step-btn" type="button" aria-label="Decrease audio latency compensation" title="Decrease (-1 ms)">-</button>
+          <input id="jc-latency-slider" type="range" min="-200" max="200" step="1" value="0" />
+          <button id="jc-latency-inc" class="jc-btn jc-btn-secondary jc-step-btn" type="button" aria-label="Increase audio latency compensation" title="Increase (+1 ms)">+</button>
+        </div>
       </div>
       <div id="jc-roster"></div>
     `;
@@ -1085,6 +1092,12 @@ export class JamConnectModalElement extends BaseElement {
     root.getElementById('jc-latency-slider')?.addEventListener('input', (ev) => {
       const target = ev.target as HTMLInputElement;
       this.controller.setAudioLatencyCompMs(Number(target.value));
+    });
+    root.getElementById('jc-latency-dec')?.addEventListener('click', () => {
+      this.controller.setAudioLatencyCompMs(this.controller.getState().audioLatencyCompMs - 1);
+    });
+    root.getElementById('jc-latency-inc')?.addEventListener('click', () => {
+      this.controller.setAudioLatencyCompMs(this.controller.getState().audioLatencyCompMs + 1);
     });
   }
 
@@ -1171,9 +1184,13 @@ export class JamConnectModalElement extends BaseElement {
 
     const latencyRow = root.getElementById('jc-latency-row');
     const latencyVal = root.getElementById('jc-latency-val');
+    const latencySlider = root.getElementById('jc-latency-slider') as HTMLInputElement | null;
     if (latencyRow && latencyVal) {
       latencyRow.hidden = state.role !== 'guest';
       latencyVal.textContent = `${state.audioLatencyCompMs} ms`;
+      if (latencySlider) {
+        latencySlider.value = String(state.audioLatencyCompMs);
+      }
     }
 
     const rosterEl = root.getElementById('jc-roster');

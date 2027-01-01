@@ -259,17 +259,42 @@ main { margin-top: 0pt; }
 .jc-latency-row {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 6px;
 }
-.jc-latency-row input[type="range"] { flex: 1; accent-color: #10b981; }
+.jc-latency-row input[type="range"] { flex: 1; min-width: 0; accent-color: #10b981; }
 .jc-latency-val {
-  min-width: 62px;
+  min-width: 58px;
   text-align: right;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 12px;
   font-weight: 700;
   color: #6ee7b7;
+  font-variant-numeric: tabular-nums;
 }
+.jc-step-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: 6px;
+  border: 1px solid #475569;
+  background: #1e293b;
+  color: #f1f5f9;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 14px;
+  font-weight: 700;
+  line-height: 1;
+  cursor: pointer;
+  flex-shrink: 0;
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: manipulation;
+}
+.jc-step-btn:hover:not(:disabled) { border-color: #38bdf8; }
+.jc-step-btn:active:not(:disabled) { transform: translateY(1px); }
+.jc-step-btn:disabled { opacity: 0.45; cursor: not-allowed; }
 .jc-sync-telemetry {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(95px, 1fr));
@@ -426,7 +451,36 @@ main { margin-top: 0pt; }
   font-weight: 700;
   cursor: pointer;
 }
+.jc-mixer-delay-controls {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  width: 100%;
+}
+.jc-mixer-delay-step {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border-radius: 4px;
+  border: 1px solid #334155;
+  background: #1e293b;
+  color: #e2e8f0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1;
+  cursor: pointer;
+  flex-shrink: 0;
+  user-select: none;
+  touch-action: manipulation;
+}
+.jc-mixer-delay-step:hover { border-color: #38bdf8; }
 .jc-mixer-delay-slider {
+  flex: 1;
+  min-width: 0;
   width: 100%;
   accent-color: #38bdf8;
   cursor: pointer;
@@ -705,6 +759,28 @@ button.jc-record-btn[data-record-state="recording"] .jc-record-dot {
 .jc-save-modal-actions .jc-btn {
   padding: 8px 14px;
   font-size: 12px;
+}
+
+/* Shared Tap-Tempo Label Blink Animation (Jam303, Jam909, JamFM) */
+@keyframes jc-tempo-blink {
+  0%, 50% {
+    color: #facc15;
+    text-shadow: 0 0 6px rgba(250, 204, 21, 0.75);
+  }
+  100% {
+    color: inherit;
+    text-shadow: none;
+  }
+}
+
+#tempo-label {
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: manipulation;
+}
+
+#tempo-label.beat {
+  animation: jc-tempo-blink 0.2s steps(1, start);
 }
 
 

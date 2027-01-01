@@ -106,7 +106,9 @@ export class JamTabController {
   private _guestBtn: HTMLButtonElement | null = null;
   private _disconnectBtn: HTMLButtonElement | null = null;
   private _errorBox: HTMLElement | null = null;
+  private _latencyDecBtn: HTMLButtonElement | null = null;
   private _latencySlider: HTMLInputElement | null = null;
+  private _latencyIncBtn: HTMLButtonElement | null = null;
   private _latencyVal: HTMLElement | null = null;
   private _syncSection: HTMLElement | null = null;
   private _syncRttEl: HTMLElement | null = null;
@@ -351,6 +353,24 @@ export class JamTabController {
     const latencySection = el('div', 'jc-section');
     latencySection.appendChild(el('span', 'jc-label', 'Audio Latency Compensation (-200..+200 ms)'));
     const latencyRow = el('div', 'jc-latency-row');
+
+    const applyLatencyComp = (nextMs: number): void => {
+      const clamped = clampAudioLatencyCompMs(nextMs);
+      if (this._latencySlider) this._latencySlider.value = String(clamped);
+      if (this._latencyVal) this._latencyVal.textContent = formatLatencyCompMs(clamped);
+      this._callbacks.onLatencyCompChanged(clamped);
+    };
+
+    this._latencyDecBtn = el('button', 'jc-step-btn', '-');
+    this._latencyDecBtn.type = 'button';
+    this._latencyDecBtn.dataset.jcAction = 'latency-dec';
+    this._latencyDecBtn.setAttribute('aria-label', 'Decrease audio latency compensation');
+    this._latencyDecBtn.title = 'Decrease audio latency compensation (-1 ms)';
+    this._latencyDecBtn.addEventListener('click', () => {
+      const current = Number(this._latencySlider?.value ?? 0);
+      applyLatencyComp(current - 1);
+    });
+
     this._latencySlider = el('input');
     this._latencySlider.type = 'range';
     this._latencySlider.min = String(MIN_AUDIO_LATENCY_COMP_MS);
@@ -359,13 +379,27 @@ export class JamTabController {
     this._latencySlider.value = '0';
     this._latencySlider.dataset.jcLatencySlider = 'true';
     this._latencySlider.setAttribute('aria-label', 'Audio Latency Compensation (ms)');
-    this._latencyVal = el('span', 'jc-latency-val', '0 ms');
     this._latencySlider.addEventListener('input', () => {
-      const val = clampAudioLatencyCompMs(Number(this._latencySlider!.value));
-      this._latencyVal!.textContent = formatLatencyCompMs(val);
-      this._callbacks.onLatencyCompChanged(val);
+      applyLatencyComp(Number(this._latencySlider!.value));
     });
-    latencyRow.append(this._latencySlider, this._latencyVal);
+
+    this._latencyIncBtn = el('button', 'jc-step-btn', '+');
+    this._latencyIncBtn.type = 'button';
+    this._latencyIncBtn.dataset.jcAction = 'latency-inc';
+    this._latencyIncBtn.setAttribute('aria-label', 'Increase audio latency compensation');
+    this._latencyIncBtn.title = 'Increase audio latency compensation (+1 ms)';
+    this._latencyIncBtn.addEventListener('click', () => {
+      const current = Number(this._latencySlider?.value ?? 0);
+      applyLatencyComp(current + 1);
+    });
+
+    this._latencyVal = el('span', 'jc-latency-val', '0 ms');
+    latencyRow.append(
+      this._latencyDecBtn,
+      this._latencySlider,
+      this._latencyIncBtn,
+      this._latencyVal,
+    );
     latencySection.appendChild(latencyRow);
     wrap.appendChild(latencySection);
 
@@ -1716,6 +1750,18 @@ export class JamTabController {
       delayResetBtn.textContent = formatDelayMs(ch.delayMs);
       delayHeader.append(delayTitle, delayResetBtn);
 
+      const delayControls = document.createElement('div');
+      delayControls.className = 'jc-mixer-delay-controls';
+
+      const delayDecBtn = document.createElement('button');
+      delayDecBtn.type = 'button';
+      delayDecBtn.className = 'jc-mixer-delay-step';
+      delayDecBtn.dataset.jcAction = 'delay-dec';
+      delayDecBtn.dataset.channelId = ch.id;
+      delayDecBtn.setAttribute('aria-label', `Decrease ${ch.label} Track Delay`);
+      delayDecBtn.title = 'Decrease track delay (-1 ms)';
+      delayDecBtn.textContent = '-';
+
       const delaySliderEl = document.createElement('input');
       delaySliderEl.type = 'range';
       delaySliderEl.className = 'jc-mixer-delay-slider';
@@ -1726,16 +1772,35 @@ export class JamTabController {
       delaySliderEl.value = String(ch.delayMs);
       delaySliderEl.setAttribute('aria-label', `${ch.label} Track Delay (ms)`);
 
-      delaySliderEl.addEventListener('input', () => {
-        const applied = this.mixer.setChannelDelayMs(ch.id, Number(delaySliderEl.value));
-        delayResetBtn.textContent = formatDelayMs(applied);
-      });
-      delayResetBtn.addEventListener('click', () => {
-        const applied = this.mixer.setChannelDelayMs(ch.id, 0);
+      const delayIncBtn = document.createElement('button');
+      delayIncBtn.type = 'button';
+      delayIncBtn.className = 'jc-mixer-delay-step';
+      delayIncBtn.dataset.jcAction = 'delay-inc';
+      delayIncBtn.dataset.channelId = ch.id;
+      delayIncBtn.setAttribute('aria-label', `Increase ${ch.label} Track Delay`);
+      delayIncBtn.title = 'Increase track delay (+1 ms)';
+      delayIncBtn.textContent = '+';
+
+      const applyChannelDelay = (ms: number): void => {
+        const applied = this.mixer.setChannelDelayMs(ch.id, ms);
         delaySliderEl.value = String(applied);
         delayResetBtn.textContent = formatDelayMs(applied);
+      };
+
+      delaySliderEl.addEventListener('input', () => {
+        applyChannelDelay(Number(delaySliderEl.value));
       });
-      delayBox.append(delayHeader, delaySliderEl);
+      delayDecBtn.addEventListener('click', () => {
+        applyChannelDelay(Number(delaySliderEl.value) - 1);
+      });
+      delayIncBtn.addEventListener('click', () => {
+        applyChannelDelay(Number(delaySliderEl.value) + 1);
+      });
+      delayResetBtn.addEventListener('click', () => {
+        applyChannelDelay(0);
+      });
+      delayControls.append(delayDecBtn, delaySliderEl, delayIncBtn);
+      delayBox.append(delayHeader, delayControls);
 
       strip.append(label, dbEl, btns, body, delayBox);
       els.push(strip);

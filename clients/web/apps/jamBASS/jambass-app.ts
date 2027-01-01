@@ -5,6 +5,7 @@ import {
   type MasterAudioTap,
 } from '../shared/jam-session-bridge.ts';
 import type { SavedAppSnapshot } from '../shared/sdk.ts';
+import { bindBpmTextInput, syncBpmTextInput } from '../shared/tempo-controls.ts';
 import type { PatternPayloadState, RemoteMidiNoteInput } from '../shared/types.ts';
 import {
   DynamicEQBand,
@@ -3341,6 +3342,7 @@ function applyBpmToUiAndAudio(bpm: number): void {
   state.bpm = clamped;
   const sliderVal = Math.max(SLIDER_MIN_BPM, Math.min(SLIDER_MAX_BPM, clamped));
   setInputValue('input-bpm', sliderVal);
+  syncBpmTextInput(document.getElementById('input-bpm-val') as HTMLInputElement | null, clamped);
   setText('val-bpm', String(clamped));
   updateHeaderHUD();
   drawSidechainCanvas();
@@ -3373,8 +3375,14 @@ function applyTransportUIState(isPlaying: boolean): void {
 function applyPermissionsToUi(perms: JamSessionPermissions): void {
   const playBtn = document.getElementById('btn-play') as HTMLButtonElement | null;
   const bpmSlider = document.getElementById('input-bpm') as HTMLInputElement | null;
+  const bpmInput = document.getElementById('input-bpm-val') as HTMLInputElement | null;
+  const bpmDec = document.getElementById('btn-bpm-dec') as HTMLButtonElement | null;
+  const bpmInc = document.getElementById('btn-bpm-inc') as HTMLButtonElement | null;
   if (playBtn) playBtn.disabled = !perms.canTransport;
   if (bpmSlider) bpmSlider.disabled = !perms.canTempo;
+  if (bpmInput) bpmInput.disabled = !perms.canTempo;
+  if (bpmDec) bpmDec.disabled = !perms.canTempo;
+  if (bpmInc) bpmInc.disabled = !perms.canTempo;
 }
 
 function updateJamStatusBadges(): void {
@@ -3619,6 +3627,28 @@ function bindUIEvents(): void {
     if (!Number.isFinite(val)) return;
     bridge.setBpm(clampBpmSession(val));
   });
+
+  document.getElementById('btn-bpm-dec')?.addEventListener('click', () => {
+    if (!bridge.permissions.canTempo) return;
+    bridge.setBpm(clampBpmSession(state.bpm - 1));
+  });
+
+  document.getElementById('btn-bpm-inc')?.addEventListener('click', () => {
+    if (!bridge.permissions.canTempo) return;
+    bridge.setBpm(clampBpmSession(state.bpm + 1));
+  });
+
+  const bpmTextInput = document.getElementById('input-bpm-val') as HTMLInputElement | null;
+  if (bpmTextInput) {
+    bindBpmTextInput({
+      input: bpmTextInput,
+      getCurrentBpm: () => state.bpm,
+      minBpm: MIN_SESSION_BPM,
+      maxBpm: MAX_SESSION_BPM,
+      canEdit: () => bridge.permissions.canTempo,
+      onCommitBpm: (bpm) => bridge.setBpm(clampBpmSession(bpm)),
+    });
+  }
 
   document.getElementById('select-key')?.addEventListener('change', (e) => {
     const raw = (e.target as HTMLSelectElement).value;

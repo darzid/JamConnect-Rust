@@ -25,6 +25,12 @@ import { HardwareMidiManager, resolveNoteDurationSeconds } from './hardware-midi
 import { JamTabController } from './jam-tab.ts';
 import { ParameterCcBridge } from './param-cc-bridge.ts';
 import type { SequencerBase } from './sequencer-base.ts';
+import {
+  bindBpmTextInput,
+  bindTapTempo,
+  syncBpmTextInput,
+  type TapTempoBinding,
+} from './tempo-controls.ts';
 import { LiveWavRecorder } from './wav-recorder.ts';
 import type {
   AudioParameterDefinition,
@@ -94,8 +100,11 @@ export class JamConnectApp {
   recordBtn: HTMLButtonElement | null;
   volumeSlider: HTMLInputElement | null;
   volumeVal: HTMLElement | null;
+  tempoLabel: HTMLElement | null;
   tempoSlider: HTMLInputElement | null;
   tempoVal: HTMLInputElement | null;
+  tempoDecBtn: HTMLButtonElement | null;
+  tempoIncBtn: HTMLButtonElement | null;
   swingSlider: HTMLInputElement | null;
   swingVal: HTMLElement | null;
   placeholder: HTMLElement | null;
@@ -120,6 +129,7 @@ export class JamConnectApp {
   private _prevRole: ModalViewState['role'] = 'idle';
   private _sessionStartInFlight: Promise<void> | null = null;
   private _sessionStartGen = 0;
+  private _tapTempo: TapTempoBinding | null = null;
 
   constructor(audioGraph: AudioGraphBase, profile: JamAppProfileConfig) {
     this.profile = profile;
@@ -142,8 +152,11 @@ export class JamConnectApp {
     ) as HTMLButtonElement | null;
     this.volumeSlider = document.getElementById('volume-slider') as HTMLInputElement | null;
     this.volumeVal = document.getElementById('volume-val');
+    this.tempoLabel = document.getElementById('tempo-label');
     this.tempoSlider = document.getElementById('tempo-slider') as HTMLInputElement | null;
     this.tempoVal = document.getElementById('tempo-val') as HTMLInputElement | null;
+    this.tempoDecBtn = document.getElementById('tempo-dec') as HTMLButtonElement | null;
+    this.tempoIncBtn = document.getElementById('tempo-inc') as HTMLButtonElement | null;
     this.swingSlider = document.getElementById('swing-slider') as HTMLInputElement | null;
     this.swingVal = document.getElementById('swing-val');
     this.placeholder = document.getElementById('vis-placeholder');
@@ -582,6 +595,12 @@ export class JamConnectApp {
     }
     if (this.tempoVal) {
       this.tempoVal.disabled = !this.hasTempoPermission;
+    }
+    if (this.tempoDecBtn) {
+      this.tempoDecBtn.disabled = !this.hasTempoPermission;
+    }
+    if (this.tempoIncBtn) {
+      this.tempoIncBtn.disabled = !this.hasTempoPermission;
     }
 
     if (this.jamBadge) {
@@ -1044,7 +1063,7 @@ export class JamConnectApp {
       Tone.Transport.bpm.value = rounded;
     }
     if (this.tempoSlider) this.tempoSlider.value = String(rounded);
-    if (this.tempoVal) this.tempoVal.value = String(rounded);
+    syncBpmTextInput(this.tempoVal, rounded);
     if (this.displayTempo) this.displayTempo.textContent = `${rounded} BPM`;
   }
 
@@ -1132,17 +1151,46 @@ export class JamConnectApp {
     }
 
     this.tempoSlider?.addEventListener('input', (e: Event) => {
+      this._tapTempo?.reset();
       this.updateBpm((e.target as HTMLInputElement).value);
     });
-    this.tempoVal?.addEventListener('dblclick', () => {
-      if (this.tempoVal) this.tempoVal.readOnly = false;
+    this.tempoDecBtn?.addEventListener('click', () => {
+      if (!this.hasTempoPermission) return;
+      this._tapTempo?.reset();
+      this.updateBpm(this.currentBpm - 1);
     });
-    this.tempoVal?.addEventListener('blur', () => {
-      if (this.tempoVal) this.tempoVal.readOnly = true;
+    this.tempoIncBtn?.addEventListener('click', () => {
+      if (!this.hasTempoPermission) return;
+      this._tapTempo?.reset();
+      this.updateBpm(this.currentBpm + 1);
     });
-    this.tempoVal?.addEventListener('input', (e: Event) => {
-      this.updateBpm((e.target as HTMLInputElement).value);
-    });
+    if (this.tempoVal) {
+      bindBpmTextInput({
+        input: this.tempoVal,
+        getCurrentBpm: () => this.currentBpm,
+        minBpm: 30,
+        maxBpm: 300,
+        canEdit: () => this.hasTempoPermission,
+        onCommitBpm: (bpm) => {
+          this._tapTempo?.reset();
+          this.updateBpm(bpm);
+        },
+      });
+    }
+    if (this.tempoLabel && !this._tapTempo) {
+      this._tapTempo = bindTapTempo({
+        target: this.tempoLabel,
+        canSetTempo: () => this.hasTempoPermission,
+        onPreviewBpm: (bpm) => {
+          if (this.tempoVal) {
+            this.tempoVal.value = String(bpm);
+          }
+        },
+        onCommitBpm: (bpm) => {
+          this.updateBpm(bpm);
+        },
+      });
+    }
 
     this.swingSlider?.addEventListener('input', (e: Event) => {
       this.updateSwing(parseFloat((e.target as HTMLInputElement).value));

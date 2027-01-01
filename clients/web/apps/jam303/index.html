@@ -172,10 +172,14 @@
             <span id="volume-val" class="font-mono text-mono-sm tabular-nums text-right text-light-on-surface">100</span>
           </div>
 
-          <div id="tempo" class="grid grid-cols-[54px_1fr_40px] items-center gap-gutter-sm">
-            <label id="tempo-label" for="tempo-slider" class="font-label text-label-sm uppercase tracking-wider text-light-on-surface cursor-pointer" title="Tap to set tempo">TEMPO</label>
+          <div id="tempo" class="grid grid-cols-[54px_1fr_auto] items-center gap-gutter-sm">
+            <label id="tempo-label" for="tempo-slider" class="font-label text-label-sm uppercase tracking-wider text-light-on-surface cursor-pointer select-none" title="Tap to set tempo">TEMPO</label>
             <input type="range" id="tempo-slider" min="60" max="180" value="124" class="studio-range w-full">
-            <input type="number" id="tempo-val" readonly="true" class="font-mono text-mono-sm tabular-nums text-right text-light-on-surface bg-transparent border-0 p-0 w-10 focus:ring-0" min="60" max="180" value="124">
+            <div class="flex items-center gap-1">
+              <button id="tempo-dec" type="button" class="tactile-key w-6 h-6 rounded-xs border border-metal-silver-border font-mono text-xs font-bold text-light-on-surface flex items-center justify-center cursor-pointer select-none" aria-label="Decrease tempo" title="Decrease tempo (-1 BPM)">-</button>
+              <input type="text" inputmode="numeric" autocomplete="off" spellcheck="false" id="tempo-val" aria-label="Tempo (BPM)" class="font-mono text-mono-sm tabular-nums text-center text-light-on-surface bg-transparent border-0 p-0 w-9 focus:ring-0" value="124">
+              <button id="tempo-inc" type="button" class="tactile-key w-6 h-6 rounded-xs border border-metal-silver-border font-mono text-xs font-bold text-light-on-surface flex items-center justify-center cursor-pointer select-none" aria-label="Increase tempo" title="Increase tempo (+1 BPM)">+</button>
+            </div>
           </div>
 
           <div id="swing" class="grid grid-cols-[54px_1fr_40px] items-center gap-gutter-sm">
@@ -658,13 +662,17 @@
                 </select>
               </label>
 
-              <label class="flex flex-col gap-gutter-xs">
-                <span class="flex items-center gap-2 font-label text-label-sm uppercase tracking-wider text-light-on-surface">
+              <div class="flex flex-col gap-gutter-xs">
+                <label for="latency-compensation" class="flex items-center gap-2 font-label text-label-sm uppercase tracking-wider text-light-on-surface">
                   LATENCY COMPENSATION:
                   <output id="latency-compensation-value">0</output> ms
-                </span>
-                <input type="range" id="latency-compensation" min="-100" max="100" value="0" step="1">
-              </label>
+                </label>
+                <div class="flex items-center gap-2">
+                  <button id="latency-compensation-dec" type="button" class="tactile-key w-7 h-7 rounded-xs border border-metal-silver-border font-mono text-sm font-bold text-light-on-surface flex items-center justify-center shrink-0 cursor-pointer select-none" aria-label="Decrease MIDI latency compensation" title="Decrease (-1 ms)">-</button>
+                  <input type="range" id="latency-compensation" min="-100" max="100" value="0" step="1" class="studio-range flex-1 min-w-0">
+                  <button id="latency-compensation-inc" type="button" class="tactile-key w-7 h-7 rounded-xs border border-metal-silver-border font-mono text-sm font-bold text-light-on-surface flex items-center justify-center shrink-0 cursor-pointer select-none" aria-label="Increase MIDI latency compensation" title="Increase (+1 ms)">+</button>
+                </div>
+              </div>
             </div>
           </div>
         </div>
