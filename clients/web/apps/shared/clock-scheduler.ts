@@ -121,6 +121,7 @@ export interface ClockLookaheadSchedulerOptions {
 export class ClockLookaheadScheduler {
   private _opts: ClockLookaheadSchedulerOptions;
   private _timerId: ReturnType<typeof setInterval> | null = null;
+  private _started = false;
   private _lastPlaying = false;
   private _lastScheduledSixteenth = -1;
   private _lastScheduledClockPulse = -1;
@@ -138,21 +139,38 @@ export class ClockLookaheadScheduler {
     return this._opts.getNowPerfMs ? this._opts.getNowPerfMs() : performance.now();
   }
 
+  private _ensurePolling(active: boolean): void {
+    if (active && this._started) {
+      if (this._timerId === null) {
+        const interval = this._opts.intervalMs ?? LOOKAHEAD_INTERVAL_MS;
+        this._timerId = setInterval(() => this.tick(), interval);
+      }
+    } else if (!active && this._timerId !== null) {
+      clearInterval(this._timerId);
+      this._timerId = null;
+    }
+  }
+
   get isRunning(): boolean {
+    return this._started;
+  }
+
+  /** True when the 25ms lookahead interval timer is actively armed (false while idle offline). */
+  get isPolling(): boolean {
     return this._timerId !== null;
   }
 
   start(): void {
-    if (this._timerId !== null) return;
-    const interval = this._opts.intervalMs ?? LOOKAHEAD_INTERVAL_MS;
-    this._timerId = setInterval(() => this.tick(), interval);
+    if (this._started) return;
+    this._started = true;
+    const source = this._opts.getClockSource();
+    const isOfflinePlaying = !source && this._opts.getOfflineState().isPlaying;
+    this._ensurePolling(Boolean(source || isOfflinePlaying));
   }
 
   stop(): void {
-    if (this._timerId !== null) {
-      clearInterval(this._timerId);
-      this._timerId = null;
-    }
+    this._started = false;
+    this._ensurePolling(false);
   }
 
   /** Reset scheduling cursors (e.g., on transport stop or disconnect). */
@@ -165,10 +183,23 @@ export class ClockLookaheadScheduler {
 
   /** Advance or sample the current clock once and schedule 16th-note steps & 24-PPQN MIDI clock pulses. */
   tick(): void {
+    const source = this._opts.getClockSource();
+    if (!source) {
+      const offline = this._opts.getOfflineState();
+      if (!offline.isPlaying && !this._lastPlaying && !this._offlinePlaying) {
+        const idleBpm = offline.bpm > 0 ? offline.bpm : 120;
+        if (idleBpm !== this._lastMirroredBpm) {
+          this._lastMirroredBpm = idleBpm;
+          this._opts.onMirrorBpm?.(idleBpm);
+        }
+        this._ensurePolling(false);
+        return;
+      }
+    }
+
     const nowMs = this._nowMs();
     const audioNow = this._opts.getAudioNowSec();
     const lookaheadSec = this._opts.lookaheadSec ?? LOOKAHEAD_WINDOW_SEC;
-    const source = this._opts.getClockSource();
 
     let isPlaying: boolean;
     let bpm: number;
@@ -235,6 +266,8 @@ export class ClockLookaheadScheduler {
       }
       this._opts.onPlayingChanged?.(isPlaying);
     }
+
+    this._ensurePolling(Boolean(source || isPlaying));
 
     if (!isPlaying) {
       return;

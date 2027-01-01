@@ -2,6 +2,7 @@ import { createMasterAudioTap, type MasterAudioTap } from '../shared/jam-session
 import {
   SHAPER_SAMPLES,
   VOICE_RECIPES,
+  type JamBreakzActiveSource,
   type JamBreakzAppState,
   type JamBreakzKitPreset,
   type JamBreakzTrack,
@@ -20,6 +21,50 @@ import type {
   JamBreakzTransportWithDraw,
   JamBreakzWaveShaperNode,
 } from './jambreakz-tone.d.ts';
+
+export const MAX_ACTIVE_VOICES_PER_TRACK = 4;
+export const ROLL_ACTIVE_VOICES_PER_TRACK = 2;
+export const TRACK_HIT_DRAW_COALESCE_SEC = 0.04;
+
+const SHAPER_CACHE_MAX_ENTRIES = 64;
+const configuredToneInstances = new WeakSet<object>();
+
+/**
+ * Configure Tone.js with `latencyHint: 'playback'` and `lookAhead: 0.12`
+ * before any Tone.Transport or Tone.now() access lazily allocates a default
+ * `interactive` AudioContext. Passes `disposeOld = true` so an existing
+ * default context is closed instead of leaked.
+ */
+export function configureJamBreakzAudioContext(): boolean {
+  if (
+    typeof Tone === 'undefined' ||
+    typeof Tone.setContext !== 'function' ||
+    typeof Tone.Context !== 'function'
+  ) {
+    return false;
+  }
+  const toneRef = Tone as unknown as object;
+  if (configuredToneInstances.has(toneRef)) {
+    return false;
+  }
+  configuredToneInstances.add(toneRef);
+  try {
+    const setContextFn = Tone.setContext as unknown as (
+      context: unknown,
+      disposeOld?: boolean,
+    ) => void;
+    setContextFn(
+      new Tone.Context({
+        latencyHint: 'playback',
+        lookAhead: 0.12,
+      }),
+      true,
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 interface NoisePoolCache {
   sampleRate: number;
@@ -48,7 +93,11 @@ export interface TriggerSampleOptions {
   pitch?: number;
   reverse?: boolean;
   fromMidiInput?: boolean;
+  maxVoices?: number;
+  suppressActivity?: boolean;
 }
+
+type FillVerbStage = 'small' | 'med' | 'large';
 
 function rampParam(param: JamBreakzParamLike | undefined, target: number, timeSec: number | string): void {
   if (!param) return;
@@ -57,6 +106,14 @@ function rampParam(param: JamBreakzParamLike | undefined, target: number, timeSe
   } else {
     param.value = target;
   }
+}
+
+function shaperQuantSteps(crushAmt: number): number {
+  return crushAmt > 0.02 ? Math.max(3, Math.round(28 - crushAmt * 25)) : 0;
+}
+
+function shaperCacheKey(driveAmt: number, crushAmt: number): string {
+  return `${driveAmt}:${shaperQuantSteps(crushAmt)}`;
 }
 
 /**
@@ -70,8 +127,19 @@ export class AudioGraph {
   private readonly callbacks: AudioGraphCallbacks;
 
   private initPromise: Promise<boolean> | null = null;
+  private fillVerbInitPromise: Promise<void> | null = null;
   private cachedNoisePools: NoisePoolCache | null = null;
   private pendingShaperRaf = new Map<string, number>();
+  private shaperCurveCache = new Map<string, Float32Array>();
+  private appliedShaperKeys = new Map<string, string>();
+
+  // Serialized offline bake queue prevents concurrent OfflineAudioContext CPU spikes
+  private bakeQueue: Promise<void> = Promise.resolve();
+  private trackBakeVersions: number[];
+
+  // Per-track polyphony tracking & visual hit coalescing
+  private readonly trackActiveSources: Array<Set<JamBreakzActiveSource>>;
+  private readonly lastTrackHitDrawSec: number[];
 
   // Master & Send Bus Nodes
   private masterBus: JamBreakzGainNode | null = null;
@@ -79,7 +147,10 @@ export class AudioGraph {
   private masterFilterDry: JamBreakzGainNode | null = null;
   private masterFilterWet: JamBreakzGainNode | null = null;
   private masterFilterOut: JamBreakzGainNode | null = null;
+  private masterFilterConnected = false;
+  private masterFilterDisconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
+  // Lazy 8-Beat Expanding Room Reverb + Beats 7-8 Parallel Delay
   private fillVerbSmall: JamBreakzReverbNode | null = null;
   private fillVerbMed: JamBreakzReverbNode | null = null;
   private fillVerbLarge: JamBreakzReverbNode | null = null;
@@ -90,6 +161,17 @@ export class AudioGraph {
   private fillVerbWet: JamBreakzGainNode | null = null;
   private fillVerbOut: JamBreakzGainNode | null = null;
   private fillVerbDelay: JamBreakzPingPongDelayNode | null = null;
+  private fillVerbDelayReturn: JamBreakzGainNode | null = null;
+  private fillVerbStageInputConnected: Record<FillVerbStage, boolean> = {
+    small: false,
+    med: false,
+    large: false,
+  };
+  private fillVerbOutputsConnected = false;
+  private fillVerbDelayConnected = false;
+  private fillVerbDelayPhase: 'idle' | 'beat7' | 'beat8' = 'idle';
+  private fillVerbDisconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private fillVerbDelayDisconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
   private masterDrive: JamBreakzWaveShaperNode | null = null;
   private masterCompressor: JamBreakzCompressorNode | null = null;
@@ -97,20 +179,25 @@ export class AudioGraph {
   private masterTap: MasterAudioTap | null = null;
   private masterWaveform: ToneAnalyserLike | null = null;
 
+  private dubDelaySendBus: JamBreakzGainNode | null = null;
   private dubDelay: JamBreakzPingPongDelayNode | null = null;
   private dubDelayReturn: JamBreakzGainNode | null = null;
+  private roomReverbSendBus: JamBreakzGainNode | null = null;
   private roomReverb: JamBreakzReverbNode | null = null;
   private roomReverbDamp: JamBreakzFilterNode | null = null;
   private roomReverbReturn: JamBreakzGainNode | null = null;
-
-  private contextConfigured = false;
-  private fillVerbConnected = false;
-  private fillVerbDisconnectTimer = 0;
+  private roomReverbConnected = false;
+  private roomReverbDisconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private targetRoomReverbMix: number;
 
   constructor(options: AudioGraphOptions) {
     this.state = options.state;
     this.tracks = options.tracks;
     this.callbacks = options.callbacks ?? {};
+    this.targetRoomReverbMix = this.state.masterReverbMix;
+    this.trackBakeVersions = this.tracks.map(() => 0);
+    this.trackActiveSources = this.tracks.map(() => new Set<JamBreakzActiveSource>());
+    this.lastTrackHitDrawSec = this.tracks.map(() => -1);
   }
 
   getMasterAudioTap(): MasterAudioTap | null {
@@ -189,10 +276,16 @@ export class AudioGraph {
   }
 
   makeShaperCurve(driveAmt: number, crushAmt: number): Float32Array {
+    const key = shaperCacheKey(driveAmt, crushAmt);
+    const cached = this.shaperCurveCache.get(key);
+    if (cached) {
+      return cached;
+    }
+
     const samples = SHAPER_SAMPLES;
     const curve = new Float32Array(samples);
     const gain = 1 + driveAmt * 14;
-    const quantSteps = crushAmt > 0.02 ? Math.max(3, Math.round(28 - crushAmt * 25)) : 0;
+    const quantSteps = shaperQuantSteps(crushAmt);
     const denom = samples - 1;
 
     for (let i = 0; i < samples; i++) {
@@ -203,7 +296,26 @@ export class AudioGraph {
       }
       curve[i] = y;
     }
+
+    if (this.shaperCurveCache.size >= SHAPER_CACHE_MAX_ENTRIES) {
+      const oldestKey = this.shaperCurveCache.keys().next().value;
+      if (oldestKey !== undefined) this.shaperCurveCache.delete(oldestKey);
+    }
+    this.shaperCurveCache.set(key, curve);
     return curve;
+  }
+
+  private applyShaperCurveIfChanged(
+    key: string,
+    shaperNode: JamBreakzWaveShaperNode | null,
+    driveAmt: number,
+    crushAmt: number,
+  ): void {
+    if (!shaperNode) return;
+    const curveKey = shaperCacheKey(driveAmt, crushAmt);
+    if (this.appliedShaperKeys.get(key) === curveKey) return;
+    this.appliedShaperKeys.set(key, curveKey);
+    shaperNode.curve = this.makeShaperCurve(driveAmt, crushAmt);
   }
 
   scheduleShaperCurveUpdate(
@@ -213,9 +325,13 @@ export class AudioGraph {
     getCrush: () => number,
   ): void {
     if (!shaperNode || this.pendingShaperRaf.has(key)) return;
+    if (typeof requestAnimationFrame !== 'function') {
+      this.applyShaperCurveIfChanged(key, shaperNode, getDrive(), getCrush());
+      return;
+    }
     const rafId = requestAnimationFrame(() => {
       this.pendingShaperRaf.delete(key);
-      shaperNode.curve = this.makeShaperCurve(getDrive(), getCrush());
+      this.applyShaperCurveIfChanged(key, shaperNode, getDrive(), getCrush());
     });
     this.pendingShaperRaf.set(key, rafId);
   }
@@ -406,6 +522,36 @@ export class AudioGraph {
     return rev;
   }
 
+  private enqueueTrackBake(
+    trackIndex: number,
+    getParams: () => JamBreakzVoiceParams,
+  ): Promise<AudioBuffer | null> {
+    const tr = this.tracks[trackIndex];
+    if (!tr) return Promise.resolve(null);
+    const nextVersion = (this.trackBakeVersions[trackIndex] ?? 0) + 1;
+    this.trackBakeVersions[trackIndex] = nextVersion;
+
+    let resultBuf: AudioBuffer | null = null;
+    const task = this.bakeQueue.then(async () => {
+      if (this.trackBakeVersions[trackIndex] !== nextVersion) {
+        resultBuf = tr.buffer;
+        return;
+      }
+      const buf = await this.renderAnalogVoiceToBuffer(getParams());
+      if (this.trackBakeVersions[trackIndex] !== nextVersion) {
+        resultBuf = tr.buffer;
+        return;
+      }
+      tr.buffer = buf;
+      tr.reversedBuffer = null;
+      resultBuf = buf;
+    });
+    this.bakeQueue = task.catch(() => {
+      // Keep queue alive after a render error.
+    });
+    return task.then(() => resultBuf);
+  }
+
   async captureAnalogVoiceToTrack(
     trackIndex: number,
     params: JamBreakzVoiceParams,
@@ -413,32 +559,29 @@ export class AudioGraph {
     await this.ensureReady();
     const tr = this.tracks[trackIndex];
     if (!tr) return null;
-    tr.voiceParams = { ...params };
-    const buf = await this.renderAnalogVoiceToBuffer(params);
-    tr.buffer = buf;
-    tr.reversedBuffer = this.createReversedBuffer(buf);
-    return buf;
+    const copiedParams = { ...params };
+    tr.voiceParams = copiedParams;
+    return this.enqueueTrackBake(trackIndex, () => copiedParams);
   }
 
   async bakeTrackBuffer(trackIndex: number): Promise<void> {
     const tr = this.tracks[trackIndex];
     if (!tr || !this.state.audioReady) return;
-    const recipe = tr.voiceParams || VOICE_RECIPES[tr.recipe] || VOICE_RECIPES.kick;
-    const buf = await this.renderAnalogVoiceToBuffer(recipe);
-    tr.buffer = buf;
-    tr.reversedBuffer = this.createReversedBuffer(buf);
+    await this.enqueueTrackBake(
+      trackIndex,
+      () => tr.voiceParams || VOICE_RECIPES[tr.recipe] || VOICE_RECIPES.kick,
+    );
   }
 
   async bakeAllTrackBuffers(): Promise<void> {
     this._emitStatus('BAKING KIT...', 'on-amber');
-    await Promise.all(
-      this.tracks.map(async (tr) => {
-        const recipe = tr.voiceParams || VOICE_RECIPES[tr.recipe] || VOICE_RECIPES.kick;
-        const buf = await this.renderAnalogVoiceToBuffer(recipe);
-        tr.buffer = buf;
-        tr.reversedBuffer = this.createReversedBuffer(buf);
-      }),
+    const tasks = this.tracks.map((tr, idx) =>
+      this.enqueueTrackBake(
+        idx,
+        () => tr.voiceParams || VOICE_RECIPES[tr.recipe] || VOICE_RECIPES.kick,
+      ),
     );
+    await Promise.all(tasks);
     this._emitStatus('LIVE', 'on-mint');
   }
 
@@ -447,15 +590,7 @@ export class AudioGraph {
   // ---------------------------------------------------------------------------
 
   async ensureReady(): Promise<boolean> {
-    if (!this.contextConfigured) {
-      this.contextConfigured = true;
-      Tone.setContext(
-        new Tone.Context({
-          latencyHint: 'playback',
-          lookAhead: 0.12,
-        }),
-      );
-    }
+    configureJamBreakzAudioContext();
 
     const ctx = this.getToneContext();
     try {
@@ -475,13 +610,11 @@ export class AudioGraph {
 
       const transport = this.getToneTransport();
       transport.bpm.value = this.state.bpm;
-      transport.swing = this.state.swing;
-      transport.swingSubdivision = '16n';
 
       // Extra headroom prevents Bluetooth AAC/SBC inter-sample clipping
       this.masterBus = new Tone.Gain(0.78) as unknown as JamBreakzGainNode;
 
-      // 1) Master Mix Filter
+      // 1) Master Mix Filter (input disconnected while bypassed)
       const FilterCtor = Tone.Filter as unknown as new (opts: Record<string, unknown>) => JamBreakzFilterNode;
       const ReverbCtor = Tone.Reverb as unknown as new (opts: Record<string, unknown>) => JamBreakzReverbNode;
       const DelayCtor = Tone.PingPongDelay as unknown as new (
@@ -499,42 +632,31 @@ export class AudioGraph {
 
       this.masterBus.connect(this.masterFilterDry);
       this.masterFilterDry.connect(this.masterFilterOut);
-      this.masterBus.connect(this.masterFilter);
       this.masterFilter.connect(this.masterFilterWet);
       this.masterFilterWet.connect(this.masterFilterOut);
+      if (this.state.fillFilterOn) {
+        this.masterBus.connect(this.masterFilter);
+        this.masterFilterConnected = true;
+      }
 
-      // 2) Master 8-Beat Expanding Room Reverb (inputs disconnected until active!)
-      this.fillVerbSmall = new ReverbCtor({ decay: 0.45, preDelay: 0.005, wet: 1.0 });
-      this.fillVerbMed = new ReverbCtor({ decay: 2.2, preDelay: 0.015, wet: 1.0 });
-      this.fillVerbLarge = new ReverbCtor({ decay: 6.5, preDelay: 0.03, wet: 1.0 });
-
-      this.fillVerbSmallGain = new Tone.Gain(0) as unknown as JamBreakzGainNode;
-      this.fillVerbMedGain = new Tone.Gain(0) as unknown as JamBreakzGainNode;
-      this.fillVerbLargeGain = new Tone.Gain(0) as unknown as JamBreakzGainNode;
+      // 2) Master Fill Reverb Bus (heavy Tone.Reverb & PingPongDelay nodes are lazy-created on demand)
       this.fillVerbDry = new Tone.Gain(1.0) as unknown as JamBreakzGainNode;
       this.fillVerbWet = new Tone.Gain(0) as unknown as JamBreakzGainNode;
       this.fillVerbOut = new Tone.Gain(1.0) as unknown as JamBreakzGainNode;
-      this.fillVerbDelay = new DelayCtor({ delayTime: '4n', wet: 0 });
 
       this.masterFilterOut.connect(this.fillVerbDry);
       this.fillVerbDry.connect(this.fillVerbOut);
-
-      this.fillVerbSmall.connect(this.fillVerbSmallGain);
-      this.fillVerbSmallGain.connect(this.fillVerbWet);
-      this.fillVerbMed.connect(this.fillVerbMedGain);
-      this.fillVerbMedGain.connect(this.fillVerbWet);
-      this.fillVerbLarge.connect(this.fillVerbLargeGain);
-      this.fillVerbLargeGain.connect(this.fillVerbWet);
       this.fillVerbWet.connect(this.fillVerbOut);
 
-      this.fillVerbOut.connect(this.fillVerbDelay);
-
       // 3) Master Drive (no 2x oversample on mobile), Compression & -2dB Limiter
+      const masterDriveCurve = this.makeShaperCurve(this.state.masterPunch * 0.55, 0);
       this.masterDrive = new Tone.WaveShaper(
-        this.makeShaperCurve(this.state.masterPunch * 0.55, 0),
+        masterDriveCurve,
         SHAPER_SAMPLES,
       ) as unknown as JamBreakzWaveShaperNode;
       this.masterDrive.oversample = 'none';
+      this.appliedShaperKeys.set('master', shaperCacheKey(this.state.masterPunch * 0.55, 0));
+
       this.masterCompressor = new Tone.Compressor({
         threshold: -16,
         ratio: this.state.masterCompRatio,
@@ -548,12 +670,13 @@ export class AudioGraph {
       // Do NOT connect masterLimiter directly to Tone.getDestination():
       // route through createMasterAudioTap so local speaker monitoring can be muted
       // cleanly when another peer holds the Mixer role.
-      this.fillVerbDelay.chain(this.masterDrive, this.masterCompressor, this.masterLimiter);
+      this.fillVerbOut.chain(this.masterDrive, this.masterCompressor, this.masterLimiter);
       const rawCtx = this.getToneContext().rawContext;
       this.masterTap = createMasterAudioTap(this.masterLimiter, rawCtx);
       this.masterLimiter.connect(this.masterWaveform);
 
       // Global Send FX
+      this.dubDelaySendBus = new Tone.Gain(1.0) as unknown as JamBreakzGainNode;
       this.dubDelay = new DelayCtor({
         delayTime: Math.min(1.45, (60 / Math.max(30, this.state.bpm)) * 0.75),
         maxDelay: 1.5,
@@ -561,9 +684,11 @@ export class AudioGraph {
         wet: 1.0,
       });
       this.dubDelayReturn = new Tone.Gain(0.45) as unknown as JamBreakzGainNode;
+      this.dubDelaySendBus.connect(this.dubDelay);
       this.dubDelay.connect(this.dubDelayReturn);
       this.dubDelayReturn.connect(this.masterBus);
 
+      this.roomReverbSendBus = new Tone.Gain(1.0) as unknown as JamBreakzGainNode;
       this.roomReverb = new ReverbCtor({
         decay: 1.65,
         preDelay: 0.012,
@@ -575,46 +700,49 @@ export class AudioGraph {
       });
       this.roomReverbReturn = new Tone.Gain(this.state.masterReverbMix) as unknown as JamBreakzGainNode;
       this.roomReverb.chain(this.roomReverbDamp, this.roomReverbReturn, this.masterBus);
+      if (this.state.masterReverbMix > 0.001) {
+        this.roomReverbSendBus.connect(this.roomReverb);
+        this.roomReverbConnected = true;
+      }
 
-      // Build per-track audio strips with a native GainNode entry point
-      this.tracks.forEach((tr) => {
+      // Build per-track audio strips with a native GainNode feeding shaper directly
+      this.tracks.forEach((tr, idx) => {
         const nativeInput = rawCtx.createGain();
-        const input = new Tone.Gain(1.0) as unknown as JamBreakzGainNode;
-        Tone.connect(nativeInput, input);
 
         const shaper = new Tone.WaveShaper(
           this.makeShaperCurve(tr.drive, tr.crush),
           SHAPER_SAMPLES,
         ) as unknown as JamBreakzWaveShaperNode;
+        shaper.oversample = 'none';
+        this.appliedShaperKeys.set(`tr-${idx}`, shaperCacheKey(tr.drive, tr.crush));
+
         const vol = new Tone.Gain(tr.volume) as unknown as JamBreakzGainNode;
         const delaySend = new Tone.Gain(tr.delaySend) as unknown as JamBreakzGainNode;
         const reverbSend = new Tone.Gain(tr.reverbSend) as unknown as JamBreakzGainNode;
 
-        input.connect(shaper);
+        Tone.connect(nativeInput, shaper);
         shaper.connect(vol);
         vol.connect(this.masterBus);
 
         vol.connect(delaySend);
-        delaySend.connect(this.dubDelay);
+        delaySend.connect(this.dubDelaySendBus);
 
         vol.connect(reverbSend);
-        reverbSend.connect(this.roomReverb);
+        reverbSend.connect(this.roomReverbSendBus);
 
-        tr.audioNodes = { nativeInput, input, shaper, vol, delaySend, reverbSend };
+        tr.audioNodes = { nativeInput, shaper, vol, delaySend, reverbSend };
       });
 
-      await Promise.all([
-        this.roomReverb.ready,
-        this.fillVerbSmall.ready,
-        this.fillVerbMed.ready,
-        this.fillVerbLarge.ready,
-        ...this.tracks.map(async (tr) => {
-          const recipe = tr.voiceParams || VOICE_RECIPES[tr.recipe] || VOICE_RECIPES.kick;
-          const buf = await this.renderAnalogVoiceToBuffer(recipe);
-          tr.buffer = buf;
-          tr.reversedBuffer = this.createReversedBuffer(buf);
-        }),
-      ]);
+      // Await roomReverb IR first, then bake tracks sequentially (strictly 1 OfflineAudioContext at a time)
+      await this.roomReverb.ready;
+      await Promise.all(
+        this.tracks.map((tr, idx) =>
+          this.enqueueTrackBake(
+            idx,
+            () => tr.voiceParams || VOICE_RECIPES[tr.recipe] || VOICE_RECIPES.kick,
+          ),
+        ),
+      );
 
       this.state.audioReady = true;
       this._emitStatus('LIVE', 'on-mint');
@@ -626,9 +754,76 @@ export class AudioGraph {
     return this.initPromise;
   }
 
+  /**
+   * Lazily initializes the 3 expanding fill reverbs (0.45s, 2.2s, 6.5s) and parallel
+   * beat 7–8 delay only when the 8-Beat Reverb Build is first engaged, generating IRs
+   * sequentially so they never spike startup or live audio playback.
+   */
+  async ensureFillReverbReady(): Promise<void> {
+    await this.ensureReady();
+    if (this.fillVerbSmall && this.fillVerbMed && this.fillVerbLarge && this.fillVerbDelay) {
+      return;
+    }
+    if (this.fillVerbInitPromise) {
+      return this.fillVerbInitPromise;
+    }
+
+    this.fillVerbInitPromise = (async () => {
+      const ReverbCtor = Tone.Reverb as unknown as new (opts: Record<string, unknown>) => JamBreakzReverbNode;
+      const DelayCtor = Tone.PingPongDelay as unknown as new (
+        opts: Record<string, unknown>,
+      ) => JamBreakzPingPongDelayNode;
+
+      this.fillVerbSmallGain = new Tone.Gain(0) as unknown as JamBreakzGainNode;
+      this.fillVerbMedGain = new Tone.Gain(0) as unknown as JamBreakzGainNode;
+      this.fillVerbLargeGain = new Tone.Gain(0) as unknown as JamBreakzGainNode;
+      if (this.fillVerbWet) {
+        this.fillVerbSmallGain.connect(this.fillVerbWet);
+        this.fillVerbMedGain.connect(this.fillVerbWet);
+        this.fillVerbLargeGain.connect(this.fillVerbWet);
+      }
+
+      const quarterNoteSec = Math.min(1.45, 60 / Math.max(30, this.state.bpm));
+      this.fillVerbDelay = new DelayCtor({ delayTime: quarterNoteSec, maxDelay: 1.5, wet: 1.0 });
+      this.fillVerbDelayReturn = new Tone.Gain(0) as unknown as JamBreakzGainNode;
+
+      this.fillVerbSmall = new ReverbCtor({ decay: 0.45, preDelay: 0.005, wet: 1.0 });
+      await this.fillVerbSmall.ready;
+
+      this.fillVerbMed = new ReverbCtor({ decay: 2.2, preDelay: 0.015, wet: 1.0 });
+      await this.fillVerbMed.ready;
+
+      this.fillVerbLarge = new ReverbCtor({ decay: 6.5, preDelay: 0.03, wet: 1.0 });
+      await this.fillVerbLarge.ready;
+    })();
+
+    return this.fillVerbInitPromise;
+  }
+
   // ---------------------------------------------------------------------------
   // Sample Triggering & Clock-Scheduler Step Handler
   // ---------------------------------------------------------------------------
+
+  private _chokeActiveSource(
+    handle: JamBreakzActiveSource,
+    trackSources: Set<JamBreakzActiveSource>,
+    tr: JamBreakzTrack | undefined,
+    t: number,
+    fadeTauSec: number,
+    stopOffsetSec: number,
+  ): void {
+    trackSources.delete(handle);
+    if (tr && tr.activeSource === handle) {
+      tr.activeSource = null;
+    }
+    try {
+      handle.gainNode.gain.cancelScheduledValues(t);
+      handle.gainNode.gain.setTargetAtTime(0.0001, t, fadeTauSec);
+      handle.src.stop(t + stopOffsetSec);
+    } catch {
+      // Ignore teardown errors.
+    }
+  }
 
   triggerTrackSample(trackIndex: number, time: number, opts: TriggerSampleOptions = {}): void {
     const tr = this.tracks[trackIndex];
@@ -637,20 +832,38 @@ export class AudioGraph {
     const rawCtx = this.getToneContext().rawContext;
     const t = Math.max(rawCtx.currentTime, time);
 
-    // Closed Hat (T4 / idx 3) chokes Open Hat (T5 / idx 4)
-    if (trackIndex === 3 && this.tracks[4]?.activeSource) {
-      try {
-        this.tracks[4].activeSource.gainNode.gain.cancelScheduledValues(t);
-        this.tracks[4].activeSource.gainNode.gain.setTargetAtTime(0.0001, t, 0.006);
-        this.tracks[4].activeSource.src.stop(t + 0.03);
-      } catch {
-        // Ignore teardown errors.
+    // Closed Hat (T4 / idx 3) chokes ALL active Open Hat (T5 / idx 4) hits
+    if (trackIndex === 3 && this.tracks[4]) {
+      const ohSources = this.trackActiveSources[4];
+      if (ohSources && ohSources.size > 0) {
+        for (const ohHandle of Array.from(ohSources)) {
+          this._chokeActiveSource(ohHandle, ohSources, this.tracks[4], t, 0.006, 0.03);
+        }
+      } else if (this.tracks[4].activeSource) {
+        this._chokeActiveSource(this.tracks[4].activeSource, ohSources, this.tracks[4], t, 0.006, 0.03);
       }
-      this.tracks[4].activeSource = null;
+    }
+
+    // Enforce per-track voice cap (stealing oldest active voice during rapid rolls/ratchets)
+    const activeSet = this.trackActiveSources[trackIndex];
+    const maxVoices = Math.max(1, opts.maxVoices ?? MAX_ACTIVE_VOICES_PER_TRACK);
+    if (activeSet && activeSet.size >= maxVoices) {
+      let overflow = activeSet.size - maxVoices + 1;
+      for (const oldest of activeSet) {
+        if (overflow <= 0) break;
+        this._chokeActiveSource(oldest, activeSet, tr, t, 0.004, 0.02);
+        overflow--;
+      }
     }
 
     const useReverse = opts.reverse !== undefined ? opts.reverse : tr.reverse;
-    const buf = useReverse && tr.reversedBuffer ? tr.reversedBuffer : tr.buffer;
+    let buf = tr.buffer;
+    if (useReverse) {
+      if (!tr.reversedBuffer) {
+        tr.reversedBuffer = this.createReversedBuffer(tr.buffer);
+      }
+      buf = tr.reversedBuffer;
+    }
 
     const src = rawCtx.createBufferSource();
     src.buffer = buf;
@@ -679,9 +892,11 @@ export class AudioGraph {
     src.start(t);
     src.stop(t + effectiveDur + 0.02);
 
-    const handle = { src, gainNode: envGain };
+    const handle: JamBreakzActiveSource = { src, gainNode: envGain };
+    activeSet?.add(handle);
     tr.activeSource = handle;
     src.onended = () => {
+      activeSet?.delete(handle);
       if (tr.activeSource === handle) tr.activeSource = null;
       try {
         src.disconnect();
@@ -691,16 +906,22 @@ export class AudioGraph {
       }
     };
 
-    this.callbacks.onActivity?.();
+    if (!opts.suppressActivity) {
+      this.callbacks.onActivity?.();
+    }
 
     if (!opts.fromMidiInput) {
       this.callbacks.onTrackMidiTrigger?.(trackIndex, velocity, t);
     }
 
     if (this.callbacks.onTrackHit) {
-      this.getToneDraw().schedule(() => {
-        this.callbacks.onTrackHit?.(trackIndex);
-      }, time);
+      const lastDraw = this.lastTrackHitDrawSec[trackIndex] ?? -1;
+      if (lastDraw < 0 || t < lastDraw || t - lastDraw >= TRACK_HIT_DRAW_COALESCE_SEC) {
+        this.lastTrackHitDrawSec[trackIndex] = t;
+        this.getToneDraw().schedule(() => {
+          this.callbacks.onTrackHit?.(trackIndex);
+        }, t);
+      }
     }
   }
 
@@ -722,6 +943,7 @@ export class AudioGraph {
     const nowSec = this.getToneContext().rawContext.currentTime;
     const anySolo = this.tracks.some((t) => t.solo);
     const allRollsOn = this.state.allRollHold || this.state.allRollLatch;
+    let triggeredAny = false;
 
     this.tracks.forEach((tr, idx) => {
       const audible = anySolo ? tr.solo : !tr.muted;
@@ -732,13 +954,17 @@ export class AudioGraph {
         const count = this.state.allRollRate;
         const subDur = stepDuration / count;
         const baseVel = idx === 0 ? 0.78 : 0.72;
+        const rollVoiceCap = count > 1 ? ROLL_ACTIVE_VOICES_PER_TRACK : MAX_ACTIVE_VOICES_PER_TRACK;
         for (let r = 0; r < count; r++) {
           const vel = count === 1 ? baseVel : baseVel * (0.58 + 0.42 * (r / (count - 1)));
           const pitchLift = count > 1 ? r * 0.4 : 0;
           this.triggerTrackSample(idx, audioTimeSec + r * subDur, {
             velocity: vel,
             pitch: pitchLift,
+            maxVoices: rollVoiceCap,
+            suppressActivity: true,
           });
+          triggeredAny = true;
         }
         return;
       }
@@ -752,15 +978,25 @@ export class AudioGraph {
           this.triggerTrackSample(idx, audioTimeSec, {
             velocity: 0.88,
             pitch: (trackStepIdx % 4) * 1.5,
+            maxVoices: ROLL_ACTIVE_VOICES_PER_TRACK,
+            suppressActivity: true,
           });
           this.triggerTrackSample(idx, audioTimeSec + stepDuration * 0.5, {
             velocity: 0.62,
             pitch: (trackStepIdx % 4) * 1.5 + 2,
+            maxVoices: ROLL_ACTIVE_VOICES_PER_TRACK,
+            suppressActivity: true,
           });
+          triggeredAny = true;
           return;
         }
         if (idx === 2 && trackStepIdx % 2 === 1) {
-          this.triggerTrackSample(idx, audioTimeSec, { velocity: 0.72, pitch: -2 });
+          this.triggerTrackSample(idx, audioTimeSec, {
+            velocity: 0.72,
+            pitch: -2,
+            suppressActivity: true,
+          });
+          triggeredAny = true;
           return;
         }
         if (idx === 0 && trackStepIdx % 4 !== 0) return;
@@ -779,7 +1015,9 @@ export class AudioGraph {
           velocity: step.velocity,
           pitch: step.pitch,
           reverse: stepReverse,
+          suppressActivity: true,
         });
+        triggeredAny = true;
       } else {
         const subDur = stepDuration / ratchet;
         for (let r = 0; r < ratchet; r++) {
@@ -789,21 +1027,29 @@ export class AudioGraph {
             velocity: rampVel,
             pitch: rampPitch,
             reverse: stepReverse,
+            maxVoices: ROLL_ACTIVE_VOICES_PER_TRACK,
+            suppressActivity: true,
           });
+          triggeredAny = true;
         }
       }
     });
+
+    if (triggeredAny) {
+      this.callbacks.onActivity?.();
+    }
 
     const selectedTrack = this.tracks[this.state.selectedTrack];
     const activeTrackStep = safeSixteenth % Math.max(1, selectedTrack?.length ?? 16);
     if (this.callbacks.onStep) {
       this.getToneDraw().schedule(() => {
         this.callbacks.onStep?.(activeTrackStep);
-      }, audioTimeSec);
+      }, Math.max(nowSec, audioTimeSec));
     }
   }
 
   cancelPendingDraw(): void {
+    this.lastTrackHitDrawSec.fill(-1);
     if (!this.state.audioReady) return;
     this.getToneDraw().cancel?.();
   }
@@ -813,18 +1059,23 @@ export class AudioGraph {
   // ---------------------------------------------------------------------------
 
   syncDelayToTempo(bpm: number): void {
-    if (!this.dubDelay) return;
-    const dottedEighthSec = Math.min(1.45, (60 / Math.max(30, bpm)) * 0.75);
-    rampParam(this.dubDelay.delayTime, dottedEighthSec, 0.04);
+    const safeBpm = Math.max(30, bpm);
+    if (this.dubDelay) {
+      const dottedEighthSec = Math.min(1.45, (60 / safeBpm) * 0.75);
+      rampParam(this.dubDelay.delayTime, dottedEighthSec, 0.04);
+    }
+    if (this.fillVerbDelay) {
+      const quarterNoteSec = Math.min(1.45, 60 / safeBpm);
+      rampParam(this.fillVerbDelay.delayTime, quarterNoteSec, 0.04);
+    }
   }
 
   setBpm(bpm: number): void {
     this.syncDelayToTempo(bpm);
   }
 
-  setSwing(swing: number): void {
-    if (!this.state.audioReady) return;
-    this.getToneTransport().swing = swing;
+  setSwing(_swing: number): void {
+    // Swing timing is computed directly by ClockLookaheadScheduler via JamSessionBridge.
   }
 
   updateTrackShaper(trackIndex: number): void {
@@ -854,9 +1105,9 @@ export class AudioGraph {
   }
 
   applyKitAudioParams(kit: JamBreakzKitPreset): void {
-    this.tracks.forEach((tr) => {
+    this.tracks.forEach((tr, idx) => {
       if (tr.audioNodes) {
-        tr.audioNodes.shaper.curve = this.makeShaperCurve(tr.drive, tr.crush);
+        this.applyShaperCurveIfChanged(`tr-${idx}`, tr.audioNodes.shaper, tr.drive, tr.crush);
         rampParam(tr.audioNodes.vol.gain, tr.volume, 0.03);
         rampParam(tr.audioNodes.delaySend.gain, tr.delaySend, 0.03);
         rampParam(tr.audioNodes.reverbSend.gain, tr.reverbSend, 0.03);
@@ -864,9 +1115,9 @@ export class AudioGraph {
     });
 
     if (this.dubDelay) rampParam(this.dubDelay.feedback, kit.master.delayFb, 0.03);
-    if (this.roomReverbReturn) rampParam(this.roomReverbReturn.gain, kit.master.reverbMix, 0.03);
+    this.setMasterReverbMix(kit.master.reverbMix);
     if (this.masterDrive) {
-      this.masterDrive.curve = this.makeShaperCurve(kit.master.punch * 0.55, 0);
+      this.applyShaperCurveIfChanged('master', this.masterDrive, kit.master.punch * 0.55, 0);
     }
     this.setMasterCompKnee(this.state.masterCompKnee);
     this.setMasterCompRatio(this.state.masterCompRatio);
@@ -878,16 +1129,53 @@ export class AudioGraph {
     if (this.dubDelay) rampParam(this.dubDelay.feedback, val, 0.02);
   }
 
-  setMasterReverbMix(val: number): void {
-    if (this.roomReverbReturn) rampParam(this.roomReverbReturn.gain, val, 0.02);
+  private _setRoomReverbConnected(on: boolean): void {
+    if (!this.roomReverbSendBus || !this.roomReverb) return;
+    if (on) {
+      if (this.roomReverbDisconnectTimer !== null) {
+        globalThis.clearTimeout(this.roomReverbDisconnectTimer);
+        this.roomReverbDisconnectTimer = null;
+      }
+      if (!this.roomReverbConnected) {
+        this.roomReverbSendBus.connect(this.roomReverb);
+        this.roomReverbConnected = true;
+      }
+    } else if (this.roomReverbConnected) {
+      try {
+        this.roomReverbSendBus.disconnect(this.roomReverb);
+      } catch {
+        // Ignore teardown errors.
+      }
+      this.roomReverbConnected = false;
+    }
   }
 
-  setMasterPunch(val: number): void {
+  setMasterReverbMix(val: number): void {
+    this.targetRoomReverbMix = val;
+    if (!this.roomReverbReturn) return;
+    if (val > 0.001) {
+      this._setRoomReverbConnected(true);
+      rampParam(this.roomReverbReturn.gain, val, 0.02);
+    } else {
+      rampParam(this.roomReverbReturn.gain, 0, 0.02);
+      if (this.roomReverbDisconnectTimer !== null) {
+        globalThis.clearTimeout(this.roomReverbDisconnectTimer);
+      }
+      this.roomReverbDisconnectTimer = globalThis.setTimeout(() => {
+        this.roomReverbDisconnectTimer = null;
+        if (this.targetRoomReverbMix <= 0.001) {
+          this._setRoomReverbConnected(false);
+        }
+      }, 40);
+    }
+  }
+
+  setMasterPunch(_val: number): void {
     if (this.masterDrive) {
       this.scheduleShaperCurveUpdate(
         'master',
         this.masterDrive,
-        () => val * 0.55,
+        () => this.state.masterPunch * 0.55,
         () => 0,
       );
     }
@@ -909,45 +1197,178 @@ export class AudioGraph {
     if (this.masterCompressor) this.masterCompressor.release.value = val;
   }
 
-  applyFillFilter(): void {
-    if (!this.masterFilter || !this.masterFilterDry || !this.masterFilterWet) return;
-    this.masterFilter.type = this.state.fillFilterMode;
-    rampParam(this.masterFilter.frequency, this.state.fillFilterCutoff, 0.02);
-    rampParam(this.masterFilter.Q, this.state.fillFilterQ, 0.02);
-    rampParam(this.masterFilterDry.gain, this.state.fillFilterOn ? 0 : 1, 0.015);
-    rampParam(this.masterFilterWet.gain, this.state.fillFilterOn ? 1 : 0, 0.015);
-  }
-
-  private _setFillVerbConnected(on: boolean): void {
-    if (!this.masterFilterOut || !this.fillVerbSmall || !this.fillVerbMed || !this.fillVerbLarge) {
-      return;
-    }
-    if (on && !this.fillVerbConnected) {
-      clearTimeout(this.fillVerbDisconnectTimer);
-      this.masterFilterOut.connect(this.fillVerbSmall);
-      this.masterFilterOut.connect(this.fillVerbMed);
-      this.masterFilterOut.connect(this.fillVerbLarge);
-      this.fillVerbConnected = true;
-    } else if (!on && this.fillVerbConnected) {
+  private _setMasterFilterConnected(on: boolean): void {
+    if (!this.masterBus || !this.masterFilter) return;
+    if (on) {
+      if (this.masterFilterDisconnectTimer !== null) {
+        globalThis.clearTimeout(this.masterFilterDisconnectTimer);
+        this.masterFilterDisconnectTimer = null;
+      }
+      if (!this.masterFilterConnected) {
+        this.masterBus.connect(this.masterFilter);
+        this.masterFilterConnected = true;
+      }
+    } else if (this.masterFilterConnected) {
       try {
-        this.masterFilterOut.disconnect(this.fillVerbSmall);
-        this.masterFilterOut.disconnect(this.fillVerbMed);
-        this.masterFilterOut.disconnect(this.fillVerbLarge);
+        this.masterBus.disconnect(this.masterFilter);
       } catch {
         // Ignore teardown errors.
       }
-      this.fillVerbConnected = false;
+      this.masterFilterConnected = false;
+    }
+  }
+
+  setFillFilterCutoff(cutoff: number): void {
+    if (!this.masterFilter) return;
+    rampParam(this.masterFilter.frequency, cutoff, 0.03);
+  }
+
+  setFillFilterQ(q: number): void {
+    if (!this.masterFilter) return;
+    rampParam(this.masterFilter.Q, q, 0.02);
+  }
+
+  applyFillFilter(): void {
+    if (!this.masterFilter || !this.masterFilterDry || !this.masterFilterWet) return;
+    if (this.masterFilter.type !== this.state.fillFilterMode) {
+      this.masterFilter.type = this.state.fillFilterMode;
+    }
+    rampParam(this.masterFilter.frequency, this.state.fillFilterCutoff, 0.02);
+    rampParam(this.masterFilter.Q, this.state.fillFilterQ, 0.02);
+    if (this.state.fillFilterOn) {
+      this._setMasterFilterConnected(true);
+      rampParam(this.masterFilterDry.gain, 0, 0.015);
+      rampParam(this.masterFilterWet.gain, 1, 0.015);
+    } else {
+      rampParam(this.masterFilterDry.gain, 1, 0.015);
+      rampParam(this.masterFilterWet.gain, 0, 0.015);
+      if (this.masterFilterDisconnectTimer !== null) {
+        globalThis.clearTimeout(this.masterFilterDisconnectTimer);
+      }
+      this.masterFilterDisconnectTimer = globalThis.setTimeout(() => {
+        this.masterFilterDisconnectTimer = null;
+        if (!this.state.fillFilterOn) {
+          this._setMasterFilterConnected(false);
+        }
+      }, 35);
+    }
+  }
+
+  private _getFillVerbStageNodes(stage: FillVerbStage): {
+    verb: JamBreakzReverbNode | null;
+    gain: JamBreakzGainNode | null;
+  } {
+    switch (stage) {
+      case 'small':
+        return { verb: this.fillVerbSmall, gain: this.fillVerbSmallGain };
+      case 'med':
+        return { verb: this.fillVerbMed, gain: this.fillVerbMedGain };
+      case 'large':
+        return { verb: this.fillVerbLarge, gain: this.fillVerbLargeGain };
+    }
+  }
+
+  private _setFillVerbOutputsConnected(on: boolean): void {
+    if (
+      !this.fillVerbSmall ||
+      !this.fillVerbMed ||
+      !this.fillVerbLarge ||
+      !this.fillVerbSmallGain ||
+      !this.fillVerbMedGain ||
+      !this.fillVerbLargeGain
+    ) {
+      return;
+    }
+    if (on && !this.fillVerbOutputsConnected) {
+      this.fillVerbSmall.connect(this.fillVerbSmallGain);
+      this.fillVerbMed.connect(this.fillVerbMedGain);
+      this.fillVerbLarge.connect(this.fillVerbLargeGain);
+      this.fillVerbOutputsConnected = true;
+    } else if (!on && this.fillVerbOutputsConnected) {
+      try {
+        this.fillVerbSmall.disconnect?.(this.fillVerbSmallGain);
+        this.fillVerbMed.disconnect?.(this.fillVerbMedGain);
+        this.fillVerbLarge.disconnect?.(this.fillVerbLargeGain);
+      } catch {
+        // Ignore teardown errors.
+      }
+      this.fillVerbOutputsConnected = false;
+    }
+  }
+
+  private _setFillVerbStageInputConnected(stage: FillVerbStage, on: boolean): void {
+    if (!this.masterFilterOut) return;
+    const { verb } = this._getFillVerbStageNodes(stage);
+    if (!verb) return;
+    if (on && !this.fillVerbStageInputConnected[stage]) {
+      this.masterFilterOut.connect(verb);
+      this.fillVerbStageInputConnected[stage] = true;
+    } else if (!on && this.fillVerbStageInputConnected[stage]) {
+      try {
+        this.masterFilterOut.disconnect(verb);
+      } catch {
+        // Ignore teardown errors.
+      }
+      this.fillVerbStageInputConnected[stage] = false;
+    }
+  }
+
+  private _setFillVerbDelayConnected(on: boolean): void {
+    if (!this.fillVerbOut || !this.fillVerbDelay || !this.fillVerbDelayReturn || !this.masterDrive) {
+      return;
+    }
+    if (on) {
+      if (this.fillVerbDelayDisconnectTimer !== null) {
+        globalThis.clearTimeout(this.fillVerbDelayDisconnectTimer);
+        this.fillVerbDelayDisconnectTimer = null;
+      }
+      if (!this.fillVerbDelayConnected) {
+        this.fillVerbOut.connect(this.fillVerbDelay);
+        this.fillVerbDelay.connect(this.fillVerbDelayReturn);
+        this.fillVerbDelayReturn.connect(this.masterDrive);
+        this.fillVerbDelayConnected = true;
+      }
+    } else if (this.fillVerbDelayConnected) {
+      try {
+        this.fillVerbOut.disconnect(this.fillVerbDelay);
+        this.fillVerbDelay.disconnect?.(this.fillVerbDelayReturn);
+        this.fillVerbDelayReturn.disconnect(this.masterDrive);
+      } catch {
+        // Ignore teardown errors.
+      }
+      this.fillVerbDelayConnected = false;
     }
   }
 
   applyFillReverbProgress(p: number, beatsDone: number): void {
-    this._setFillVerbConnected(true);
+    if (this.fillVerbDisconnectTimer !== null) {
+      globalThis.clearTimeout(this.fillVerbDisconnectTimer);
+      this.fillVerbDisconnectTimer = null;
+    }
+    this._setFillVerbOutputsConnected(true);
 
     let effectiveP = p;
-    if (beatsDone >= 7 && this.fillVerbDelay) {
+    if (beatsDone >= 7 && this.fillVerbDelay && this.fillVerbDelayReturn) {
       const p2 = 0.8 - (p - 0.8);
-      rampParam(this.fillVerbDelay.wet, 0.5, 0.04);
-      if (beatsDone === 8) rampParam(this.fillVerbDelay.wet, 0, '2n');
+      if (this.fillVerbDelayPhase === 'idle') {
+        this.fillVerbDelayPhase = 'beat7';
+        this._setFillVerbDelayConnected(true);
+        rampParam(this.fillVerbDelayReturn.gain, 0.5, 0.04);
+      }
+      if (beatsDone === 8 && this.fillVerbDelayPhase !== 'beat8') {
+        this.fillVerbDelayPhase = 'beat8';
+        const halfNoteSec = 120 / Math.max(30, this.state.bpm);
+        rampParam(this.fillVerbDelayReturn.gain, 0, halfNoteSec);
+        if (this.fillVerbDelayDisconnectTimer !== null) {
+          globalThis.clearTimeout(this.fillVerbDelayDisconnectTimer);
+        }
+        this.fillVerbDelayDisconnectTimer = globalThis.setTimeout(() => {
+          this.fillVerbDelayDisconnectTimer = null;
+          if (!this.state.fillVerbRunning) {
+            this._setFillVerbDelayConnected(false);
+          }
+        }, Math.round(halfNoteSec * 1000) + 60);
+      }
       effectiveP = p2;
     }
 
@@ -966,6 +1387,10 @@ export class AudioGraph {
     const wet = (0.18 + 0.82 * effectiveP) * this.state.fillVerbMaxWet;
     const dry = 1.0 - 0.35 * effectiveP * this.state.fillVerbMaxWet;
 
+    this._setFillVerbStageInputConnected('small', gSmall > 0.001);
+    this._setFillVerbStageInputConnected('med', gMed > 0.001);
+    this._setFillVerbStageInputConnected('large', gLarge > 0.001);
+
     rampParam(this.fillVerbSmallGain.gain, gSmall, 0.04);
     rampParam(this.fillVerbMedGain.gain, gMed, 0.04);
     rampParam(this.fillVerbLargeGain.gain, gLarge, 0.04);
@@ -974,6 +1399,10 @@ export class AudioGraph {
   }
 
   resetFillReverbAudio(): void {
+    this.fillVerbDelayPhase = 'idle';
+    if (this.fillVerbDelayReturn) {
+      rampParam(this.fillVerbDelayReturn.gain, 0, 0.08);
+    }
     if (
       !this.fillVerbWet ||
       !this.fillVerbDry ||
@@ -989,9 +1418,18 @@ export class AudioGraph {
     rampParam(this.fillVerbMedGain.gain, 0, 0.08);
     rampParam(this.fillVerbLargeGain.gain, 0, 0.08);
 
-    clearTimeout(this.fillVerbDisconnectTimer);
-    this.fillVerbDisconnectTimer = window.setTimeout(() => {
-      if (!this.state.fillVerbRunning) this._setFillVerbConnected(false);
+    if (this.fillVerbDisconnectTimer !== null) {
+      globalThis.clearTimeout(this.fillVerbDisconnectTimer);
+    }
+    this.fillVerbDisconnectTimer = globalThis.setTimeout(() => {
+      this.fillVerbDisconnectTimer = null;
+      if (!this.state.fillVerbRunning) {
+        this._setFillVerbStageInputConnected('small', false);
+        this._setFillVerbStageInputConnected('med', false);
+        this._setFillVerbStageInputConnected('large', false);
+        this._setFillVerbOutputsConnected(false);
+        this._setFillVerbDelayConnected(false);
+      }
     }, 120);
   }
 

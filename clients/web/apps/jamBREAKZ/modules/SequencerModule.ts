@@ -6,6 +6,7 @@ export interface SequencerHostApp {
   tracks: JamBreakzTrack[];
   showToast(message: string, ledType?: string): void;
   notifyPatternChanged(): void;
+  notifyPatternChangedThrottled?(): void;
 }
 
 interface StepPadRef {
@@ -25,6 +26,24 @@ export class SequencerModule {
   private readonly stepPadRefs: StepPadRef[] = [];
   private readonly oledStepRefs: HTMLSpanElement[] = [];
   private oledCounterEl: HTMLElement | null = null;
+  private renderedPlayheadPad = -1;
+
+  // Cached P-Lock & Sequencer DOM references
+  private plockTitleEl: HTMLElement | null = null;
+  private plockActiveBadge: HTMLElement | null = null;
+  private plVelInput: HTMLInputElement | null = null;
+  private plVelVal: HTMLElement | null = null;
+  private plRatchetVal: HTMLElement | null = null;
+  private ratchetBtns: HTMLElement[] = [];
+  private plPitchInput: HTMLInputElement | null = null;
+  private plPitchVal: HTMLElement | null = null;
+  private plProbInput: HTMLInputElement | null = null;
+  private plProbVal: HTMLElement | null = null;
+  private plMicroInput: HTMLInputElement | null = null;
+  private plMicroVal: HTMLElement | null = null;
+  private plRevBtn: HTMLElement | null = null;
+  private fillLed: HTMLElement | null = null;
+  private btnFill: HTMLElement | null = null;
 
   constructor(app: SequencerHostApp, audio: AudioGraph) {
     this.app = app;
@@ -32,14 +51,53 @@ export class SequencerModule {
   }
 
   init(): void {
+    this._cacheDomRefs();
     this.initOledStepBar();
     this.initStepGrid();
     this.bindEvents();
   }
 
+  private _cacheDomRefs(): void {
+    this.plockTitleEl = document.getElementById('plock-title');
+    this.plockActiveBadge = document.getElementById('plock-active-badge');
+    this.plVelInput = document.getElementById('pl-vel') as HTMLInputElement | null;
+    this.plVelVal = document.getElementById('pl-vel-val');
+    this.plRatchetVal = document.getElementById('pl-ratchet-val');
+    this.ratchetBtns = Array.from(document.querySelectorAll<HTMLElement>('.r-btn'));
+    this.plPitchInput = document.getElementById('pl-pitch') as HTMLInputElement | null;
+    this.plPitchVal = document.getElementById('pl-pitch-val');
+    this.plProbInput = document.getElementById('pl-prob') as HTMLInputElement | null;
+    this.plProbVal = document.getElementById('pl-prob-val');
+    this.plMicroInput = document.getElementById('pl-micro') as HTMLInputElement | null;
+    this.plMicroVal = document.getElementById('pl-micro-val');
+    this.plRevBtn = document.getElementById('pl-rev');
+    this.fillLed = document.getElementById('fill-led');
+    this.btnFill = document.getElementById('btn-fill');
+  }
+
+  private _notifyPatternSliderChange(): void {
+    if (typeof this.app.notifyPatternChangedThrottled === 'function') {
+      this.app.notifyPatternChangedThrottled();
+    } else {
+      this.app.notifyPatternChanged();
+    }
+  }
+
   sync(): void {
     this.renderStepGrid();
     this.syncPlockInspector();
+  }
+
+  syncPlayheadOnTabShow(): void {
+    const stepIdx = this.app.state.currentStep;
+    if (this.renderedPlayheadPad === stepIdx) return;
+    if (this.renderedPlayheadPad >= 0 && this.stepPadRefs[this.renderedPlayheadPad]) {
+      this.stepPadRefs[this.renderedPlayheadPad].pad.classList.remove('playing');
+    }
+    if (stepIdx >= 0 && this.stepPadRefs[stepIdx]) {
+      this.stepPadRefs[stepIdx].pad.classList.add('playing');
+    }
+    this.renderedPlayheadPad = stepIdx;
   }
 
   initOledStepBar(): void {
@@ -52,7 +110,7 @@ export class SequencerModule {
 
     for (let i = 0; i < MAX_STEPS; i++) {
       const seg = document.createElement('span');
-      seg.className = 'h-2 rounded-[2px] bg-oled-outline transition-colors duration-75';
+      seg.className = 'oled-seg';
       bar.appendChild(seg);
       this.oledStepRefs.push(seg);
     }
@@ -68,14 +126,10 @@ export class SequencerModule {
     const isPlaying = this.app.state.currentStep === i;
     const hasPlock = st.ratchet > 1 || st.pitch !== 0 || st.prob < 100 || st.micro !== 0 || st.reverse;
 
-    let colorClass = 'bg-oled-outline';
-    if (isPlaying) {
-      colorClass = 'bg-white shadow-[0_0_8px_rgba(255,255,255,0.85)]';
-    } else if (st.active) {
-      colorClass = hasPlock ? 'bg-oled-blue' : 'bg-oled-gold';
-    }
-
-    seg.className = `h-2 rounded-[2px] transition-colors duration-75 ${colorClass} ${outOfRange ? 'opacity-25' : ''}`;
+    seg.classList.toggle('oled-seg-playing', isPlaying);
+    seg.classList.toggle('oled-seg-active', !isPlaying && st.active && !hasPlock);
+    seg.classList.toggle('oled-seg-plock', !isPlaying && st.active && hasPlock);
+    seg.classList.toggle('oled-seg-dim', outOfRange);
   }
 
   updateOledCounter(stepIdx: number): void {
@@ -83,7 +137,10 @@ export class SequencerModule {
     const tr = this.app.tracks[this.app.state.selectedTrack];
     const lenStr = String(tr.length).padStart(2, '0');
     const curStr = stepIdx >= 0 ? String(stepIdx + 1).padStart(2, '0') : '00';
-    this.oledCounterEl.textContent = `${curStr} / ${lenStr}`;
+    const nextText = `${curStr} / ${lenStr}`;
+    if (this.oledCounterEl.textContent !== nextText) {
+      this.oledCounterEl.textContent = nextText;
+    }
   }
 
   initStepGrid(): void {
@@ -91,11 +148,15 @@ export class SequencerModule {
     if (!grid) return;
     grid.replaceChildren();
     this.stepPadRefs.length = 0;
+    this.renderedPlayheadPad = -1;
 
     for (let i = 0; i < MAX_STEPS; i++) {
       const isBeat = i % 4 === 0;
       const pad = document.createElement('button');
       pad.type = 'button';
+      pad.className = isBeat
+        ? 'step-pad beat-marker rounded-lg p-1.5 sm:p-2 flex flex-col justify-between items-center h-16 sm:h-20 cursor-pointer'
+        : 'step-pad rounded-lg p-1.5 sm:p-2 flex flex-col justify-between items-center h-16 sm:h-20 cursor-pointer';
 
       const topRow = document.createElement('div');
       topRow.className = 'w-full flex items-center justify-between';
@@ -111,13 +172,13 @@ export class SequencerModule {
       topRow.appendChild(ledEl);
 
       const tagEl = document.createElement('div');
-      tagEl.className = 'font-mono-tech text-[9px] font-bold text-zinc-500';
+      tagEl.className = 'step-pad-tag font-mono-tech text-[9px] font-bold';
 
       const barWrap = document.createElement('div');
       barWrap.className = 'w-full h-1 rounded-full bg-zinc-900 overflow-hidden';
 
       const barEl = document.createElement('div');
-      barEl.className = 'h-full bg-transparent';
+      barEl.className = 'step-pad-bar h-full';
       barWrap.appendChild(barEl);
 
       pad.appendChild(topRow);
@@ -159,23 +220,33 @@ export class SequencerModule {
     const st = tr.steps[i];
     const outOfRange = i >= tr.length;
     const isSelected = i === this.app.state.selectedStep;
+    const isPlaying = this.app.state.currentStep === i;
     const hasPlock = st.ratchet > 1 || st.pitch !== 0 || st.prob < 100 || st.micro !== 0 || st.reverse;
 
-    ref.pad.className = [
-      'step-pad rounded-lg p-1.5 sm:p-2 flex flex-col justify-between items-center h-16 sm:h-20 cursor-pointer',
-      ref.isBeat ? 'beat-marker' : '',
-      st.active ? 'active' : '',
-      outOfRange ? 'out-of-range' : '',
-      isSelected ? 'selected-plock' : '',
-      this.app.state.currentStep === i ? 'playing' : '',
-    ].join(' ');
+    ref.pad.classList.toggle('active', st.active);
+    ref.pad.classList.toggle('out-of-range', outOfRange);
+    ref.pad.classList.toggle('selected-plock', isSelected);
+    ref.pad.classList.toggle('playing', isPlaying);
+    if (isPlaying) {
+      this.renderedPlayheadPad = i;
+    } else if (this.renderedPlayheadPad === i) {
+      this.renderedPlayheadPad = -1;
+    }
 
-    ref.ledEl.className = `led ${st.active ? (hasPlock ? 'on-cyan' : 'on-amber') : ''}`;
-    ref.tagEl.className = `font-mono-tech text-[9px] font-bold ${st.ratchet > 1 ? 'text-cyan-300' : 'text-zinc-500'}`;
-    ref.tagEl.textContent = st.ratchet > 1 ? `${st.ratchet}x` : st.reverse ? 'REV' : '';
+    ref.ledEl.classList.toggle('on-cyan', st.active && hasPlock);
+    ref.ledEl.classList.toggle('on-amber', st.active && !hasPlock);
 
-    ref.barEl.className = `h-full ${st.active ? 'bg-amber-400' : 'bg-transparent'}`;
-    ref.barEl.style.width = `${Math.round(st.velocity * 100)}%`;
+    ref.tagEl.classList.toggle('step-pad-tag-ratchet', st.ratchet > 1);
+    const nextTag = st.ratchet > 1 ? `${st.ratchet}x` : st.reverse ? 'REV' : '';
+    if (ref.tagEl.textContent !== nextTag) {
+      ref.tagEl.textContent = nextTag;
+    }
+
+    ref.barEl.classList.toggle('step-pad-bar-active', st.active);
+    const nextWidth = `${Math.round(st.velocity * 100)}%`;
+    if (ref.barEl.style.width !== nextWidth) {
+      ref.barEl.style.width = nextWidth;
+    }
 
     this.updateOledStep(i);
   }
@@ -194,14 +265,19 @@ export class SequencerModule {
 
     this.app.state.currentStep = stepIdx;
 
-    if (prev >= 0 && this.stepPadRefs[prev]) {
-      this.stepPadRefs[prev].pad.classList.remove('playing');
-      this.updateOledStep(prev);
+    const seqVisible = this.app.state.activeTab === 'sequencer';
+    if (seqVisible) {
+      if (this.renderedPlayheadPad >= 0 && this.stepPadRefs[this.renderedPlayheadPad]) {
+        this.stepPadRefs[this.renderedPlayheadPad].pad.classList.remove('playing');
+      }
+      if (stepIdx >= 0 && this.stepPadRefs[stepIdx]) {
+        this.stepPadRefs[stepIdx].pad.classList.add('playing');
+      }
+      this.renderedPlayheadPad = stepIdx;
     }
-    if (stepIdx >= 0 && this.stepPadRefs[stepIdx]) {
-      this.stepPadRefs[stepIdx].pad.classList.add('playing');
-      this.updateOledStep(stepIdx);
-    }
+
+    if (prev >= 0) this.updateOledStep(prev);
+    if (stepIdx >= 0) this.updateOledStep(stepIdx);
 
     this.updateOledCounter(stepIdx);
   }
@@ -210,59 +286,44 @@ export class SequencerModule {
     const tr = this.app.tracks[this.app.state.selectedTrack];
     const st = tr.steps[this.app.state.selectedStep];
 
-    const titleEl = document.getElementById('plock-title');
-    if (titleEl) {
-      titleEl.textContent = `T${this.app.state.selectedTrack + 1} ${tr.name} // STEP ${String(this.app.state.selectedStep + 1).padStart(2, '0')} P-LOCK`;
+    if (this.plockTitleEl) {
+      this.plockTitleEl.textContent = `T${this.app.state.selectedTrack + 1} ${tr.name} // STEP ${String(this.app.state.selectedStep + 1).padStart(2, '0')} P-LOCK`;
     }
 
-    const badge = document.getElementById('plock-active-badge');
-    if (badge) {
-      badge.textContent = st.active ? 'ACTIVE' : 'OFF';
-      badge.className = st.active
-        ? 'font-mono-tech text-[9px] px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/40'
-        : 'font-mono-tech text-[9px] px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-400';
+    if (this.plockActiveBadge) {
+      this.plockActiveBadge.textContent = st.active ? 'ACTIVE' : 'OFF';
+      this.plockActiveBadge.classList.toggle('plock-badge-active', st.active);
     }
 
-    const velInput = document.getElementById('pl-vel') as HTMLInputElement | null;
-    const velVal = document.getElementById('pl-vel-val');
-    if (velInput) velInput.value = String(Math.round(st.velocity * 100));
-    if (velVal) velVal.textContent = `${Math.round(st.velocity * 100)}%`;
+    const velPct = Math.round(st.velocity * 100);
+    if (this.plVelInput) this.plVelInput.value = String(velPct);
+    if (this.plVelVal) this.plVelVal.textContent = `${velPct}%`;
 
-    const ratchetVal = document.getElementById('pl-ratchet-val');
-    if (ratchetVal) ratchetVal.textContent = `${st.ratchet}x`;
-    document.querySelectorAll<HTMLElement>('.r-btn').forEach((btn) => {
-      const active = Number(btn.dataset.r) === st.ratchet;
-      btn.classList.toggle('hw-btn-amber', active);
-    });
+    if (this.plRatchetVal) this.plRatchetVal.textContent = `${st.ratchet}x`;
+    for (const btn of this.ratchetBtns) {
+      btn.classList.toggle('hw-btn-amber', Number(btn.dataset.r) === st.ratchet);
+    }
 
-    const pitchInput = document.getElementById('pl-pitch') as HTMLInputElement | null;
-    const pitchVal = document.getElementById('pl-pitch-val');
-    if (pitchInput) pitchInput.value = String(st.pitch);
-    if (pitchVal) pitchVal.textContent = `${st.pitch >= 0 ? '+' : ''}${st.pitch} st`;
+    if (this.plPitchInput) this.plPitchInput.value = String(st.pitch);
+    if (this.plPitchVal) this.plPitchVal.textContent = `${st.pitch >= 0 ? '+' : ''}${st.pitch} st`;
 
-    const probInput = document.getElementById('pl-prob') as HTMLInputElement | null;
-    const probVal = document.getElementById('pl-prob-val');
-    if (probInput) probInput.value = String(st.prob);
-    if (probVal) probVal.textContent = `${st.prob}%`;
+    if (this.plProbInput) this.plProbInput.value = String(st.prob);
+    if (this.plProbVal) this.plProbVal.textContent = `${st.prob}%`;
 
-    const microInput = document.getElementById('pl-micro') as HTMLInputElement | null;
-    const microVal = document.getElementById('pl-micro-val');
-    if (microInput) microInput.value = String(st.micro);
-    if (microVal) microVal.textContent = `${st.micro >= 0 ? '+' : ''}${st.micro} ms`;
+    if (this.plMicroInput) this.plMicroInput.value = String(st.micro);
+    if (this.plMicroVal) this.plMicroVal.textContent = `${st.micro >= 0 ? '+' : ''}${st.micro} ms`;
 
-    const revBtn = document.getElementById('pl-rev');
-    if (revBtn) {
-      revBtn.textContent = st.reverse ? 'REVERSED' : 'NORMAL';
-      revBtn.classList.toggle('hw-btn-amber', st.reverse);
+    if (this.plRevBtn) {
+      this.plRevBtn.textContent = st.reverse ? 'REVERSED' : 'NORMAL';
+      this.plRevBtn.classList.toggle('hw-btn-amber', st.reverse);
     }
   }
 
   setFillActive(on: boolean): void {
+    if (this.app.state.fillActive === on) return;
     this.app.state.fillActive = on;
-    const fillLed = document.getElementById('fill-led');
-    const btnFill = document.getElementById('btn-fill');
-    if (fillLed) fillLed.className = on ? 'led on-cyan' : 'led';
-    if (btnFill) btnFill.classList.toggle('pressed', on);
+    this.fillLed?.classList.toggle('on-cyan', on);
+    this.btnFill?.classList.toggle('pressed', on);
   }
 
   generateBreakVariation(): void {
@@ -316,7 +377,7 @@ export class SequencerModule {
       }
     });
 
-    document.getElementById('btn-fill')?.addEventListener('pointerdown', (e) => {
+    this.btnFill?.addEventListener('pointerdown', (e) => {
       e.preventDefault();
       this.setFillActive(true);
     });
@@ -327,17 +388,17 @@ export class SequencerModule {
     const getSelStep = () =>
       this.app.tracks[this.app.state.selectedTrack].steps[this.app.state.selectedStep];
 
-    document.getElementById('pl-vel')?.addEventListener('input', (e) => {
+    this.plVelInput?.addEventListener('input', (e) => {
       const target = e.target as HTMLInputElement;
       const st = getSelStep();
       st.velocity = Number(target.value) / 100;
-      const valEl = document.getElementById('pl-vel-val');
-      if (valEl) valEl.textContent = `${target.value}%`;
+      if (this.plVelVal) this.plVelVal.textContent = `${target.value}%`;
       this.updateStepPadUI(this.app.state.selectedStep);
-      this.app.notifyPatternChanged();
+      this._notifyPatternSliderChange();
     });
+    this.plVelInput?.addEventListener('change', () => this.app.notifyPatternChanged());
 
-    document.querySelectorAll<HTMLElement>('.r-btn').forEach((btn) => {
+    for (const btn of this.ratchetBtns) {
       btn.addEventListener('click', () => {
         const st = getSelStep();
         st.ratchet = Number(btn.dataset.r);
@@ -346,39 +407,39 @@ export class SequencerModule {
         this.updateStepPadUI(this.app.state.selectedStep);
         this.app.notifyPatternChanged();
       });
-    });
+    }
 
-    document.getElementById('pl-pitch')?.addEventListener('input', (e) => {
+    this.plPitchInput?.addEventListener('input', (e) => {
       const target = e.target as HTMLInputElement;
       const st = getSelStep();
       st.pitch = Number(target.value);
-      const valEl = document.getElementById('pl-pitch-val');
-      if (valEl) valEl.textContent = `${st.pitch >= 0 ? '+' : ''}${st.pitch} st`;
+      if (this.plPitchVal) this.plPitchVal.textContent = `${st.pitch >= 0 ? '+' : ''}${st.pitch} st`;
       this.updateStepPadUI(this.app.state.selectedStep);
-      this.app.notifyPatternChanged();
+      this._notifyPatternSliderChange();
     });
+    this.plPitchInput?.addEventListener('change', () => this.app.notifyPatternChanged());
 
-    document.getElementById('pl-prob')?.addEventListener('input', (e) => {
+    this.plProbInput?.addEventListener('input', (e) => {
       const target = e.target as HTMLInputElement;
       const st = getSelStep();
       st.prob = Number(target.value);
-      const valEl = document.getElementById('pl-prob-val');
-      if (valEl) valEl.textContent = `${st.prob}%`;
+      if (this.plProbVal) this.plProbVal.textContent = `${st.prob}%`;
       this.updateStepPadUI(this.app.state.selectedStep);
-      this.app.notifyPatternChanged();
+      this._notifyPatternSliderChange();
     });
+    this.plProbInput?.addEventListener('change', () => this.app.notifyPatternChanged());
 
-    document.getElementById('pl-micro')?.addEventListener('input', (e) => {
+    this.plMicroInput?.addEventListener('input', (e) => {
       const target = e.target as HTMLInputElement;
       const st = getSelStep();
       st.micro = Number(target.value);
-      const valEl = document.getElementById('pl-micro-val');
-      if (valEl) valEl.textContent = `${st.micro >= 0 ? '+' : ''}${st.micro} ms`;
+      if (this.plMicroVal) this.plMicroVal.textContent = `${st.micro >= 0 ? '+' : ''}${st.micro} ms`;
       this.updateStepPadUI(this.app.state.selectedStep);
-      this.app.notifyPatternChanged();
+      this._notifyPatternSliderChange();
     });
+    this.plMicroInput?.addEventListener('change', () => this.app.notifyPatternChanged());
 
-    document.getElementById('pl-rev')?.addEventListener('click', () => {
+    this.plRevBtn?.addEventListener('click', () => {
       const st = getSelStep();
       st.reverse = !st.reverse;
       this.syncPlockInspector();

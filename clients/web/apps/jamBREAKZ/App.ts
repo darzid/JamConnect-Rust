@@ -25,7 +25,7 @@ import {
   type JamBreakzTrack,
   type JamBreakzVoiceParams,
 } from './constants.ts';
-import { AudioGraph } from './AudioGraph.ts';
+import { AudioGraph, configureJamBreakzAudioContext } from './AudioGraph.ts';
 import { Oscilloscope } from './components/Oscilloscope.ts';
 import { SequencerModule } from './modules/SequencerModule.ts';
 import { AnalogVoiceModule } from './modules/AnalogVoiceModule.ts';
@@ -48,9 +48,19 @@ interface TrackCardRef {
   muteBtn: HTMLButtonElement;
   soloBtn: HTMLButtonElement;
   canvasEl: HTMLCanvasElement;
+  ctx: CanvasRenderingContext2D | null;
+}
+
+interface TabEntryRef {
+  name: string;
+  button: HTMLButtonElement;
+  panel: HTMLElement | null;
+  led: HTMLElement | null;
 }
 
 const VALID_FILTER_MODES = new Set<JamBreakzFilterMode>(['lowpass', 'bandpass', 'highpass']);
+const WAVEFORM_PEAK_BINS = 128;
+const PATTERN_SYNC_THROTTLE_MS = 60;
 
 function isFilterMode(value: unknown): value is JamBreakzFilterMode {
   return typeof value === 'string' && VALID_FILTER_MODES.has(value as JamBreakzFilterMode);
@@ -86,9 +96,12 @@ export class App {
   private userKits: Record<string, JamBreakzKitPreset> = {};
   private readonly trackCardRefs: TrackCardRef[] = [];
   private readonly trackLedTimers: number[] = [0, 0, 0, 0, 0, 0];
+  private readonly waveformPeakCache = new WeakMap<AudioBuffer, Float32Array>();
+  private readonly tabRefs: TabEntryRef[] = [];
+  private readonly tabKeyMap: Record<string, string> = {};
+  private patternSyncTimer: ReturnType<typeof setTimeout> | null = null;
   private toastTimer = 0;
   private saveModalCallback: ((name: string) => void) | null = null;
-  private tabButtons: NodeListOf<HTMLButtonElement> | null = null;
   private btnPlay: HTMLButtonElement | null = null;
   private bpmInput: HTMLInputElement | null = null;
   private bpmDec: HTMLButtonElement | null = null;
@@ -96,6 +109,9 @@ export class App {
   private jamBadge: HTMLElement | null = null;
 
   constructor() {
+    // Configure Tone.Context before JamSessionBridge touches Tone.Transport / Tone.now()
+    configureJamBreakzAudioContext();
+
     this.state = createInitialAppState();
     this.tracks = createInitialTracks();
     this.analogVoiceParams = { ...DEFAULT_ANALOG_VOICE_PARAMS };
@@ -136,14 +152,20 @@ export class App {
       fills: new FillsModule(this, this.audio),
     };
 
-    lucide?.createIcons?.();
-
     this.createTabButtons();
-    this.tabButtons = document.querySelectorAll<HTMLButtonElement>('[data-tab]');
-    this.tabButtons.forEach((btn) => {
+    const tabButtons = document.querySelectorAll<HTMLButtonElement>('[data-tab]');
+    tabButtons.forEach((btn, tabIndex) => {
+      const tab = btn.dataset.tab;
+      if (!tab) return;
+      this.tabRefs.push({
+        name: tab,
+        button: btn,
+        panel: document.getElementById(`panel-${tab}`),
+        led: document.getElementById(`tab-led-${tab}`),
+      });
+      this.tabKeyMap[String(tabIndex + 1)] = tab;
       btn.addEventListener('click', () => {
-        const tab = btn.dataset.tab;
-        if (tab) this.switchTab(tab);
+        this.switchTab(tab);
       });
     });
 
@@ -229,7 +251,19 @@ export class App {
   }
 
   notifyPatternChanged(): void {
+    if (this.patternSyncTimer !== null) {
+      globalThis.clearTimeout(this.patternSyncTimer);
+      this.patternSyncTimer = null;
+    }
     this.bridge.notifyPatternChanged();
+  }
+
+  notifyPatternChangedThrottled(): void {
+    if (this.patternSyncTimer !== null) return;
+    this.patternSyncTimer = globalThis.setTimeout(() => {
+      this.patternSyncTimer = null;
+      this.bridge.notifyPatternChanged();
+    }, PATTERN_SYNC_THROTTLE_MS);
   }
 
   notifyParameterChanged(parameterId: string, value: unknown): void {
@@ -654,6 +688,7 @@ export class App {
     this.tracks.forEach((tr, idx) => {
       const card = document.createElement('div');
       card.id = `track-card-${idx}`;
+      card.className = 'track-card rounded-lg p-2 cursor-pointer';
 
       const header = document.createElement('div');
       header.className = 'flex items-center justify-between gap-1 mb-1.5';
@@ -666,6 +701,7 @@ export class App {
       ledEl.className = 'led shrink-0';
 
       const titleEl = document.createElement('span');
+      titleEl.className = 'track-card-title font-mono-tech text-[10px] font-bold truncate';
       titleEl.textContent = `T${idx + 1} ${tr.name}`;
 
       left.appendChild(ledEl);
@@ -677,11 +713,13 @@ export class App {
       const muteBtn = document.createElement('button');
       muteBtn.type = 'button';
       muteBtn.dataset.mute = String(idx);
+      muteBtn.className = 'track-card-mute px-1.5 py-0.5 rounded font-mono-tech text-[9px] font-bold cursor-pointer';
       muteBtn.textContent = 'M';
 
       const soloBtn = document.createElement('button');
       soloBtn.type = 'button';
       soloBtn.dataset.solo = String(idx);
+      soloBtn.className = 'track-card-solo px-1.5 py-0.5 rounded font-mono-tech text-[9px] font-bold cursor-pointer';
       soloBtn.textContent = 'S';
 
       right.appendChild(muteBtn);
@@ -720,7 +758,15 @@ export class App {
       });
 
       grid.appendChild(card);
-      this.trackCardRefs.push({ card, ledEl, titleEl, muteBtn, soloBtn, canvasEl });
+      this.trackCardRefs.push({
+        card,
+        ledEl,
+        titleEl,
+        muteBtn,
+        soloBtn,
+        canvasEl,
+        ctx: canvasEl.getContext('2d'),
+      });
     });
 
     this.renderTrackCards();
@@ -737,20 +783,9 @@ export class App {
       const ref = this.trackCardRefs[idx];
       const isSelected = idx === this.state.selectedTrack;
 
-      ref.card.className = `rounded-lg p-2 cursor-pointer transition border ${
-        isSelected
-          ? 'bg-zinc-800/90 border-amber-500 shadow-[0_0_12px_rgba(245,158,11,0.18)]'
-          : 'hw-inset border-zinc-800 hover:border-zinc-600'
-      }`;
-      ref.titleEl.className = `font-mono-tech text-[10px] font-bold truncate ${
-        isSelected ? 'text-amber-400' : 'text-zinc-200'
-      }`;
-      ref.muteBtn.className = `px-1.5 py-0.5 rounded font-mono-tech text-[9px] font-bold border cursor-pointer ${
-        tr.muted ? 'bg-red-500/80 text-white border-red-400' : 'bg-zinc-900 text-zinc-400 border-zinc-700'
-      }`;
-      ref.soloBtn.className = `px-1.5 py-0.5 rounded font-mono-tech text-[9px] font-bold border cursor-pointer ${
-        tr.solo ? 'bg-amber-500 text-zinc-950 border-amber-300' : 'bg-zinc-900 text-zinc-400 border-zinc-700'
-      }`;
+      ref.card.classList.toggle('track-card-selected', isSelected);
+      ref.muteBtn.classList.toggle('is-muted', tr.muted);
+      ref.soloBtn.classList.toggle('is-solo', tr.solo);
     });
   }
 
@@ -758,7 +793,9 @@ export class App {
     const ref = this.trackCardRefs[trackIndex];
     const led = ref ? ref.ledEl : document.getElementById(`track-led-${trackIndex}`);
     if (!led) return;
-    led.classList.add('on-amber');
+    if (!led.classList.contains('on-amber')) {
+      led.classList.add('on-amber');
+    }
     clearTimeout(this.trackLedTimers[trackIndex]);
     this.trackLedTimers[trackIndex] = window.setTimeout(() => {
       led.classList.remove('on-amber');
@@ -774,21 +811,61 @@ export class App {
     card.classList.add('capture-flash');
   }
 
-  drawTrackWaveform(idx: number): void {
+  private _getOrComputeWaveformPeaks(buffer: AudioBuffer): Float32Array {
+    const cached = this.waveformPeakCache.get(buffer);
+    if (cached) return cached;
+
+    const data = buffer.getChannelData(0);
+    const bins = WAVEFORM_PEAK_BINS;
+    const peaks = new Float32Array(bins * 2);
+    const len = data.length;
+
+    for (let b = 0; b < bins; b++) {
+      const start = Math.floor((b * len) / bins);
+      const end = Math.max(start + 1, Math.floor(((b + 1) * len) / bins));
+      let min = 1;
+      let max = -1;
+      for (let i = start; i < end && i < len; i++) {
+        const v = data[i];
+        if (v < min) min = v;
+        if (v > max) max = v;
+      }
+      if (min > max) {
+        min = 0;
+        max = 0;
+      }
+      peaks[b * 2] = min;
+      peaks[b * 2 + 1] = max;
+    }
+
+    this.waveformPeakCache.set(buffer, peaks);
+    return peaks;
+  }
+
+  private _drawTrackWaveformMeasured(
+    idx: number,
+    w: number,
+    h: number,
+    dpr: number,
+    onlyIfResized = false,
+  ): void {
     const ref = this.trackCardRefs[idx];
     const el = ref ? ref.canvasEl : document.getElementById(`track-wave-${idx}`);
     const canvas = el instanceof HTMLCanvasElement ? el : null;
     const tr = this.tracks[idx];
     if (!canvas || !tr) return;
 
-    const dpr = Math.min(2, window.devicePixelRatio || 1);
-    const rect = canvas.getBoundingClientRect();
-    const w = Math.max(80, Math.floor(rect.width || 120));
-    const h = Math.max(24, Math.floor(rect.height || 28));
-    canvas.width = Math.floor(w * dpr);
-    canvas.height = Math.floor(h * dpr);
+    const targetW = Math.floor(w * dpr);
+    const targetH = Math.floor(h * dpr);
+    const sizeChanged = canvas.width !== targetW || canvas.height !== targetH;
+    if (onlyIfResized && !sizeChanged) return;
 
-    const ctx = canvas.getContext('2d');
+    if (sizeChanged) {
+      canvas.width = targetW;
+      canvas.height = targetH;
+    }
+
+    const ctx = ref?.ctx ?? canvas.getContext('2d');
     if (!ctx) return;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, w, h);
@@ -802,21 +879,16 @@ export class App {
 
     if (!tr.buffer) return;
 
-    const data = tr.buffer.getChannelData(0);
-    const step = Math.max(1, Math.floor(data.length / w));
+    const peaks = this._getOrComputeWaveformPeaks(tr.buffer);
+    const bins = WAVEFORM_PEAK_BINS;
     ctx.strokeStyle = tr.color;
     ctx.lineWidth = 1.25;
     ctx.beginPath();
 
     for (let x = 0; x < w; x++) {
-      let min = 1;
-      let max = -1;
-      const start = x * step;
-      for (let j = 0; j < step && start + j < data.length; j++) {
-        const v = data[start + j];
-        if (v < min) min = v;
-        if (v > max) max = v;
-      }
+      const b = Math.min(bins - 1, Math.floor((x * bins) / w));
+      const min = peaks[b * 2];
+      const max = peaks[b * 2 + 1];
       const y1 = ((1 - max) / 2) * h;
       const y2 = ((1 - min) / 2) * h;
       ctx.moveTo(x, y1);
@@ -825,8 +897,38 @@ export class App {
     ctx.stroke();
   }
 
-  drawAllTrackWaveforms(): void {
-    this.tracks.forEach((_, idx) => this.drawTrackWaveform(idx));
+  drawTrackWaveform(idx: number): void {
+    const ref = this.trackCardRefs[idx];
+    const el = ref ? ref.canvasEl : document.getElementById(`track-wave-${idx}`);
+    const canvas = el instanceof HTMLCanvasElement ? el : null;
+    if (!canvas) return;
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const rect = canvas.getBoundingClientRect();
+    const w = Math.max(80, Math.floor(rect.width || 120));
+    const h = Math.max(24, Math.floor(rect.height || 28));
+    this._drawTrackWaveformMeasured(idx, w, h, dpr, false);
+  }
+
+  drawAllTrackWaveforms(onlyIfResized = false): void {
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    // Phase 1: Batch all layout reads to prevent interleaved read/write layout thrashing
+    const measurements: Array<{ w: number; h: number } | null> = this.tracks.map((_, idx) => {
+      const ref = this.trackCardRefs[idx];
+      const el = ref ? ref.canvasEl : document.getElementById(`track-wave-${idx}`);
+      const canvas = el instanceof HTMLCanvasElement ? el : null;
+      if (!canvas) return null;
+      const rect = canvas.getBoundingClientRect();
+      return {
+        w: Math.max(80, Math.floor(rect.width || 120)),
+        h: Math.max(24, Math.floor(rect.height || 28)),
+      };
+    });
+    // Phase 2: Perform canvas resizes and draws using cached peaks
+    for (let idx = 0; idx < measurements.length; idx++) {
+      const m = measurements[idx];
+      if (!m) continue;
+      this._drawTrackWaveformMeasured(idx, m.w, m.h, dpr, onlyIfResized);
+    }
   }
 
   selectTrack(idx: number): void {
@@ -839,21 +941,16 @@ export class App {
 
   switchTab(tabName: string): void {
     this.state.activeTab = tabName;
-    const allTabButtons = document.querySelectorAll<HTMLButtonElement>('button[data-tab]');
-    allTabButtons.forEach((button) => {
-      const name = button.dataset.tab;
-      if (!name) return;
-      const panel = document.getElementById(`panel-${name}`);
-      const led = document.getElementById(`tab-led-${name}`);
-      const isActive = name === tabName;
-
-      if (panel) panel.classList.toggle('hidden', !isActive);
-      button.classList.toggle('tab-active', isActive);
-      button.setAttribute('aria-selected', String(isActive));
-      if (led) {
-        led.className = isActive ? 'led on-amber' : 'led';
-      }
-    });
+    for (const entry of this.tabRefs) {
+      const isActive = entry.name === tabName;
+      entry.panel?.classList.toggle('hidden', !isActive);
+      entry.button.classList.toggle('tab-active', isActive);
+      entry.button.setAttribute('aria-selected', String(isActive));
+      entry.led?.classList.toggle('on-amber', isActive);
+    }
+    if (tabName === 'sequencer') {
+      this.modules.sequencer.syncPlayheadOnTabShow();
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -1239,18 +1336,11 @@ export class App {
       if (target && (target.tagName === 'INPUT' || target.tagName === 'SELECT' || target.tagName === 'TEXTAREA')) {
         return;
       }
-      const tabKeys: Record<string, string> = {};
-      if (this.tabButtons) {
-        for (let tabIndex = 0; tabIndex < this.tabButtons.length; tabIndex++) {
-          const tab = this.tabButtons[tabIndex].dataset.tab;
-          if (tab) tabKeys[String(tabIndex + 1)] = tab;
-        }
-      }
       if (e.code === 'Space') {
         e.preventDefault();
         this.btnPlay?.click();
-      } else if (tabKeys[e.key]) {
-        this.switchTab(tabKeys[e.key]);
+      } else if (this.tabKeyMap[e.key]) {
+        this.switchTab(this.tabKeyMap[e.key]);
       }
     });
 
@@ -1272,8 +1362,9 @@ export class App {
       this.state.swing = pct / 100;
       if (swingVal) swingVal.textContent = `${pct}%`;
       this.audio.setSwing(this.state.swing);
-      this.notifyPatternChanged();
+      this.notifyPatternChangedThrottled();
     });
+    swingSlider?.addEventListener('change', () => this.notifyPatternChanged());
 
     // Breakbeat Pattern Selector + Save/Delete
     const presetSelect = document.getElementById('preset-select') as HTMLSelectElement | null;
@@ -1364,13 +1455,13 @@ export class App {
     window.addEventListener('pointerup', releaseMomentaryControls);
     window.addEventListener('pointercancel', releaseMomentaryControls);
 
-    // Debounced mini-waveform & scope redraw on resize
+    // Debounced mini-waveform & scope redraw on resize (only redrawing changed canvases)
     let resizeRaf = 0;
     window.addEventListener('resize', () => {
       if (resizeRaf) return;
       resizeRaf = requestAnimationFrame(() => {
         resizeRaf = 0;
-        this.drawAllTrackWaveforms();
+        this.drawAllTrackWaveforms(true);
         this.scope.syncDimensions();
       });
     });

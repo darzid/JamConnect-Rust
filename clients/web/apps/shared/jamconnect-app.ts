@@ -469,6 +469,7 @@ export class JamConnectApp {
       this.controller.handleEvent(ev);
       this.onAppEvent(ev);
     });
+    this.scheduler.tick();
   }
 
   /**

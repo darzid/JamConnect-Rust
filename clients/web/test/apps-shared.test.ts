@@ -1113,5 +1113,71 @@ test('VisualizerBase uses ResizeObserver to avoid per-frame getBoundingClientRec
   }
 });
 
+test('ClockLookaheadScheduler suspends 25ms interval polling and skips Tone.now() while stopped offline', () => {
+  let audioNowCalls = 0;
+  let offlinePlaying = false;
+  let connected = false;
+
+  const scheduler = new ClockLookaheadScheduler({
+    getClockSource: () =>
+      connected
+        ? {
+            getClockReading: () => ({
+              effectiveHostTimeUs: 0,
+              isPlaying: false,
+              beat: 0,
+              phase: 0,
+              bpm: 120,
+              quantum: 4,
+            }),
+            getAudioLatencyCompUs: () => 0,
+          }
+        : null,
+    getOfflineState: () => ({ isPlaying: offlinePlaying, bpm: 136 }),
+    getSwingPct: () => 0,
+    getAudioNowSec: () => {
+      audioNowCalls += 1;
+      return 1.0;
+    },
+    getNowPerfMs: () => 0,
+    onStep: () => {},
+  });
+
+  try {
+    scheduler.start();
+    assert.equal(scheduler.isRunning, true);
+    assert.equal(scheduler.isPolling, false, 'Interval must not arm while stopped and offline');
+
+    scheduler.tick();
+    assert.equal(audioNowCalls, 0, 'Idle offline tick must not touch Tone.now()');
+    assert.equal(scheduler.isPolling, false);
+
+    // Offline play arms polling immediately on tick()
+    offlinePlaying = true;
+    scheduler.tick();
+    assert.equal(scheduler.isPolling, true);
+    assert.ok(audioNowCalls >= 1);
+
+    // Offline stop disarms polling again
+    offlinePlaying = false;
+    scheduler.tick();
+    assert.equal(scheduler.isPolling, false);
+
+    // Attaching a JamConnector arms polling even while stopped so remote starts are observed
+    connected = true;
+    scheduler.tick();
+    assert.equal(scheduler.isPolling, true);
+
+    // Disconnecting returns to idle non-polling state
+    connected = false;
+    scheduler.tick();
+    assert.equal(scheduler.isPolling, false);
+  } finally {
+    scheduler.stop();
+    assert.equal(scheduler.isRunning, false);
+    assert.equal(scheduler.isPolling, false);
+  }
+});
+
 
 

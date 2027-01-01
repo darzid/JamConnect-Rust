@@ -803,6 +803,7 @@ export class JamSessionBridge {
       this.controller.handleEvent(ev);
       this.onAppEvent(ev);
     });
+    this.scheduler.tick();
   }
 
   private _mirrorBpm(bpm: number): void {
