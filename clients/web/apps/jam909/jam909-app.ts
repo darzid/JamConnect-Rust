@@ -15,6 +15,7 @@ import type {
 import {
   Jam909AudioGraph,
   configureJam909AudioContext,
+  getImmediateAudioTime,
   isDrumSynthParameter,
 } from './jam909-audiograph.ts';
 import type { Jam909Parameters } from './jam909-audiograph-params.ts';
@@ -555,6 +556,18 @@ export class Jam909App extends JamConnectApp {
     );
   }
 
+  private _triggerPadNow(inst: DrumInstrumentName): void {
+    const now = getImmediateAudioTime(this.audioGraph.getAudioContext());
+    this.playDrum(inst, now, false);
+    this.sendLiveMidiNote(DRUM_TO_MIDI_NOTE[inst], PAD_TRIGGER_VELOCITY, true);
+    this.hardwareMidi.sendNoteTrigger(
+      DRUM_TO_MIDI_NOTE[inst],
+      PAD_TRIGGER_VELOCITY,
+      0.05,
+      0,
+    );
+  }
+
   override init(): void {
     super.init();
 
@@ -570,19 +583,13 @@ export class Jam909App extends JamConnectApp {
         if (!inst || !isDrumInstrumentName(inst)) return;
 
         e.preventDefault();
-        void (async () => {
-          await this.audioGraph.initializeAudio();
-          const now = typeof Tone !== 'undefined' ? Tone.now() : 0;
-          this.playDrum(inst, now, false);
-          this.sendLiveMidiNote(DRUM_TO_MIDI_NOTE[inst], PAD_TRIGGER_VELOCITY, true);
-          this.hardwareMidi.sendNoteTrigger(
-            DRUM_TO_MIDI_NOTE[inst],
-            PAD_TRIGGER_VELOCITY,
-            0.05,
-            0,
-            now,
-          );
-        })();
+        if (this.audioGraph.isAudioStarted) {
+          this._triggerPadNow(inst);
+          return;
+        }
+        void this.audioGraph.initializeAudio().then(() => {
+          this._triggerPadNow(inst);
+        });
       });
     });
 
