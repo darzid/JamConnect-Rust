@@ -671,6 +671,10 @@ test('Jam909App pad pointerdown uses synchronous started fast path and getImmedi
   const triggerBlock = src.slice(triggerIdx, initIdx);
   assert.ok(triggerBlock.includes('getImmediateAudioTime('));
   assert.ok(!triggerBlock.includes('Tone.now()'));
+  assert.match(
+    triggerBlock,
+    /hardwareMidi\.sendNoteTrigger\(\s*DRUM_TO_MIDI_NOTE\[inst\],\s*PAD_TRIGGER_VELOCITY,\s*0\.05,\s*0,\s*now,?\s*\)/,
+  );
 
   const initBlock = src.slice(initIdx);
   assert.ok(initBlock.includes('if (this.audioGraph.isAudioStarted)'));

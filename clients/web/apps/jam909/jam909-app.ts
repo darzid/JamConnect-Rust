@@ -565,6 +565,7 @@ export class Jam909App extends JamConnectApp {
       PAD_TRIGGER_VELOCITY,
       0.05,
       0,
+      now,
     );
   }
 
