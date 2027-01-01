@@ -66,6 +66,32 @@ export function configureJam909AudioContext(): boolean {
 }
 
 /**
+ * Return the current Web Audio clock time without Tone.js's `lookAhead` offset
+ * so interactive pad hits trigger immediately instead of waiting `context.lookAhead`.
+ */
+export function getImmediateAudioTime(
+  rawCtx?: Pick<AudioContext, 'currentTime'> | null,
+): number {
+  if (typeof Tone !== 'undefined' && typeof Tone.immediate === 'function') {
+    return Tone.immediate();
+  }
+  if (rawCtx && typeof rawCtx.currentTime === 'number' && Number.isFinite(rawCtx.currentTime)) {
+    return rawCtx.currentTime;
+  }
+  if (typeof Tone !== 'undefined') {
+    const toneCtx = typeof Tone.getContext === 'function' ? Tone.getContext() : null;
+    const ctxTime = toneCtx?.rawContext?.currentTime ?? toneCtx?.currentTime;
+    if (typeof ctxTime === 'number' && Number.isFinite(ctxTime)) {
+      return ctxTime;
+    }
+    if (typeof Tone.now === 'function') {
+      return Tone.now();
+    }
+  }
+  return 0;
+}
+
+/**
  * Compute a tight offline render duration (in seconds) for a drum voice based on
  * its current decay setting so short voices bake quickly without clipping tails.
  */

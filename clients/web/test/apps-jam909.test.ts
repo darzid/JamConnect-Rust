@@ -6,6 +6,7 @@ import { parameters } from '../apps/jam909/jam909-audiograph-params.ts';
 import {
   Jam909AudioGraph,
   computeDrumRenderDuration,
+  getImmediateAudioTime,
   isDrumSynthParameter,
 } from '../apps/jam909/jam909-audiograph.ts';
 import { TR909Ride, createBitCrushCurve } from '../apps/jam909/devices/TR909Ride.ts';
@@ -450,7 +451,8 @@ test('Jam909AudioGraph mounts zero idle live synths, avoids BitCrusher worklet, 
   };
 
   (globalThis as { Tone?: unknown }).Tone = {
-    now: () => 10,
+    now: () => 10.12,
+    immediate: () => 10,
     connect: () => {},
     getContext: () => ({ rawContext: mockRawCtx }),
     Split: MockNode,
@@ -600,10 +602,13 @@ test('Jam909AudioGraph mounts zero idle live synths, avoids BitCrusher worklet, 
     assert.equal(disposedBuffers, 1);
 
     // 5. Baked hits play via native AudioBufferSourceNode with velocity & OH choke
-    graph.triggerDrumHit('OH', 10.1, true);
+    // Immediate pad triggers start at rawCtx.currentTime (10) rather than Tone.now() (10.12)
+    graph.triggerDrumHit('OH', getImmediateAudioTime(graph.getAudioContext()), true);
     graph.triggerDrumHit('BD', 10.2, false);
     assert.equal(startedNativeHits.length, 2);
+    assert.equal(startedNativeHits[0].time, 10);
     assert.equal(startedNativeHits[0].gain, 1);
+    assert.equal(startedNativeHits[1].time, 10.2);
     assert.equal(startedNativeHits[1].gain, 0.7);
     assert.equal(startedNativeHits[0].stopped, false);
 
@@ -617,4 +622,60 @@ test('Jam909AudioGraph mounts zero idle live synths, avoids BitCrusher worklet, 
     else (globalThis as { Tone?: unknown }).Tone = prevTone;
   }
 });
+
+test('getImmediateAudioTime bypasses Tone.now() lookAhead and falls back cleanly', () => {
+  const prevTone = (globalThis as { Tone?: unknown }).Tone;
+  try {
+    // 1. Prefers Tone.immediate() over Tone.now()
+    (globalThis as { Tone?: unknown }).Tone = {
+      now: () => 25.12,
+      immediate: () => 25.0,
+      getContext: () => ({ rawContext: { currentTime: 24.5 } }),
+    };
+    assert.equal(getImmediateAudioTime({ currentTime: 24.0 }), 25.0);
+
+    // 2. Falls back to explicit rawCtx.currentTime when Tone.immediate is absent
+    (globalThis as { Tone?: unknown }).Tone = {
+      now: () => 25.12,
+      getContext: () => ({ rawContext: { currentTime: 24.5 } }),
+    };
+    assert.equal(getImmediateAudioTime({ currentTime: 24.0 }), 24.0);
+
+    // 3. Falls back to Tone.getContext().rawContext.currentTime when rawCtx is omitted
+    assert.equal(getImmediateAudioTime(null), 24.5);
+
+    // 4. Falls back to Tone.now() if no raw context time is available
+    (globalThis as { Tone?: unknown }).Tone = {
+      now: () => 25.12,
+    };
+    assert.equal(getImmediateAudioTime(null), 25.12);
+
+    // 5. Returns 0 when Tone and rawCtx are unavailable
+    delete (globalThis as { Tone?: unknown }).Tone;
+    assert.equal(getImmediateAudioTime(null), 0);
+  } finally {
+    if (prevTone === undefined) delete (globalThis as { Tone?: unknown }).Tone;
+    else (globalThis as { Tone?: unknown }).Tone = prevTone;
+  }
+});
+
+test('Jam909App pad pointerdown uses synchronous started fast path and getImmediateAudioTime', () => {
+  const src = readFileSync(
+    fileURLToPath(new URL('../apps/jam909/jam909-app.ts', import.meta.url)),
+    'utf8',
+  );
+  const triggerIdx = src.indexOf('private _triggerPadNow(');
+  const initIdx = src.indexOf('override init(): void');
+  assert.ok(triggerIdx >= 0 && initIdx > triggerIdx);
+
+  const triggerBlock = src.slice(triggerIdx, initIdx);
+  assert.ok(triggerBlock.includes('getImmediateAudioTime('));
+  assert.ok(!triggerBlock.includes('Tone.now()'));
+
+  const initBlock = src.slice(initIdx);
+  assert.ok(initBlock.includes('if (this.audioGraph.isAudioStarted)'));
+  assert.ok(initBlock.includes('this._triggerPadNow(inst);'));
+  assert.ok(!initBlock.includes('Tone.now()'));
+});
+
 

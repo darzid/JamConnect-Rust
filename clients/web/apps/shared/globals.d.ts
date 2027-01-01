@@ -74,6 +74,7 @@ interface ToneContextLike {
 
 interface ToneGlobal {
   now(): number;
+  immediate?(): number;
   start(): Promise<void>;
   getContext(): ToneContextLike;
   getDestination(): ToneAudioNodeLike;
