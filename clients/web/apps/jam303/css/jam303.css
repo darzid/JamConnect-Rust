@@ -230,20 +230,3 @@ html, body {
 #display-step.highlight {
   color: #FBBF24;
 }
-
-
-/* The animation code */
-@keyframes blink-animation {
-  0% { color: yellow;}
-  50% { color: yellow; }
-  100% { color: black; }
-}
-
-#tempo-label {
-  color: black;
-}
-
-/* The element to apply the animation to */
-#tempo-label.beat {
-  animation: blink-animation 0.2s steps(1, start);
-}

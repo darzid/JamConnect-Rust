@@ -526,6 +526,17 @@ function renderMixerConsole() {
     delayHeader.appendChild(delayLabel);
     delayHeader.appendChild(delayResetBtn);
 
+    const delayControls = document.createElement('div');
+    delayControls.className = 'mixer-delay-controls';
+
+    const delayDecBtn = document.createElement('button');
+    delayDecBtn.type = 'button';
+    delayDecBtn.className = 'mixer-delay-step';
+    delayDecBtn.dataset.channelId = ch.id;
+    delayDecBtn.setAttribute('aria-label', `Decrease ${ch.label} Track Delay`);
+    delayDecBtn.title = 'Decrease track delay (-1 ms)';
+    delayDecBtn.textContent = '-';
+
     const delaySlider = document.createElement('input');
     delaySlider.type = 'range';
     delaySlider.className = 'mixer-delay-slider';
@@ -536,19 +547,40 @@ function renderMixerConsole() {
     delaySlider.dataset.channelId = ch.id;
     delaySlider.setAttribute('aria-label', `${ch.label} Track Delay (ms)`);
 
-    delaySlider.addEventListener('input', (ev) => {
-      const applied = mixerEngine.setChannelDelayMs(ch.id, Number(ev.target.value));
+    const delayIncBtn = document.createElement('button');
+    delayIncBtn.type = 'button';
+    delayIncBtn.className = 'mixer-delay-step';
+    delayIncBtn.dataset.channelId = ch.id;
+    delayIncBtn.setAttribute('aria-label', `Increase ${ch.label} Track Delay`);
+    delayIncBtn.title = 'Increase track delay (+1 ms)';
+    delayIncBtn.textContent = '+';
+
+    const applyChannelDelay = (ms) => {
+      const applied = mixerEngine.setChannelDelayMs(ch.id, ms);
+      delaySlider.value = String(applied);
       delayResetBtn.textContent = formatDelayMs(applied);
+    };
+
+    delaySlider.addEventListener('input', (ev) => {
+      applyChannelDelay(Number(ev.target.value));
+    });
+    delayDecBtn.addEventListener('click', () => {
+      applyChannelDelay(Number(delaySlider.value) - 1);
+    });
+    delayIncBtn.addEventListener('click', () => {
+      applyChannelDelay(Number(delaySlider.value) + 1);
     });
 
     delayResetBtn.addEventListener('click', () => {
-      const applied = mixerEngine.setChannelDelayMs(ch.id, 0);
-      delaySlider.value = String(applied);
-      delayResetBtn.textContent = formatDelayMs(applied);
+      applyChannelDelay(0);
     });
 
+    delayControls.appendChild(delayDecBtn);
+    delayControls.appendChild(delaySlider);
+    delayControls.appendChild(delayIncBtn);
+
     delayBox.appendChild(delayHeader);
-    delayBox.appendChild(delaySlider);
+    delayBox.appendChild(delayControls);
 
     faderEl.addEventListener('input', (ev) => {
       mixerEngine.setChannelFader(ch.id, Number(ev.target.value));
@@ -2236,10 +2268,21 @@ $('apply-bpm-btn').addEventListener('click', () => {
   }
 });
 
-$('latency-slider').addEventListener('input', (ev) => {
-  const ms = Number(ev.target.value);
+const applyDemoLatencyComp = (rawMs) => {
+  const ms = Math.max(-200, Math.min(200, Math.round(Number(rawMs) || 0)));
+  $('latency-slider').value = String(ms);
   $('latency-value').textContent = `${ms} ms`;
   connector?.setAudioLatencyCompMs(ms);
+};
+
+$('latency-slider').addEventListener('input', (ev) => {
+  applyDemoLatencyComp(ev.target.value);
+});
+$('latency-dec')?.addEventListener('click', () => {
+  applyDemoLatencyComp(Number($('latency-slider').value) - 1);
+});
+$('latency-inc')?.addEventListener('click', () => {
+  applyDemoLatencyComp(Number($('latency-slider').value) + 1);
 });
 
 $('broadcast-pattern-btn').addEventListener('click', () => {

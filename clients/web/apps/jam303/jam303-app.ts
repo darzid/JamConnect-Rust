@@ -12,18 +12,6 @@ import type { Jam303Parameters } from './jam303-audiograph-params.ts';
 import { jam303PatternCodec, midiNoteToName, noteNameToMidi } from './jam303-codec.ts';
 import { Jam303Sequencer } from './jam303-sequencer.ts';
 
-function filterOutliers(valuesInput: number[]): { filtered: number[]; outliers: number[] } {
-  const values = valuesInput.slice().sort((a, b) => a - b);
-  const q1 = values[Math.floor(values.length / 4)];
-  const q3 = values[Math.min(values.length - 1, Math.ceil(values.length * 0.75))];
-  const iqr = q3 - q1;
-  const maxValue = q3 + iqr * 1.5;
-  const minValue = q1 - iqr * 1.5;
-  const outliers = values.filter((x) => x < minValue || x > maxValue);
-  const filtered = values.filter((x) => x <= maxValue && x >= minValue);
-  return { filtered: filtered.length > 0 ? filtered : values, outliers };
-}
-
 export class Jam303App extends JamConnectApp {
   declare audioGraph: Jam303AudioGraph;
   readonly jam303Sequencer: Jam303Sequencer;
@@ -32,9 +20,6 @@ export class Jam303App extends JamConnectApp {
   compReductionMeter: ReductionMeter | null = null;
   limiterReductionMeter: ReductionMeter | null = null;
 
-  private _tempoClicks: number[] = [];
-  private _tempoClickIntervals: number[] = [];
-  private _tempoClickTimer: number | null = null;
   private _activeHardwareMidiNote: number | null = null;
   private _initialized = false;
 
@@ -131,72 +116,6 @@ export class Jam303App extends JamConnectApp {
     } catch {
       this.limiterReductionMeter = null;
     }
-
-    this._setupTapTempo();
-  }
-
-  private _setupTapTempo(): void {
-    const tempoLabel = document.getElementById('tempo-label');
-    if (!tempoLabel) return;
-
-    const resetThresholdMs = 1000;
-    let previousOutliers: number[] = [];
-
-    tempoLabel.addEventListener('click', () => {
-      tempoLabel.style.animation = 'none';
-      void tempoLabel.offsetHeight;
-      tempoLabel.style.animation = '';
-      tempoLabel.classList.add('beat');
-
-      if (this._tempoClickTimer !== null) {
-        window.clearTimeout(this._tempoClickTimer);
-        this._tempoClickTimer = null;
-      }
-
-      const timestamp = performance.now();
-      let averageBpm: number | null = null;
-
-      if (this._tempoClicks.length > 1) {
-        const lastClick = this._tempoClicks[this._tempoClicks.length - 1];
-        const interval = timestamp - lastClick;
-        this._tempoClickIntervals.push(interval);
-
-        let intervals = this._tempoClickIntervals;
-        if (this._tempoClickIntervals.length > 4) {
-          const result = filterOutliers(this._tempoClickIntervals);
-          intervals = result.filtered;
-          for (const outlier of result.outliers) {
-            if (previousOutliers.includes(outlier)) {
-              const idx = this._tempoClickIntervals.indexOf(outlier);
-              if (idx >= 0) {
-                this._tempoClickIntervals.splice(idx, 1);
-              }
-            }
-          }
-          previousOutliers = result.outliers;
-        }
-
-        const avgInterval = intervals.reduce((sum, val) => sum + val, 0) / intervals.length;
-        if (avgInterval > 0) {
-          averageBpm = Math.round(60000 / avgInterval);
-          if (this.tempoVal) {
-            this.tempoVal.value = String(averageBpm);
-          }
-        }
-      }
-
-      this._tempoClicks.push(timestamp);
-
-      this._tempoClickTimer = window.setTimeout(() => {
-        this._tempoClicks = [];
-        this._tempoClickIntervals = [];
-        previousOutliers = [];
-        this._tempoClickTimer = null;
-        if (averageBpm !== null) {
-          this.updateBpm(averageBpm);
-        }
-      }, resetThresholdMs);
-    });
   }
 
   override createParameterKnob(

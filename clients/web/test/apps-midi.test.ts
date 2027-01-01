@@ -590,7 +590,63 @@ test('JamSessionBridge integrates hardware MIDI transport, clock, notes, and CC 
   bridge.dispose();
 });
 
-test('All five migrated demo apps expose MIDI input, output, and latency controls with zero innerHTML in hardware-midi.ts', () => {
+test('HardwareMidiManager latency -/+ buttons step by 1 ms, clamp to slider bounds, and detach on dispose', () => {
+  const slider = createFakeElement('input', '0') as FakeDomElement & { min?: string; max?: string };
+  slider.min = '-100';
+  slider.max = '100';
+  const output = createFakeElement('output', '0');
+  const decBtn = createFakeElement('button');
+  const incBtn = createFakeElement('button');
+
+  const doc = {
+    getElementById(id: string) {
+      switch (id) {
+        case 'latency-compensation':
+          return slider;
+        case 'latency-compensation-value':
+          return output;
+        case 'latency-compensation-dec':
+          return decBtn;
+        case 'latency-compensation-inc':
+          return incBtn;
+        default:
+          return null;
+      }
+    },
+  } as unknown as Document;
+
+  const midi = new HardwareMidiManager({ doc });
+  assert.equal(midi.latencyCompensationMs, 0);
+
+  incBtn.dispatch('click');
+  assert.equal(midi.latencyCompensationMs, 1);
+  assert.equal(slider.value, '1');
+  assert.equal(output.textContent, '1');
+
+  decBtn.dispatch('click');
+  decBtn.dispatch('click');
+  assert.equal(midi.latencyCompensationMs, -1);
+  assert.equal(slider.value, '-1');
+  assert.equal(output.textContent, '-1');
+
+  // Clamps to slider min (-100) and max (+100)
+  midi.latencyCompensationMs = 100;
+  incBtn.dispatch('click');
+  assert.equal(midi.latencyCompensationMs, 100);
+  assert.equal(slider.value, '100');
+
+  midi.latencyCompensationMs = -100;
+  decBtn.dispatch('click');
+  assert.equal(midi.latencyCompensationMs, -100);
+  assert.equal(slider.value, '-100');
+
+  // Listeners detach cleanly on dispose
+  midi.dispose();
+  incBtn.dispatch('click');
+  assert.equal(midi.latencyCompensationMs, -100);
+});
+
+test('All five migrated demo apps expose MIDI input, output, and latency controls with -/+ buttons and zero innerHTML in hardware-midi.ts', () => {
   const apps = ['jam303', 'jam909', 'jamFM', 'jamBREAKZ', 'jamBASS'];
   for (const app of apps) {
     const html = readFileSync(
@@ -606,6 +662,14 @@ test('All five migrated demo apps expose MIDI input, output, and latency control
     assert.ok(
       html.includes('id="latency-compensation-value"'),
       `${app} must include #latency-compensation-value`,
+    );
+    assert.ok(
+      html.includes('id="latency-compensation-dec"'),
+      `${app} must include #latency-compensation-dec`,
+    );
+    assert.ok(
+      html.includes('id="latency-compensation-inc"'),
+      `${app} must include #latency-compensation-inc`,
     );
   }
 

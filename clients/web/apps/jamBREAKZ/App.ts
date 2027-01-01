@@ -3,6 +3,7 @@ import {
   type JamSessionPermissions,
 } from '../shared/jam-session-bridge.ts';
 import type { SavedAppSnapshot } from '../shared/sdk.ts';
+import { bindBpmTextInput, syncBpmTextInput } from '../shared/tempo-controls.ts';
 import type { PatternPayloadState, RemoteMidiNoteInput } from '../shared/types.ts';
 import {
   BREAK_PATTERNS,
@@ -284,7 +285,7 @@ export class App {
   private _handleBpmChanged(bpm: number): void {
     const clamped = Math.max(70, Math.min(200, Math.round(bpm)));
     this.state.bpm = clamped;
-    if (this.bpmInput) this.bpmInput.value = String(clamped);
+    syncBpmTextInput(this.bpmInput, clamped);
     this.audio.setBpm(clamped);
   }
 
@@ -1350,7 +1351,16 @@ export class App {
       const clamped = Math.max(70, Math.min(200, Math.round(val)));
       this.bridge.setBpm(clamped);
     };
-    this.bpmInput?.addEventListener('change', () => updateBpm(Number(this.bpmInput?.value)));
+    if (this.bpmInput) {
+      bindBpmTextInput({
+        input: this.bpmInput,
+        getCurrentBpm: () => this.state.bpm,
+        minBpm: 70,
+        maxBpm: 200,
+        canEdit: () => this.bridge.permissions.canTempo,
+        onCommitBpm: (bpm) => updateBpm(bpm),
+      });
+    }
     this.bpmDec?.addEventListener('click', () => updateBpm(this.state.bpm - 1));
     this.bpmInc?.addEventListener('click', () => updateBpm(this.state.bpm + 1));
 

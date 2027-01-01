@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import {
   ClockLookaheadScheduler,
   beatToSixteenthIndex,
@@ -8,8 +10,14 @@ import {
   computeStepDelaySeconds,
 } from '../apps/shared/clock-scheduler.ts';
 import { ParameterCcBridge } from '../apps/shared/param-cc-bridge.ts';
-import { formatLatencyCompMs } from '../apps/shared/jam-tab.ts';
+import { JamTabController, formatLatencyCompMs } from '../apps/shared/jam-tab.ts';
 import { isPatternTargetCompatible } from '../apps/shared/jamconnect-app.ts';
+import {
+  bindBpmTextInput,
+  bindTapTempo,
+  filterOutliers,
+  parseClampedBpmInput,
+} from '../apps/shared/tempo-controls.ts';
 import {
   JamSessionBridge,
   createMasterAudioTap,
@@ -1177,6 +1185,425 @@ test('ClockLookaheadScheduler suspends 25ms interval polling and skips Tone.now(
     assert.equal(scheduler.isRunning, false);
     assert.equal(scheduler.isPolling, false);
   }
+});
+
+test('bindBpmTextInput allows typing 1 -> 12 -> 126 without premature min/max validation and commits on Enter/blur', () => {
+  const listeners = new Map<string, Array<(ev: unknown) => void>>();
+  let blurCount = 0;
+  const fakeInput = {
+    value: '124',
+    addEventListener(type: string, fn: (ev: unknown) => void) {
+      const list = listeners.get(type) ?? [];
+      list.push(fn);
+      listeners.set(type, list);
+    },
+    removeEventListener(type: string, fn: (ev: unknown) => void) {
+      const list = listeners.get(type) ?? [];
+      listeners.set(type, list.filter((x) => x !== fn));
+    },
+    blur() {
+      blurCount += 1;
+      for (const fn of listeners.get('blur') ?? []) fn({});
+    },
+    dispatch(type: string, ev: Record<string, unknown> = {}) {
+      let prevented = false;
+      const eventObj = { ...ev, preventDefault: () => { prevented = true; } };
+      for (const fn of listeners.get(type) ?? []) fn(eventObj);
+      return prevented;
+    },
+  };
+
+  let currentBpm = 124;
+  let editable = true;
+  const committed: number[] = [];
+
+  const dispose = bindBpmTextInput({
+    input: fakeInput as unknown as HTMLInputElement,
+    getCurrentBpm: () => currentBpm,
+    minBpm: 30,
+    maxBpm: 300,
+    canEdit: () => editable,
+    onCommitBpm: (bpm) => {
+      currentBpm = bpm;
+      committed.push(bpm);
+    },
+  });
+
+  // Typing "1", "12", "126" must never clamp or commit during input events
+  for (const partial of ['', '1', '12', '126']) {
+    fakeInput.value = partial;
+    fakeInput.dispatch('input');
+    assert.equal(fakeInput.value, partial);
+    assert.deepEqual(committed, []);
+  }
+
+  // Pressing Enter commits 126 once and blurs cleanly without double-committing
+  const enterPrevented = fakeInput.dispatch('keydown', { key: 'Enter' });
+  assert.equal(enterPrevented, true);
+  assert.equal(blurCount, 1);
+  assert.equal(currentBpm, 126);
+  assert.equal(fakeInput.value, '126');
+  assert.deepEqual(committed, [126]);
+
+  // Out-of-range values clamp only on commit (blur)
+  fakeInput.value = '999';
+  fakeInput.dispatch('input');
+  assert.equal(fakeInput.value, '999');
+  fakeInput.dispatch('blur');
+  assert.equal(currentBpm, 300);
+  assert.equal(fakeInput.value, '300');
+
+  fakeInput.value = '10';
+  fakeInput.dispatch('blur');
+  assert.equal(currentBpm, 30);
+  assert.equal(fakeInput.value, '30');
+
+  // Empty or non-numeric input reverts to current BPM without committing
+  const beforeInvalid = committed.length;
+  fakeInput.value = '';
+  fakeInput.dispatch('blur');
+  assert.equal(fakeInput.value, '30');
+  assert.equal(committed.length, beforeInvalid);
+
+  fakeInput.value = 'abc';
+  fakeInput.dispatch('blur');
+  assert.equal(fakeInput.value, '30');
+  assert.equal(committed.length, beforeInvalid);
+
+  // Escape reverts and blurs without committing
+  fakeInput.value = '175';
+  fakeInput.dispatch('keydown', { key: 'Escape' });
+  assert.equal(fakeInput.value, '30');
+  assert.equal(committed.length, beforeInvalid);
+
+  // ArrowUp / ArrowDown step by 1 immediately
+  fakeInput.dispatch('keydown', { key: 'ArrowUp' });
+  assert.equal(currentBpm, 31);
+  assert.equal(fakeInput.value, '31');
+  fakeInput.dispatch('keydown', { key: 'ArrowDown' });
+  assert.equal(currentBpm, 30);
+  assert.equal(fakeInput.value, '30');
+
+  // Permission gating blocks edits and reverts
+  editable = false;
+  fakeInput.value = '140';
+  fakeInput.dispatch('blur');
+  assert.equal(currentBpm, 30);
+  assert.equal(fakeInput.value, '30');
+
+  assert.equal(parseClampedBpmInput(' 126.4 ', 30, 300), 126);
+  assert.equal(parseClampedBpmInput('   ', 30, 300), null);
+
+  dispose();
+});
+
+test('bindTapTempo computes outlier-filtered BPM from label taps and respects tempo permission', () => {
+  const listeners = new Map<string, Array<(ev: unknown) => void>>();
+  const classes = new Set<string>();
+  const target = {
+    style: { animation: '' },
+    offsetHeight: 16,
+    classList: {
+      add: (c: string) => classes.add(c),
+      has: (c: string) => classes.has(c),
+    },
+    addEventListener(type: string, fn: (ev: unknown) => void) {
+      const list = listeners.get(type) ?? [];
+      list.push(fn);
+      listeners.set(type, list);
+    },
+    removeEventListener(type: string, fn: (ev: unknown) => void) {
+      const list = listeners.get(type) ?? [];
+      listeners.set(type, list.filter((x) => x !== fn));
+    },
+    click() {
+      for (const fn of listeners.get('click') ?? []) {
+        fn({ preventDefault() {} });
+      }
+    },
+  };
+
+  let now = 1000;
+  let scheduledFn: (() => void) | null = null;
+  let nextTimerId = 1;
+  const previews: number[] = [];
+  const committed: number[] = [];
+  let canTempo = true;
+
+  const binding = bindTapTempo({
+    target: target as unknown as HTMLElement,
+    canSetTempo: () => canTempo,
+    onPreviewBpm: (bpm) => previews.push(bpm),
+    onCommitBpm: (bpm) => committed.push(bpm),
+    nowMs: () => now,
+    setTimer: (fn) => {
+      scheduledFn = fn;
+      return nextTimerId++ as unknown as ReturnType<typeof setTimeout>;
+    },
+    clearTimer: () => {
+      scheduledFn = null;
+    },
+  });
+
+  // 4 steady taps at 500 ms intervals => 120 BPM
+  target.click();
+  assert.equal(classes.has('beat'), true);
+  now += 500;
+  target.click();
+  now += 500;
+  target.click();
+  now += 500;
+  target.click();
+
+  assert.deepEqual(previews, [120, 120]);
+  assert.deepEqual(committed, []);
+
+  // Timeout fires after reset threshold and commits averaged BPM
+  assert.ok(scheduledFn);
+  const fireTimer = scheduledFn as () => void;
+  scheduledFn = null;
+  fireTimer();
+  assert.deepEqual(committed, [120]);
+
+  // Revoking tempo permission while a tap-tempo timer is pending must block the delayed commit
+  now += 2000;
+  target.click();
+  now += 400;
+  target.click();
+  now += 400;
+  target.click();
+  assert.ok(scheduledFn);
+  canTempo = false;
+  const revokedTimer = scheduledFn as () => void;
+  scheduledFn = null;
+  revokedTimer();
+  assert.deepEqual(committed, [120], 'Delayed tap-tempo commit must be skipped once tempo editing is locked');
+
+  // Verify permission gating also blocks new taps
+  now += 2000;
+  target.click();
+  assert.equal(scheduledFn, null);
+
+  // Verify filterOutliers drops extreme spike
+  const out = filterOutliers([500, 502, 498, 501, 499, 1200]);
+  assert.ok(out.outliers.includes(1200));
+  assert.ok(!out.filtered.includes(1200));
+
+  binding.dispose();
+});
+
+test('JamTabController audio latency -/+ buttons step by 1 ms and clamp to -200..+200 ms', () => {
+  interface MockNode {
+    tag: string;
+    className: string;
+    type: string;
+    value: string;
+    min: string;
+    max: string;
+    step: string;
+    title: string;
+    hidden: boolean;
+    disabled: boolean;
+    checked: boolean;
+    readOnly: boolean;
+    maxLength: number;
+    placeholder: string;
+    playsInline: boolean;
+    muted: boolean;
+    accept: string;
+    textContent: string;
+    style: Record<string, string>;
+    dataset: Record<string, string>;
+    attributes: Record<string, string>;
+    children: MockNode[];
+    listeners: Map<string, Array<(ev: unknown) => void>>;
+    addEventListener(type: string, fn: (ev: unknown) => void): void;
+    appendChild(child: MockNode): MockNode;
+    append(...nodes: Array<MockNode | string>): void;
+    replaceChildren(...nodes: Array<MockNode | string>): void;
+    setAttribute(name: string, val: string): void;
+    click(): void;
+  }
+
+  const allNodes: MockNode[] = [];
+  const makeNode = (tag: string): MockNode => {
+    const node: MockNode = {
+      tag,
+      className: '',
+      type: '',
+      value: '',
+      min: '',
+      max: '',
+      step: '',
+      title: '',
+      hidden: false,
+      disabled: false,
+      checked: false,
+      readOnly: false,
+      maxLength: 0,
+      placeholder: '',
+      playsInline: false,
+      muted: false,
+      accept: '',
+      textContent: '',
+      style: {},
+      dataset: {},
+      attributes: {},
+      children: [],
+      listeners: new Map(),
+      addEventListener(type, fn) {
+        const list = this.listeners.get(type) ?? [];
+        list.push(fn);
+        this.listeners.set(type, list);
+      },
+      appendChild(child) {
+        this.children.push(child);
+        return child;
+      },
+      append(...nodes) {
+        for (const n of nodes) {
+          if (typeof n !== 'string') this.children.push(n);
+        }
+      },
+      replaceChildren(...nodes) {
+        this.children = nodes.filter((n): n is MockNode => typeof n !== 'string');
+      },
+      setAttribute(name, val) {
+        this.attributes[name] = val;
+      },
+      click() {
+        for (const fn of this.listeners.get('click') ?? []) fn({});
+      },
+    };
+    allNodes.push(node);
+    return node;
+  };
+
+  const mockDoc = {
+    createElement: (tag: string) => makeNode(tag),
+    createTextNode: (text: string) => text,
+  } as unknown as Document;
+
+  const container = makeNode('div');
+  const controller = new JamConnectController();
+  const observedLatency: number[] = [];
+
+  const tab = new JamTabController({
+    container: container as unknown as HTMLElement,
+    appType: 'jam303',
+    defaultDisplayName: 'Jam303',
+    controller,
+    doc: mockDoc,
+    callbacks: {
+      onStartHost: async () => {},
+      onStartGuest: async () => {},
+      onDisplayNameChanged: () => {},
+      onDisconnect: () => {},
+      onLatencyCompChanged: (ms) => {
+        observedLatency.push(ms);
+        controller.setAudioLatencyCompMs(ms);
+      },
+      onAssignMixer: () => {},
+      onRequestParamControl: () => {},
+      onRespondParamControl: () => {},
+      onRevokeParamControl: () => {},
+      getAudioMixerSource: () => null,
+    },
+  });
+
+  const decBtn = allNodes.find((n) => n.dataset.jcAction === 'latency-dec');
+  const incBtn = allNodes.find((n) => n.dataset.jcAction === 'latency-inc');
+  const slider = allNodes.find((n) => n.dataset.jcLatencySlider === 'true');
+  const valEl = allNodes.find((n) => n.className === 'jc-latency-val');
+
+  assert.ok(decBtn, 'JamTabController must render audio latency decrement button');
+  assert.ok(incBtn, 'JamTabController must render audio latency increment button');
+  assert.ok(slider, 'JamTabController must render audio latency slider');
+  assert.ok(valEl, 'JamTabController must render audio latency value readout');
+
+  incBtn.click();
+  assert.equal(slider.value, '1');
+  assert.equal(valEl.textContent, '+1 ms');
+  assert.equal(observedLatency.at(-1), 1);
+
+  decBtn.click();
+  decBtn.click();
+  assert.equal(slider.value, '-1');
+  assert.equal(valEl.textContent, '-1 ms');
+  assert.equal(observedLatency.at(-1), -1);
+
+  // Clamps at bounds
+  controller.setAudioLatencyCompMs(200);
+  incBtn.click();
+  assert.equal(slider.value, '200');
+  assert.equal(valEl.textContent, '+200 ms');
+
+  controller.setAudioLatencyCompMs(-200);
+  decBtn.click();
+  assert.equal(slider.value, '-200');
+  assert.equal(valEl.textContent, '-200 ms');
+
+  tab.dispose();
+});
+
+test('All JamConnect apps expose tap-tempo, +/- BPM buttons, deferred BPM text input, and latency steppers in HTML', () => {
+  for (const app of ['jam303', 'jam909', 'jamFM']) {
+    const html = readFileSync(
+      fileURLToPath(new URL(`../apps/${app}/index.html`, import.meta.url)),
+      'utf8',
+    );
+    assert.ok(html.includes('id="tempo-label"'), `${app} must expose tap-tempo #tempo-label`);
+    assert.ok(html.includes('id="tempo-dec"'), `${app} must expose #tempo-dec button`);
+    assert.ok(html.includes('id="tempo-inc"'), `${app} must expose #tempo-inc button`);
+    const tempoInputMatch = html.match(/<input[^>]*id="tempo-val"[^>]*>/);
+    assert.ok(tempoInputMatch, `${app} must expose #tempo-val input`);
+    assert.ok(
+      !tempoInputMatch[0].includes('readonly'),
+      `${app} #tempo-val must be directly editable without readonly`,
+    );
+    assert.ok(
+      !tempoInputMatch[0].includes('min=') && !tempoInputMatch[0].includes('max='),
+      `${app} #tempo-val must not enforce HTML min/max validation while typing`,
+    );
+  }
+
+  const breakzHtml = readFileSync(
+    fileURLToPath(new URL('../apps/jamBREAKZ/index.html', import.meta.url)),
+    'utf8',
+  );
+  const breakzBpmMatch = breakzHtml.match(/<input[^>]*id="bpm-input"[^>]*>/);
+  assert.ok(breakzBpmMatch, 'jamBREAKZ must expose #bpm-input');
+  assert.ok(
+    !breakzBpmMatch[0].includes('min=') && !breakzBpmMatch[0].includes('max='),
+    'jamBREAKZ #bpm-input must not enforce HTML min/max validation while typing',
+  );
+
+  const bassHtml = readFileSync(
+    fileURLToPath(new URL('../apps/jamBASS/index.html', import.meta.url)),
+    'utf8',
+  );
+  assert.ok(bassHtml.includes('id="btn-bpm-dec"'), 'jamBASS must expose #btn-bpm-dec');
+  assert.ok(bassHtml.includes('id="btn-bpm-inc"'), 'jamBASS must expose #btn-bpm-inc');
+  const bassBpmMatch = bassHtml.match(/<input[^>]*id="input-bpm-val"[^>]*>/);
+  assert.ok(bassBpmMatch, 'jamBASS must expose #input-bpm-val');
+  assert.ok(
+    !bassBpmMatch[0].includes('min=') && !bassBpmMatch[0].includes('max='),
+    'jamBASS #input-bpm-val must not enforce HTML min/max validation while typing',
+  );
+
+  const demoHtml = readFileSync(
+    fileURLToPath(new URL('../demo/index.html', import.meta.url)),
+    'utf8',
+  );
+  assert.ok(demoHtml.includes('id="latency-dec"'), 'demo must expose #latency-dec');
+  assert.ok(demoHtml.includes('id="latency-inc"'), 'demo must expose #latency-inc');
+
+  const modalSrc = readFileSync(
+    fileURLToPath(new URL('../src/jam-connect-modal.ts', import.meta.url)),
+    'utf8',
+  );
+  assert.ok(modalSrc.includes('id="jc-latency-dec"'), 'modal must expose #jc-latency-dec');
+  assert.ok(modalSrc.includes('id="jc-latency-inc"'), 'modal must expose #jc-latency-inc');
 });
 
 

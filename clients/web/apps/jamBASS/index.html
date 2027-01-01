@@ -280,6 +280,11 @@
             <div class="flex items-center gap-2">
               <span class="text-[10px] font-label uppercase tracking-wider text-oled-on-surface">BPM</span>
               <input id="input-bpm" type="range" min="60" max="180" step="1" value="142" class="w-24 sm:w-28" />
+              <div class="flex items-center gap-1 rounded bg-oled-surface border border-oled-outline px-1 py-0.5">
+                <button id="btn-bpm-dec" type="button" class="tactile-key-dark w-6 h-6 rounded text-xs font-mono font-bold text-oled-on-surface border border-oled-outline flex items-center justify-center cursor-pointer select-none" aria-label="Decrease tempo" title="Decrease tempo (-1 BPM)">-</button>
+                <input id="input-bpm-val" type="text" inputmode="numeric" autocomplete="off" spellcheck="false" aria-label="Tempo (BPM)" value="142" class="w-10 bg-transparent border-0 p-0 text-center font-mono text-xs font-bold text-oled-blue focus:ring-0 tabular-nums select-text" />
+                <button id="btn-bpm-inc" type="button" class="tactile-key-dark w-6 h-6 rounded text-xs font-mono font-bold text-oled-on-surface border border-oled-outline flex items-center justify-center cursor-pointer select-none" aria-label="Increase tempo" title="Increase tempo (+1 BPM)">+</button>
+              </div>
             </div>
 
             <div class="flex items-center gap-2 pl-3 border-l border-metal-gunmetal-border">
@@ -874,13 +879,17 @@
                 </select>
               </label>
             </div>
-            <label class="flex flex-col gap-1">
-              <span class="flex items-center gap-2 text-[11px] font-mono uppercase text-oled-on-surface">
+            <div class="flex flex-col gap-1">
+              <label for="latency-compensation" class="flex items-center gap-2 text-[11px] font-mono uppercase text-oled-on-surface">
                 MIDI LATENCY COMPENSATION:
                 <output id="latency-compensation-value" class="text-oled-blue font-bold">0</output> ms
-              </span>
-              <input type="range" id="latency-compensation" min="-100" max="100" value="0" step="1" class="w-full">
-            </label>
+              </label>
+              <div class="flex items-center gap-2">
+                <button id="latency-compensation-dec" type="button" class="tactile-key-dark w-7 h-7 rounded border border-oled-outline font-mono text-sm font-bold text-oled-on-surface flex items-center justify-center shrink-0 cursor-pointer select-none" aria-label="Decrease MIDI latency compensation" title="Decrease (-1 ms)">-</button>
+                <input type="range" id="latency-compensation" min="-100" max="100" value="0" step="1" class="flex-1 min-w-0">
+                <button id="latency-compensation-inc" type="button" class="tactile-key-dark w-7 h-7 rounded border border-oled-outline font-mono text-sm font-bold text-oled-on-surface flex items-center justify-center shrink-0 cursor-pointer select-none" aria-label="Increase MIDI latency compensation" title="Increase (+1 ms)">+</button>
+              </div>
+            </div>
           </div>
         </div>
       </section>

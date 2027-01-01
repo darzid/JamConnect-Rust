@@ -58,6 +58,8 @@ export interface HardwareMidiElements {
   outputDot?: HTMLElement | null;
   latencySlider?: HTMLInputElement | null;
   latencyOutput?: HTMLElement | null;
+  latencyDecBtn?: HTMLButtonElement | null;
+  latencyIncBtn?: HTMLButtonElement | null;
 }
 
 export interface HardwareMidiOptions {
@@ -135,6 +137,8 @@ export class HardwareMidiManager {
   private _outputDot: HTMLElement | null = null;
   private _latencySlider: HTMLInputElement | null = null;
   private _latencyOutput: HTMLElement | null = null;
+  private _latencyDecBtn: HTMLButtonElement | null = null;
+  private _latencyIncBtn: HTMLButtonElement | null = null;
 
   private _midiAccess: MidiAccessLike | null = null;
   private _activeInput: MidiInputLike | null = null;
@@ -158,6 +162,8 @@ export class HardwareMidiManager {
   private _onInputSelectChange: (() => void) | null = null;
   private _onOutputSelectChange: (() => void) | null = null;
   private _onLatencySliderInput: (() => void) | null = null;
+  private _onLatencyDecClick: (() => void) | null = null;
+  private _onLatencyIncClick: (() => void) | null = null;
   private _initialized = false;
 
   constructor(options: HardwareMidiOptions = {}) {
@@ -199,7 +205,8 @@ export class HardwareMidiManager {
   }
 
   set latencyCompensationMs(ms: number) {
-    const clamped = clampInt(ms, MIN_MIDI_LATENCY_MS, MAX_MIDI_LATENCY_MS);
+    const { min, max } = this._getLatencyBounds();
+    const clamped = clampInt(ms, min, max);
     this._latencyCompensationMs = clamped;
     if (this._latencySlider) {
       this._latencySlider.value = String(clamped);
@@ -207,6 +214,20 @@ export class HardwareMidiManager {
     if (this._latencyOutput) {
       this._latencyOutput.textContent = String(clamped);
     }
+  }
+
+  private _getLatencyBounds(): { min: number; max: number } {
+    const rawMin = this._latencySlider?.min;
+    const rawMax = this._latencySlider?.max;
+    const parsedMin = rawMin !== undefined && rawMin !== '' ? Number(rawMin) : Number.NaN;
+    const parsedMax = rawMax !== undefined && rawMax !== '' ? Number(rawMax) : Number.NaN;
+    const min = Number.isFinite(parsedMin)
+      ? Math.max(MIN_MIDI_LATENCY_MS, Math.round(parsedMin))
+      : MIN_MIDI_LATENCY_MS;
+    const max = Number.isFinite(parsedMax)
+      ? Math.min(MAX_MIDI_LATENCY_MS, Math.round(parsedMax))
+      : MAX_MIDI_LATENCY_MS;
+    return min <= max ? { min, max } : { min: MIN_MIDI_LATENCY_MS, max: MAX_MIDI_LATENCY_MS };
   }
 
   /** True while applying an incoming hardware MIDI event to prevent echo loops. */
@@ -244,27 +265,44 @@ export class HardwareMidiManager {
       explicit?.latencyOutput !== undefined
         ? explicit.latencyOutput
         : doc?.getElementById('latency-compensation-value') ?? null;
+    this._latencyDecBtn =
+      explicit?.latencyDecBtn !== undefined
+        ? explicit.latencyDecBtn
+        : (doc?.getElementById('latency-compensation-dec') as HTMLButtonElement | null) ?? null;
+    this._latencyIncBtn =
+      explicit?.latencyIncBtn !== undefined
+        ? explicit.latencyIncBtn
+        : (doc?.getElementById('latency-compensation-inc') as HTMLButtonElement | null) ?? null;
   }
 
   private _bindLatencySlider(): void {
-    if (!this._latencySlider) return;
-    const initial = Number(this._latencySlider.value);
-    this._latencyCompensationMs = Number.isFinite(initial)
-      ? clampInt(initial, MIN_MIDI_LATENCY_MS, MAX_MIDI_LATENCY_MS)
-      : 0;
-    if (this._latencyOutput) {
-      this._latencyOutput.textContent = String(this._latencyCompensationMs);
-    }
-    this._onLatencySliderInput = () => {
-      const val = Number(this._latencySlider?.value ?? 0);
-      this._latencyCompensationMs = Number.isFinite(val)
-        ? clampInt(val, MIN_MIDI_LATENCY_MS, MAX_MIDI_LATENCY_MS)
-        : 0;
+    if (this._latencySlider) {
+      const { min, max } = this._getLatencyBounds();
+      const initial = Number(this._latencySlider.value);
+      this._latencyCompensationMs = Number.isFinite(initial) ? clampInt(initial, min, max) : 0;
       if (this._latencyOutput) {
         this._latencyOutput.textContent = String(this._latencyCompensationMs);
       }
-    };
-    this._latencySlider.addEventListener('input', this._onLatencySliderInput);
+      this._onLatencySliderInput = () => {
+        const val = Number(this._latencySlider?.value ?? 0);
+        this.latencyCompensationMs = Number.isFinite(val) ? val : 0;
+      };
+      this._latencySlider.addEventListener('input', this._onLatencySliderInput);
+    }
+
+    if (this._latencyDecBtn) {
+      this._onLatencyDecClick = () => {
+        this.latencyCompensationMs = this._latencyCompensationMs - 1;
+      };
+      this._latencyDecBtn.addEventListener('click', this._onLatencyDecClick);
+    }
+
+    if (this._latencyIncBtn) {
+      this._onLatencyIncClick = () => {
+        this.latencyCompensationMs = this._latencyCompensationMs + 1;
+      };
+      this._latencyIncBtn.addEventListener('click', this._onLatencyIncClick);
+    }
   }
 
   /**
@@ -680,9 +718,17 @@ export class HardwareMidiManager {
     if (this._latencySlider && this._onLatencySliderInput) {
       this._latencySlider.removeEventListener('input', this._onLatencySliderInput);
     }
+    if (this._latencyDecBtn && this._onLatencyDecClick) {
+      this._latencyDecBtn.removeEventListener('click', this._onLatencyDecClick);
+    }
+    if (this._latencyIncBtn && this._onLatencyIncClick) {
+      this._latencyIncBtn.removeEventListener('click', this._onLatencyIncClick);
+    }
     this._onInputSelectChange = null;
     this._onOutputSelectChange = null;
     this._onLatencySliderInput = null;
+    this._onLatencyDecClick = null;
+    this._onLatencyIncClick = null;
   }
 
   private _runWithHardwareInputGuard(fn: () => void): void {
