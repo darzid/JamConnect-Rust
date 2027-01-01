@@ -108,10 +108,12 @@ function rampParam(param: JamBreakzParamLike | undefined, target: number, timeSe
   }
 }
 
+function shaperQuantSteps(crushAmt: number): number {
+  return crushAmt > 0.02 ? Math.max(3, Math.round(28 - crushAmt * 25)) : 0;
+}
+
 function shaperCacheKey(driveAmt: number, crushAmt: number): string {
-  const d = Math.round(Math.max(0, Math.min(1, driveAmt)) * 200);
-  const c = crushAmt > 0.02 ? Math.round(Math.max(0, Math.min(1, crushAmt)) * 200) : 0;
-  return `${d}:${c}`;
+  return `${driveAmt}:${shaperQuantSteps(crushAmt)}`;
 }
 
 /**
@@ -186,11 +188,13 @@ export class AudioGraph {
   private roomReverbReturn: JamBreakzGainNode | null = null;
   private roomReverbConnected = false;
   private roomReverbDisconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private targetRoomReverbMix: number;
 
   constructor(options: AudioGraphOptions) {
     this.state = options.state;
     this.tracks = options.tracks;
     this.callbacks = options.callbacks ?? {};
+    this.targetRoomReverbMix = this.state.masterReverbMix;
     this.trackBakeVersions = this.tracks.map(() => 0);
     this.trackActiveSources = this.tracks.map(() => new Set<JamBreakzActiveSource>());
     this.lastTrackHitDrawSec = this.tracks.map(() => -1);
@@ -281,7 +285,7 @@ export class AudioGraph {
     const samples = SHAPER_SAMPLES;
     const curve = new Float32Array(samples);
     const gain = 1 + driveAmt * 14;
-    const quantSteps = crushAmt > 0.02 ? Math.max(3, Math.round(28 - crushAmt * 25)) : 0;
+    const quantSteps = shaperQuantSteps(crushAmt);
     const denom = samples - 1;
 
     for (let i = 0; i < samples; i++) {
@@ -1127,14 +1131,16 @@ export class AudioGraph {
 
   private _setRoomReverbConnected(on: boolean): void {
     if (!this.roomReverbSendBus || !this.roomReverb) return;
-    if (on && !this.roomReverbConnected) {
+    if (on) {
       if (this.roomReverbDisconnectTimer !== null) {
         globalThis.clearTimeout(this.roomReverbDisconnectTimer);
         this.roomReverbDisconnectTimer = null;
       }
-      this.roomReverbSendBus.connect(this.roomReverb);
-      this.roomReverbConnected = true;
-    } else if (!on && this.roomReverbConnected) {
+      if (!this.roomReverbConnected) {
+        this.roomReverbSendBus.connect(this.roomReverb);
+        this.roomReverbConnected = true;
+      }
+    } else if (this.roomReverbConnected) {
       try {
         this.roomReverbSendBus.disconnect(this.roomReverb);
       } catch {
@@ -1145,6 +1151,7 @@ export class AudioGraph {
   }
 
   setMasterReverbMix(val: number): void {
+    this.targetRoomReverbMix = val;
     if (!this.roomReverbReturn) return;
     if (val > 0.001) {
       this._setRoomReverbConnected(true);
@@ -1156,7 +1163,7 @@ export class AudioGraph {
       }
       this.roomReverbDisconnectTimer = globalThis.setTimeout(() => {
         this.roomReverbDisconnectTimer = null;
-        if (this.state.masterReverbMix <= 0.001) {
+        if (this.targetRoomReverbMix <= 0.001) {
           this._setRoomReverbConnected(false);
         }
       }, 40);
@@ -1192,14 +1199,16 @@ export class AudioGraph {
 
   private _setMasterFilterConnected(on: boolean): void {
     if (!this.masterBus || !this.masterFilter) return;
-    if (on && !this.masterFilterConnected) {
+    if (on) {
       if (this.masterFilterDisconnectTimer !== null) {
         globalThis.clearTimeout(this.masterFilterDisconnectTimer);
         this.masterFilterDisconnectTimer = null;
       }
-      this.masterBus.connect(this.masterFilter);
-      this.masterFilterConnected = true;
-    } else if (!on && this.masterFilterConnected) {
+      if (!this.masterFilterConnected) {
+        this.masterBus.connect(this.masterFilter);
+        this.masterFilterConnected = true;
+      }
+    } else if (this.masterFilterConnected) {
       try {
         this.masterBus.disconnect(this.masterFilter);
       } catch {
@@ -1308,16 +1317,18 @@ export class AudioGraph {
     if (!this.fillVerbOut || !this.fillVerbDelay || !this.fillVerbDelayReturn || !this.masterDrive) {
       return;
     }
-    if (on && !this.fillVerbDelayConnected) {
+    if (on) {
       if (this.fillVerbDelayDisconnectTimer !== null) {
         globalThis.clearTimeout(this.fillVerbDelayDisconnectTimer);
         this.fillVerbDelayDisconnectTimer = null;
       }
-      this.fillVerbOut.connect(this.fillVerbDelay);
-      this.fillVerbDelay.connect(this.fillVerbDelayReturn);
-      this.fillVerbDelayReturn.connect(this.masterDrive);
-      this.fillVerbDelayConnected = true;
-    } else if (!on && this.fillVerbDelayConnected) {
+      if (!this.fillVerbDelayConnected) {
+        this.fillVerbOut.connect(this.fillVerbDelay);
+        this.fillVerbDelay.connect(this.fillVerbDelayReturn);
+        this.fillVerbDelayReturn.connect(this.masterDrive);
+        this.fillVerbDelayConnected = true;
+      }
+    } else if (this.fillVerbDelayConnected) {
       try {
         this.fillVerbOut.disconnect(this.fillVerbDelay);
         this.fillVerbDelay.disconnect?.(this.fillVerbDelayReturn);

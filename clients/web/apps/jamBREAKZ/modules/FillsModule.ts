@@ -25,9 +25,13 @@ export class FillsModule {
   private fillVerbRafId = 0;
   private fillVerbLastTs = 0;
   private fillVerbLastUpdateTs = 0;
+  private fillVerbStarting = false;
+  private fillVerbGen = 0;
   private fillFilterAutoRafId = 0;
   private fillFilterAutoLastTs = 0;
   private fillFilterAutoLastUpdateTs = 0;
+  private fillFilterAutoStarting = false;
+  private fillFilterAutoGen = 0;
 
   // Cached DOM references (populated once in init)
   private btnFillFilter: HTMLElement | null = null;
@@ -219,6 +223,7 @@ export class FillsModule {
 
   stopFillFilterAuto(restoreStart = true): void {
     const state = this.app.state;
+    this.fillFilterAutoGen += 1;
     state.fillFilterAutoOn = false;
     state.fillFilterAutoProgress = 0;
     if (this.fillFilterAutoRafId) {
@@ -273,8 +278,21 @@ export class FillsModule {
       this.app.showToast('Auto Filter disabled', 'on-amber');
       return;
     }
+    if (this.fillFilterAutoStarting) return;
 
-    await this.audio.ensureReady();
+    this.fillFilterAutoStarting = true;
+    const gen = ++this.fillFilterAutoGen;
+    try {
+      await this.audio.ensureReady();
+    } finally {
+      this.fillFilterAutoStarting = false;
+    }
+    if (gen !== this.fillFilterAutoGen || state.fillFilterAutoOn) return;
+
+    if (this.fillFilterAutoRafId) {
+      cancelAnimationFrame(this.fillFilterAutoRafId);
+      this.fillFilterAutoRafId = 0;
+    }
     state.fillFilterAutoStartSlider = this.fillFilterCutoffSlider
       ? Number(this.fillFilterCutoffSlider.value)
       : 670;
@@ -370,6 +388,7 @@ export class FillsModule {
 
   resetFillReverb(silent = false): void {
     const state = this.app.state;
+    this.fillVerbGen += 1;
     state.fillVerbRunning = false;
     state.fillVerbProgress = 0;
     if (this.fillVerbRafId) {
@@ -409,9 +428,21 @@ export class FillsModule {
   }
 
   async startFillReverbBuild(): Promise<void> {
+    if (this.fillVerbStarting) return;
     const state = this.app.state;
-    await this.audio.ensureFillReverbReady();
-    if (this.fillVerbRafId) cancelAnimationFrame(this.fillVerbRafId);
+    this.fillVerbStarting = true;
+    const gen = ++this.fillVerbGen;
+    try {
+      await this.audio.ensureFillReverbReady();
+    } finally {
+      this.fillVerbStarting = false;
+    }
+    if (gen !== this.fillVerbGen) return;
+
+    if (this.fillVerbRafId) {
+      cancelAnimationFrame(this.fillVerbRafId);
+      this.fillVerbRafId = 0;
+    }
     state.fillVerbRunning = true;
     state.fillVerbProgress = 0;
     const now = performance.now();

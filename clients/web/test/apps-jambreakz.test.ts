@@ -15,6 +15,7 @@ import {
   createInitialAppState,
   createInitialTracks,
 } from '../apps/jamBREAKZ/constants.ts';
+import { FillsModule } from '../apps/jamBREAKZ/modules/FillsModule.ts';
 import {
   DRUM_TO_MIDI_NOTE,
   JAMBREAKZ_FORMAT_VERSION,
@@ -364,6 +365,12 @@ test('JamBREAKZ index.html removes legacy deps and mounts unified JamSessionBrid
     'led must not animate box-shadow on every trigger pulse',
   );
   assert.ok(css.includes('.oled-seg.oled-seg-playing'), 'static OLED segment classes must exist');
+  assert.ok(
+    css.includes('.track-card.track-card-selected .track-card-title'),
+    'selected track title amber highlight must be defined in jam-breakz.css',
+  );
+  assert.ok(css.includes('.track-card-mute.is-muted'), 'muted track button style must be defined');
+  assert.ok(css.includes('.track-card-solo.is-solo'), 'solo track button style must be defined');
 });
 
 test('JamBREAKZ AudioGraph pre-configures context with disposeOld, lazy-builds fill reverbs, serializes bakes, caps voices, and coalesces hit draws', async () => {
@@ -788,12 +795,61 @@ test('JamBREAKZ AudioGraph pre-configures context with disposeOld, lazy-builds f
     graph.setFillFilterCutoff(1800);
     assert.equal(filterTypeSets, typeSetsBefore, 'setFillFilterCutoff must not reassign filter.type');
 
-    // 4. Shaper curve cache & deduplication skip redundant curve writes
+    // 4. Shaper curve cache & deduplication skip redundant curve writes without dropping small drive changes
     const track0Shaper = tracks[0].audioNodes!.shaper as unknown as MockWaveShaper;
     const setsBefore = track0Shaper.curveSetCount;
     graph.updateTrackShaper(0);
     assert.equal(track0Shaper.curveSetCount, setsBefore, 'Unchanged drive/crush must not rewrite curve');
-    assert.equal(graph.makeShaperCurve(0.25, 0.1), graph.makeShaperCurve(0.25, 0.1));
+    const c250 = graph.makeShaperCurve(0.25, 0);
+    const c251 = graph.makeShaperCurve(0.251, 0);
+    assert.equal(graph.makeShaperCurve(0.25, 0), c250, 'Identical drive/crush should hit cache');
+    assert.notEqual(c250, c251, 'Distinct drive values within 0.005 must not collide in cache');
+    assert.notEqual(c250[256], c251[256], 'Distinct drive values must produce distinct curve samples');
+
+    tracks[0].drive = 0.25;
+    tracks[0].crush = 0;
+    graph.updateTrackShaper(0);
+    const after250 = track0Shaper.curveSetCount;
+    tracks[0].drive = 0.251;
+    graph.updateTrackShaper(0);
+    assert.equal(
+      track0Shaper.curveSetCount,
+      after250 + 1,
+      'Small drive change (0.250 -> 0.251) must apply the updated shaper curve',
+    );
+    graph.updateTrackShaper(0);
+    assert.equal(
+      track0Shaper.curveSetCount,
+      after250 + 1,
+      'Repeating identical drive (0.251) must still skip redundant write',
+    );
+
+    // 4b. setMasterReverbMix(0) disconnects send even when state.masterReverbMix still holds the old value,
+    // and re-enabling within 40ms cancels the pending disconnect timer.
+    const roomReverbSendBus = (graph as unknown as { roomReverbSendBus: object }).roomReverbSendBus;
+    const roomReverb = (graph as unknown as { roomReverb: object }).roomReverb;
+    assert.equal(nodeConnections.get(roomReverbSendBus)?.has(roomReverb), true);
+    state.masterReverbMix = 0.3; // deliberately stale vs incoming 0
+    graph.setMasterReverbMix(0);
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    assert.equal(
+      nodeConnections.get(roomReverbSendBus)?.has(roomReverb) ?? false,
+      false,
+      'Room reverb send must disconnect when setMasterReverbMix(0) is called even if state is stale',
+    );
+
+    // Re-enable, then toggle 0 -> 0.5 within the 40ms grace window: timer must be cancelled
+    graph.setMasterReverbMix(0.4);
+    assert.equal(nodeConnections.get(roomReverbSendBus)?.has(roomReverb), true);
+    graph.setMasterReverbMix(0);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    graph.setMasterReverbMix(0.5);
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    assert.equal(
+      nodeConnections.get(roomReverbSendBus)?.has(roomReverb),
+      true,
+      'Re-enabling reverb before disconnect timer fires must cancel disconnect',
+    );
 
     // 5. Lazy reversed buffer builds only when a reversed hit is triggered
     graph.triggerTrackSample(0, 10.1, { reverse: true });
@@ -884,5 +940,79 @@ test('JamBREAKZ AudioGraph pre-configures context with disposeOld, lazy-builds f
     else (globalThis as { Tone?: unknown }).Tone = prevTone;
     if (prevOffline === undefined) delete (globalThis as { OfflineAudioContext?: unknown }).OfflineAudioContext;
     else (globalThis as { OfflineAudioContext?: unknown }).OfflineAudioContext = prevOffline;
+  }
+});
+
+test('FillsModule guards concurrent double-clicks on Auto Filter and 8-Beat Reverb Build against orphan animation loops', async () => {
+  const prevRaf = (globalThis as { requestAnimationFrame?: unknown }).requestAnimationFrame;
+  const prevCancelRaf = (globalThis as { cancelAnimationFrame?: unknown }).cancelAnimationFrame;
+
+  let nextRafId = 1;
+  const activeRafs = new Map<number, (ts: number) => void>();
+
+  (globalThis as { requestAnimationFrame?: unknown }).requestAnimationFrame = (
+    cb: (ts: number) => void,
+  ) => {
+    const id = nextRafId++;
+    activeRafs.set(id, cb);
+    return id;
+  };
+  (globalThis as { cancelAnimationFrame?: unknown }).cancelAnimationFrame = (id: number) => {
+    activeRafs.delete(id);
+  };
+
+  try {
+    let resolveReady!: (v: boolean) => void;
+    let resolveFillVerb!: () => void;
+    const state = createInitialAppState();
+    const mockAudio = {
+      ensureReady: () =>
+        new Promise<boolean>((resolve) => {
+          resolveReady = resolve;
+        }),
+      ensureFillReverbReady: () =>
+        new Promise<void>((resolve) => {
+          resolveFillVerb = resolve;
+        }),
+      applyFillFilter: () => {},
+      setFillFilterCutoff: () => {},
+      setFillFilterQ: () => {},
+      applyFillReverbProgress: () => {},
+      resetFillReverbAudio: () => {},
+    } as unknown as AudioGraph;
+
+    const fills = new FillsModule(
+      {
+        state,
+        showToast: () => {},
+        notifyParameterChanged: () => {},
+      },
+      mockAudio,
+    );
+
+    // Double-click Auto Filter while ensureReady() is still pending
+    const auto1 = fills.toggleFillFilterAuto(4);
+    const auto2 = fills.toggleFillFilterAuto(4);
+    resolveReady(true);
+    await Promise.all([auto1, auto2]);
+
+    assert.equal(activeRafs.size, 1, 'Double-click must schedule at most one Auto Filter animation loop');
+    fills.stopFillFilterAuto(true);
+    assert.equal(activeRafs.size, 0, 'A single stopFillFilterAuto must cancel the active loop');
+
+    // Double-click 8-Beat Reverb Build while ensureFillReverbReady() is still pending
+    const verb1 = fills.startFillReverbBuild();
+    const verb2 = fills.startFillReverbBuild();
+    resolveFillVerb();
+    await Promise.all([verb1, verb2]);
+
+    assert.equal(activeRafs.size, 1, 'Double-click must schedule at most one Reverb Build animation loop');
+    fills.resetFillReverb(true);
+    assert.equal(activeRafs.size, 0, 'A single resetFillReverb must cancel the active loop');
+  } finally {
+    if (prevRaf === undefined) delete (globalThis as { requestAnimationFrame?: unknown }).requestAnimationFrame;
+    else (globalThis as { requestAnimationFrame?: unknown }).requestAnimationFrame = prevRaf;
+    if (prevCancelRaf === undefined) delete (globalThis as { cancelAnimationFrame?: unknown }).cancelAnimationFrame;
+    else (globalThis as { cancelAnimationFrame?: unknown }).cancelAnimationFrame = prevCancelRaf;
   }
 });
