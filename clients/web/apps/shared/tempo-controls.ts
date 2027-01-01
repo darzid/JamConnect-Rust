@@ -240,7 +240,7 @@ export function bindTapTempo(options: BindTapTempoOptions): TapTempoBinding {
       clickIntervals = [];
       previousOutliers = [];
       timer = null;
-      if (averageBpm !== null) {
+      if (averageBpm !== null && (!canSetTempo || canSetTempo())) {
         onCommitBpm(averageBpm);
       }
     }, resetThresholdMs);

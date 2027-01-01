@@ -1365,8 +1365,21 @@ test('bindTapTempo computes outlier-filtered BPM from label taps and respects te
   fireTimer();
   assert.deepEqual(committed, [120]);
 
-  // Verify permission gating blocks taps
+  // Revoking tempo permission while a tap-tempo timer is pending must block the delayed commit
+  now += 2000;
+  target.click();
+  now += 400;
+  target.click();
+  now += 400;
+  target.click();
+  assert.ok(scheduledFn);
   canTempo = false;
+  const revokedTimer = scheduledFn as () => void;
+  scheduledFn = null;
+  revokedTimer();
+  assert.deepEqual(committed, [120], 'Delayed tap-tempo commit must be skipped once tempo editing is locked');
+
+  // Verify permission gating also blocks new taps
   now += 2000;
   target.click();
   assert.equal(scheduledFn, null);

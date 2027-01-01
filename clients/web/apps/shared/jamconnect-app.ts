@@ -602,6 +602,12 @@ export class JamConnectApp {
     if (this.tempoIncBtn) {
       this.tempoIncBtn.disabled = !this.hasTempoPermission;
     }
+    if (!this.hasTempoPermission) {
+      this._tapTempo?.reset();
+      if (this.tempoVal) {
+        this.tempoVal.value = String(Math.round(this.currentBpm));
+      }
+    }
 
     if (this.jamBadge) {
       if (state.role !== 'idle') {
