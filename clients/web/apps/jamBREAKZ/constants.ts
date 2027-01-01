@@ -75,7 +75,6 @@ export interface JamBreakzTrackMeta {
 
 export interface JamBreakzAudioNodes {
   nativeInput: GainNode;
-  input: JamBreakzGainNode;
   shaper: JamBreakzWaveShaperNode;
   vol: JamBreakzGainNode;
   delaySend: JamBreakzGainNode;

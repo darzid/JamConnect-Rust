@@ -7,6 +7,7 @@ export interface RotaryKnobOptions {
   min: number;
   max: number;
   value: number;
+  step?: number;
   log?: boolean;
   format?: (val: number) => string;
   color?: string;
@@ -16,6 +17,7 @@ export interface RotaryKnobOptions {
 export class RotaryKnob {
   private readonly min: number;
   private readonly max: number;
+  private readonly step: number | null;
   private readonly defaultValue: number;
   private currentVal: number;
   private readonly log: boolean;
@@ -24,12 +26,15 @@ export class RotaryKnob {
   private readonly onChange: ((val: number) => void) | null;
   private pointer: SVGLineElement | null = null;
   private valEl: HTMLSpanElement | null = null;
+  private renderRafId = 0;
+  private lastFormatted = '';
 
   constructor(container: HTMLElement, opts: RotaryKnobOptions) {
     this.min = opts.min;
     this.max = opts.max;
-    this.defaultValue = opts.value;
-    this.currentVal = opts.value;
+    this.step = typeof opts.step === 'number' && opts.step > 0 ? opts.step : null;
+    this.defaultValue = this._quantize(opts.value);
+    this.currentVal = this.defaultValue;
     this.log = Boolean(opts.log);
     this.format = opts.format ?? ((v) => v.toFixed(1));
     this.color = opts.color ?? '#FBBF24';
@@ -37,6 +42,40 @@ export class RotaryKnob {
 
     this._build(container, opts.label);
     this.render(this.currentVal);
+  }
+
+  private _quantize(v: number): number {
+    const clamped = Math.max(this.min, Math.min(this.max, v));
+    if (this.step !== null) {
+      const snapped = this.min + Math.round((clamped - this.min) / this.step) * this.step;
+      return Math.max(this.min, Math.min(this.max, snapped));
+    }
+    return clamped;
+  }
+
+  private _scheduleRender(): void {
+    if (this.renderRafId) return;
+    if (typeof requestAnimationFrame !== 'function') {
+      this._applyDom();
+      return;
+    }
+    this.renderRafId = requestAnimationFrame(() => {
+      this.renderRafId = 0;
+      this._applyDom();
+    });
+  }
+
+  private _applyDom(): void {
+    const norm = this._valToNorm(this.currentVal);
+    const angle = -135 + norm * 270;
+    this.pointer?.setAttribute('transform', `rotate(${angle.toFixed(2)} 24 24)`);
+    if (this.valEl) {
+      const text = this.format(this.currentVal);
+      if (text !== this.lastFormatted) {
+        this.lastFormatted = text;
+        this.valEl.textContent = text;
+      }
+    }
   }
 
   private _build(container: HTMLElement, label: string): void {
@@ -105,8 +144,10 @@ export class RotaryKnob {
       if (!dragging) return;
       const dy = startY - e.clientY;
       const nextNorm = Math.max(0, Math.min(1, startNorm + dy / 130));
-      const nextVal = this._normToVal(nextNorm);
-      this.render(nextVal);
+      const nextVal = this._quantize(this._normToVal(nextNorm));
+      if (Math.abs(nextVal - this.currentVal) < 1e-6) return;
+      this.currentVal = nextVal;
+      this._scheduleRender();
       if (this.onChange) this.onChange(nextVal);
     });
 
@@ -117,6 +158,7 @@ export class RotaryKnob {
     svg.addEventListener('pointercancel', stopDrag);
 
     svg.addEventListener('dblclick', () => {
+      if (Math.abs(this.defaultValue - this.currentVal) < 1e-6) return;
       this.render(this.defaultValue);
       if (this.onChange) this.onChange(this.defaultValue);
     });
@@ -139,11 +181,12 @@ export class RotaryKnob {
   }
 
   render(v: number): void {
-    this.currentVal = Math.max(this.min, Math.min(this.max, v));
-    const norm = this._valToNorm(this.currentVal);
-    const angle = -135 + norm * 270;
-    this.pointer?.setAttribute('transform', `rotate(${angle} 24 24)`);
-    if (this.valEl) this.valEl.textContent = this.format(this.currentVal);
+    this.currentVal = this._quantize(v);
+    if (this.renderRafId && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.renderRafId);
+      this.renderRafId = 0;
+    }
+    this._applyDom();
   }
 
   setValue(v: number): void {

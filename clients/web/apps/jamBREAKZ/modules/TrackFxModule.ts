@@ -22,6 +22,11 @@ export class TrackFxModule {
   private readonly app: TrackFxHostApp;
   private readonly audio: AudioGraph;
   private readonly knobControllers: Partial<Record<TrackFxKnobKey, RotaryKnob>> = {};
+  private selectedTrackBadge: HTMLElement | null = null;
+  private trackLenVal: HTMLElement | null = null;
+  private revLed: HTMLElement | null = null;
+  private readonly masterValEls: Record<string, HTMLElement | null> = {};
+  private readonly masterRangeEls: Record<string, HTMLInputElement | null> = {};
 
   constructor(app: TrackFxHostApp, audio: AudioGraph) {
     this.app = app;
@@ -29,10 +34,39 @@ export class TrackFxModule {
   }
 
   init(): void {
+    this._cacheDomRefs();
     this.buildKnobs();
     this.sync();
     this.syncMasterBusUI();
     this.bindEvents();
+  }
+
+  private _cacheDomRefs(): void {
+    this.selectedTrackBadge = document.getElementById('selected-track-badge');
+    this.trackLenVal = document.getElementById('track-len-val');
+    this.revLed = document.getElementById('rev-led');
+    for (const id of [
+      'master-delay-fb',
+      'master-reverb-mix',
+      'master-punch',
+      'master-comp-knee',
+      'master-comp-ratio',
+      'master-comp-attack',
+      'master-comp-release',
+    ]) {
+      this.masterRangeEls[id] = document.getElementById(id) as HTMLInputElement | null;
+    }
+    for (const id of [
+      'master-delay-val',
+      'master-reverb-val',
+      'master-punch-val',
+      'master-comp-knee-val',
+      'master-comp-ratio-val',
+      'master-comp-attack-val',
+      'master-comp-release-val',
+    ]) {
+      this.masterValEls[id] = document.getElementById(id);
+    }
   }
 
   buildKnobs(): void {
@@ -46,11 +80,12 @@ export class TrackFxModule {
     };
 
     this.knobControllers.pitch = new RotaryKnob(container, {
-      label: 'PITCH', min: -12, max: 12, value: tr.pitch,
+      label: 'PITCH', min: -12, max: 12, value: tr.pitch, step: 1,
       format: (v) => `${v >= 0 ? '+' : ''}${Math.round(v)}st`,
       onChange: (v) => {
         const idx = this.app.state.selectedTrack;
         const rounded = Math.round(v);
+        if (this.app.tracks[idx].pitch === rounded) return;
         this.app.tracks[idx].pitch = rounded;
         notifyTrackParam(idx, 'pitch', rounded);
       },
@@ -119,11 +154,9 @@ export class TrackFxModule {
   sync(): void {
     const idx = this.app.state.selectedTrack;
     const tr = this.app.tracks[idx];
-    const badge = document.getElementById('selected-track-badge');
-    const lenVal = document.getElementById('track-len-val');
 
-    if (badge) badge.textContent = `T${idx + 1}: ${tr.name}`;
-    if (lenVal) lenVal.textContent = String(tr.length);
+    if (this.selectedTrackBadge) this.selectedTrackBadge.textContent = `T${idx + 1}: ${tr.name}`;
+    if (this.trackLenVal) this.trackLenVal.textContent = String(tr.length);
 
     this.updateTrackRevUI();
 
@@ -135,8 +168,7 @@ export class TrackFxModule {
 
   updateTrackRevUI(): void {
     const tr = this.app.tracks[this.app.state.selectedTrack];
-    const led = document.getElementById('rev-led');
-    if (led) led.className = tr.reverse ? 'led on-amber' : 'led';
+    this.revLed?.classList.toggle('on-amber', tr.reverse);
   }
 
   syncMasterBusUI(): void {
@@ -145,12 +177,12 @@ export class TrackFxModule {
     const punchPct = Math.round(this.app.state.masterPunch * 100);
 
     const setRange = (id: string, val: number): void => {
-      const el = document.getElementById(id) as HTMLInputElement | null;
+      const el = this.masterRangeEls[id];
       if (el) el.value = String(val);
     };
     const setText = (id: string, text: string): void => {
-      const el = document.getElementById(id);
-      if (el) el.textContent = text;
+      const el = this.masterValEls[id];
+      if (el && el.textContent !== text) el.textContent = text;
     };
 
     setRange('master-delay-fb', fbPct);
@@ -199,64 +231,64 @@ export class TrackFxModule {
       this.app.sendTrackNote(idx, 0.95);
     });
 
-    document.getElementById('master-delay-fb')?.addEventListener('input', (e) => {
+    this.masterRangeEls['master-delay-fb']?.addEventListener('input', (e) => {
       const val = Number((e.target as HTMLInputElement).value);
       this.app.state.masterDelayFb = val / 100;
-      const lbl = document.getElementById('master-delay-val');
+      const lbl = this.masterValEls['master-delay-val'];
       if (lbl) lbl.textContent = `${val}%`;
       this.audio.setMasterDelayFb(this.app.state.masterDelayFb);
       this.app.notifyParameterChanged('master.delayFb', this.app.state.masterDelayFb);
     });
 
-    document.getElementById('master-reverb-mix')?.addEventListener('input', (e) => {
+    this.masterRangeEls['master-reverb-mix']?.addEventListener('input', (e) => {
       const val = Number((e.target as HTMLInputElement).value);
       this.app.state.masterReverbMix = val / 100;
-      const lbl = document.getElementById('master-reverb-val');
+      const lbl = this.masterValEls['master-reverb-val'];
       if (lbl) lbl.textContent = `${val}%`;
       this.audio.setMasterReverbMix(this.app.state.masterReverbMix);
       this.app.notifyParameterChanged('master.reverbMix', this.app.state.masterReverbMix);
     });
 
-    document.getElementById('master-punch')?.addEventListener('input', (e) => {
+    this.masterRangeEls['master-punch']?.addEventListener('input', (e) => {
       const val = Number((e.target as HTMLInputElement).value);
       this.app.state.masterPunch = val / 100;
-      const lbl = document.getElementById('master-punch-val');
+      const lbl = this.masterValEls['master-punch-val'];
       if (lbl) lbl.textContent = `${val}%`;
       this.audio.setMasterPunch(this.app.state.masterPunch);
       this.app.notifyParameterChanged('master.punch', this.app.state.masterPunch);
     });
 
-    document.getElementById('master-comp-knee')?.addEventListener('input', (e) => {
+    this.masterRangeEls['master-comp-knee']?.addEventListener('input', (e) => {
       const val = Number((e.target as HTMLInputElement).value);
       this.app.state.masterCompKnee = val;
-      const lbl = document.getElementById('master-comp-knee-val');
+      const lbl = this.masterValEls['master-comp-knee-val'];
       if (lbl) lbl.textContent = `${val}`;
       this.audio.setMasterCompKnee(val);
       this.app.notifyParameterChanged('master.compKnee', val);
     });
 
-    document.getElementById('master-comp-ratio')?.addEventListener('input', (e) => {
+    this.masterRangeEls['master-comp-ratio']?.addEventListener('input', (e) => {
       const val = Number((e.target as HTMLInputElement).value);
       this.app.state.masterCompRatio = val;
-      const lbl = document.getElementById('master-comp-ratio-val');
+      const lbl = this.masterValEls['master-comp-ratio-val'];
       if (lbl) lbl.textContent = `${val}`;
       this.audio.setMasterCompRatio(val);
       this.app.notifyParameterChanged('master.compRatio', val);
     });
 
-    document.getElementById('master-comp-attack')?.addEventListener('input', (e) => {
+    this.masterRangeEls['master-comp-attack']?.addEventListener('input', (e) => {
       const val = Number((e.target as HTMLInputElement).value);
       this.app.state.masterCompAttack = val;
-      const lbl = document.getElementById('master-comp-attack-val');
+      const lbl = this.masterValEls['master-comp-attack-val'];
       if (lbl) lbl.textContent = `${val}`;
       this.audio.setMasterCompAttack(val);
       this.app.notifyParameterChanged('master.compAttack', val);
     });
 
-    document.getElementById('master-comp-release')?.addEventListener('input', (e) => {
+    this.masterRangeEls['master-comp-release']?.addEventListener('input', (e) => {
       const val = Number((e.target as HTMLInputElement).value);
       this.app.state.masterCompRelease = val;
-      const lbl = document.getElementById('master-comp-release-val');
+      const lbl = this.masterValEls['master-comp-release-val'];
       if (lbl) lbl.textContent = `${val}`;
       this.audio.setMasterCompRelease(val);
       this.app.notifyParameterChanged('master.compRelease', val);

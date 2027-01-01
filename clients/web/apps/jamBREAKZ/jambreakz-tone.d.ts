@@ -22,6 +22,7 @@ export interface JamBreakzFilterNode extends ToneAudioNodeLike {
   frequency: JamBreakzParamLike;
   Q: JamBreakzParamLike;
   chain(...nodes: unknown[]): this;
+  disconnect?(destination?: unknown): this;
 }
 
 export interface JamBreakzReverbNode extends ToneAudioNodeLike {
@@ -30,6 +31,7 @@ export interface JamBreakzReverbNode extends ToneAudioNodeLike {
   decay: number;
   wet: JamBreakzParamLike;
   chain(...nodes: unknown[]): this;
+  disconnect?(destination?: unknown): this;
 }
 
 export interface JamBreakzPingPongDelayNode extends ToneAudioNodeLike {
@@ -37,6 +39,7 @@ export interface JamBreakzPingPongDelayNode extends ToneAudioNodeLike {
   feedback: JamBreakzParamLike;
   wet: JamBreakzParamLike;
   chain(...nodes: unknown[]): this;
+  disconnect?(destination?: unknown): this;
 }
 
 export interface JamBreakzWaveShaperNode extends ToneAudioNodeLike {

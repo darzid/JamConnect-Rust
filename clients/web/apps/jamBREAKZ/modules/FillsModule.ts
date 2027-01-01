@@ -13,6 +13,8 @@ export interface FillsHostApp {
   notifyParameterChanged(parameterId: string, value: unknown): void;
 }
 
+export const FILL_SWEEP_FRAME_INTERVAL_MS = 1000 / 30;
+
 /**
  * Module 04: Performance Fills (Master Filter, Auto Filter, All-Channel Rolls & 8-Beat Reverb Build)
  */
@@ -22,8 +24,49 @@ export class FillsModule {
 
   private fillVerbRafId = 0;
   private fillVerbLastTs = 0;
+  private fillVerbLastUpdateTs = 0;
   private fillFilterAutoRafId = 0;
   private fillFilterAutoLastTs = 0;
+  private fillFilterAutoLastUpdateTs = 0;
+
+  // Cached DOM references (populated once in init)
+  private btnFillFilter: HTMLElement | null = null;
+  private btnFillFilterTextNode: ChildNode | null = null;
+  private fillFilterLed: HTMLElement | null = null;
+  private ffModeBtns: HTMLElement[] = [];
+  private fillFilterCutoffSlider: HTMLInputElement | null = null;
+  private fillFilterCutoffVal: HTMLElement | null = null;
+  private fillFilterQSlider: HTMLInputElement | null = null;
+  private fillFilterQVal: HTMLElement | null = null;
+  private fillFilterAutoIndicator: HTMLElement | null = null;
+  private fillFilterStepVal: HTMLElement | null = null;
+  private btnFillFilterAuto4: HTMLElement | null = null;
+  private btnFillFilterAuto8: HTMLElement | null = null;
+  private fillFilterAutoLed: HTMLElement | null = null;
+  private fillFilterStepLeds: HTMLElement[] = [];
+
+  private btnAllRollHold: HTMLElement | null = null;
+  private allRollHoldLed: HTMLElement | null = null;
+  private btnAllRollLatch: HTMLElement | null = null;
+  private allRollLatchLed: HTMLElement | null = null;
+  private allRollStatus: HTMLElement | null = null;
+  private rollRateBtns: HTMLElement[] = [];
+
+  private fillVerbRoomVal: HTMLElement | null = null;
+  private fillVerbBeatVal: HTMLElement | null = null;
+  private fillVerbLed: HTMLElement | null = null;
+  private btnFillVerbStart: HTMLElement | null = null;
+  private fillVerbWetSlider: HTMLInputElement | null = null;
+  private fillVerbWetVal: HTMLElement | null = null;
+  private fillBeatLeds: HTMLElement[] = [];
+
+  // Dirty-check caches for animation loops
+  private lastFilterCutoffStr = '';
+  private lastFilterSliderStr = '';
+  private lastFilterStepsDone = -1;
+  private lastFilterTotalSteps = -1;
+  private lastVerbRoomStr = '';
+  private lastVerbBeatsDone = -1;
 
   constructor(app: FillsHostApp, audio: AudioGraph) {
     this.app = app;
@@ -34,8 +77,44 @@ export class FillsModule {
   }
 
   init(): void {
+    this._cacheDomRefs();
     this.sync();
     this.bindEvents();
+  }
+
+  private _cacheDomRefs(): void {
+    this.btnFillFilter = document.getElementById('btn-fill-filter');
+    this.btnFillFilterTextNode =
+      this.btnFillFilter && this.btnFillFilter.childNodes.length > 0
+        ? this.btnFillFilter.childNodes[this.btnFillFilter.childNodes.length - 1]
+        : null;
+    this.fillFilterLed = document.getElementById('fill-filter-led');
+    this.ffModeBtns = Array.from(document.querySelectorAll<HTMLElement>('.ffmode-btn'));
+    this.fillFilterCutoffSlider = document.getElementById('fill-filter-cutoff') as HTMLInputElement | null;
+    this.fillFilterCutoffVal = document.getElementById('fill-filter-cutoff-val');
+    this.fillFilterQSlider = document.getElementById('fill-filter-q') as HTMLInputElement | null;
+    this.fillFilterQVal = document.getElementById('fill-filter-q-val');
+    this.fillFilterAutoIndicator = document.getElementById('fill-filter-auto-indicator');
+    this.fillFilterStepVal = document.getElementById('fill-filter-step-val');
+    this.btnFillFilterAuto4 = document.getElementById('btn-fill-filter-auto4');
+    this.btnFillFilterAuto8 = document.getElementById('btn-fill-filter-auto8');
+    this.fillFilterAutoLed = document.getElementById('fill-filter-auto-led');
+    this.fillFilterStepLeds = Array.from(document.querySelectorAll<HTMLElement>('.fill-filter-step-led'));
+
+    this.btnAllRollHold = document.getElementById('btn-all-roll-hold');
+    this.allRollHoldLed = document.getElementById('all-roll-hold-led');
+    this.btnAllRollLatch = document.getElementById('btn-all-roll-latch');
+    this.allRollLatchLed = document.getElementById('all-roll-latch-led');
+    this.allRollStatus = document.getElementById('all-roll-status');
+    this.rollRateBtns = Array.from(document.querySelectorAll<HTMLElement>('.roll-rate-btn'));
+
+    this.fillVerbRoomVal = document.getElementById('fill-verb-room-val');
+    this.fillVerbBeatVal = document.getElementById('fill-verb-beat-val');
+    this.fillVerbLed = document.getElementById('fill-verb-led');
+    this.btnFillVerbStart = document.getElementById('btn-fill-verb-start');
+    this.fillVerbWetSlider = document.getElementById('fill-verb-wet') as HTMLInputElement | null;
+    this.fillVerbWetVal = document.getElementById('fill-verb-wet-val');
+    this.fillBeatLeds = Array.from(document.querySelectorAll<HTMLElement>('.fill-beat-led'));
   }
 
   sync(): void {
@@ -51,32 +130,65 @@ export class FillsModule {
 
   syncFillFilterUI(): void {
     const state = this.app.state;
-    const btn = document.getElementById('btn-fill-filter');
-    const led = document.getElementById('fill-filter-led');
-    if (btn && led) {
-      btn.classList.toggle('hw-btn-amber', state.fillFilterOn);
-      const lastNode = btn.childNodes[btn.childNodes.length - 1];
-      if (lastNode) {
-        lastNode.textContent = state.fillFilterOn ? ' ACTIVE' : ' BYPASS';
+    if (this.btnFillFilter && this.fillFilterLed) {
+      this.btnFillFilter.classList.toggle('hw-btn-amber', state.fillFilterOn);
+      const nextLabel = state.fillFilterOn ? ' ACTIVE' : ' BYPASS';
+      if (this.btnFillFilterTextNode && this.btnFillFilterTextNode.textContent !== nextLabel) {
+        this.btnFillFilterTextNode.textContent = nextLabel;
       }
-      led.className = state.fillFilterOn ? 'led on-amber' : 'led';
+      this.fillFilterLed.classList.toggle('on-amber', state.fillFilterOn);
     }
-    document.querySelectorAll<HTMLElement>('.ffmode-btn').forEach((b) => {
+    for (const b of this.ffModeBtns) {
       const active = b.dataset.ffmode === state.fillFilterMode;
-      b.className = active
-        ? 'ffmode-btn px-2 py-0.5 rounded font-mono-tech text-[10px] bg-amber-500 text-zinc-950 font-bold cursor-pointer'
-        : 'ffmode-btn px-2 py-0.5 rounded font-mono-tech text-[10px] bg-zinc-800 text-zinc-400 cursor-pointer';
-    });
-    const cutSlider = document.getElementById('fill-filter-cutoff') as HTMLInputElement | null;
-    if (cutSlider && !state.fillFilterAutoOn) {
-      cutSlider.value = String(logFreqToSlider(state.fillFilterCutoff));
+      b.classList.toggle('ffmode-active', active);
     }
-    const cutVal = document.getElementById('fill-filter-cutoff-val');
-    if (cutVal) cutVal.textContent = formatHz(state.fillFilterCutoff);
-    const qSlider = document.getElementById('fill-filter-q') as HTMLInputElement | null;
-    if (qSlider) qSlider.value = String(state.fillFilterQ);
-    const qVal = document.getElementById('fill-filter-q-val');
-    if (qVal) qVal.textContent = state.fillFilterQ.toFixed(1);
+    if (this.fillFilterCutoffSlider && !state.fillFilterAutoOn) {
+      const sliderStr = String(logFreqToSlider(state.fillFilterCutoff));
+      if (this.lastFilterSliderStr !== sliderStr) {
+        this.lastFilterSliderStr = sliderStr;
+        this.fillFilterCutoffSlider.value = sliderStr;
+      }
+    }
+    const cutoffStr = formatHz(state.fillFilterCutoff);
+    if (this.fillFilterCutoffVal && this.lastFilterCutoffStr !== cutoffStr) {
+      this.lastFilterCutoffStr = cutoffStr;
+      this.fillFilterCutoffVal.textContent = cutoffStr;
+    }
+    if (this.fillFilterQSlider) {
+      const qStr = String(state.fillFilterQ);
+      if (this.fillFilterQSlider.value !== qStr) this.fillFilterQSlider.value = qStr;
+    }
+    if (this.fillFilterQVal) {
+      const qLabel = state.fillFilterQ.toFixed(1);
+      if (this.fillFilterQVal.textContent !== qLabel) this.fillFilterQVal.textContent = qLabel;
+    }
+  }
+
+  private _updateFillFilterCutoffReadout(sliderVal: number, cutoffHz: number): void {
+    const sliderStr = String(Math.round(sliderVal));
+    if (this.fillFilterCutoffSlider && this.lastFilterSliderStr !== sliderStr) {
+      this.lastFilterSliderStr = sliderStr;
+      this.fillFilterCutoffSlider.value = sliderStr;
+    }
+    const cutoffStr = formatHz(cutoffHz);
+    if (this.fillFilterCutoffVal && this.lastFilterCutoffStr !== cutoffStr) {
+      this.lastFilterCutoffStr = cutoffStr;
+      this.fillFilterCutoffVal.textContent = cutoffStr;
+    }
+  }
+
+  private _updateFillFilterAutoStepLeds(stepsDone: number, totalSteps: number): void {
+    if (stepsDone === this.lastFilterStepsDone && totalSteps === this.lastFilterTotalSteps) {
+      return;
+    }
+    this.lastFilterStepsDone = stepsDone;
+    this.lastFilterTotalSteps = totalSteps;
+    if (this.fillFilterStepVal) {
+      this.fillFilterStepVal.textContent = `${stepsDone} / ${totalSteps} STEPS`;
+    }
+    for (let idx = 0; idx < this.fillFilterStepLeds.length; idx++) {
+      this.fillFilterStepLeds[idx].classList.toggle('on-amber', idx < stepsDone);
+    }
   }
 
   updateFillFilterAutoUI(progress: number): void {
@@ -87,27 +199,22 @@ export class FillsModule {
       ? Math.min(totalSteps, Math.floor(currentProgress * totalSteps) + 1)
       : 0;
 
-    const indicator = document.getElementById('fill-filter-auto-indicator');
-    const stepVal = document.getElementById('fill-filter-step-val');
-    const auto4Btn = document.getElementById('btn-fill-filter-auto4');
-    const auto8Btn = document.getElementById('btn-fill-filter-auto8');
-    const autoLed = document.getElementById('fill-filter-auto-led');
-
-    if (indicator) indicator.classList.toggle('hidden', !state.fillFilterAutoOn);
-    if (stepVal) stepVal.textContent = `${stepsDone} / ${totalSteps} STEPS`;
-    if (auto4Btn) {
-      const active4 = state.fillFilterAutoOn && state.fillFilterAutoSteps === 4;
-      auto4Btn.classList.toggle('hw-btn-amber', active4);
+    this.fillFilterAutoIndicator?.classList.toggle('hidden', !state.fillFilterAutoOn);
+    if (this.btnFillFilterAuto4) {
+      this.btnFillFilterAuto4.classList.toggle(
+        'hw-btn-amber',
+        state.fillFilterAutoOn && state.fillFilterAutoSteps === 4,
+      );
     }
-    if (auto8Btn) {
-      const active8 = state.fillFilterAutoOn && state.fillFilterAutoSteps === 8;
-      auto8Btn.classList.toggle('hw-btn-amber', active8);
+    if (this.btnFillFilterAuto8) {
+      this.btnFillFilterAuto8.classList.toggle(
+        'hw-btn-amber',
+        state.fillFilterAutoOn && state.fillFilterAutoSteps === 8,
+      );
     }
-    if (autoLed) autoLed.className = state.fillFilterAutoOn ? 'led on-red' : 'led';
+    this.fillFilterAutoLed?.classList.toggle('on-red', state.fillFilterAutoOn);
 
-    document.querySelectorAll<HTMLElement>('.fill-filter-step-led').forEach((el, idx) => {
-      el.className = idx < stepsDone ? 'led fill-filter-step-led on-amber' : 'led fill-filter-step-led';
-    });
+    this._updateFillFilterAutoStepLeds(stepsDone, totalSteps);
   }
 
   stopFillFilterAuto(restoreStart = true): void {
@@ -119,10 +226,9 @@ export class FillsModule {
       this.fillFilterAutoRafId = 0;
     }
     if (restoreStart) {
-      const slider = document.getElementById('fill-filter-cutoff') as HTMLInputElement | null;
-      if (slider) slider.value = String(Math.round(state.fillFilterAutoStartSlider));
       state.fillFilterCutoff = sliderToLogFreq(state.fillFilterAutoStartSlider);
       state.fillFilterOn = false;
+      this._updateFillFilterCutoffReadout(state.fillFilterAutoStartSlider, state.fillFilterCutoff);
       this.syncFillFilterUI();
       this.audio.applyFillFilter();
     }
@@ -139,20 +245,22 @@ export class FillsModule {
     const sweepSec = totalSteps * (60 / Math.max(70, state.bpm));
     state.fillFilterAutoProgress = Math.min(1, state.fillFilterAutoProgress + dtSec / sweepSec);
 
-    const startVal = state.fillFilterAutoStartSlider;
-    const curSliderVal = startVal + (1000 - startVal) * state.fillFilterAutoProgress;
-    const slider = document.getElementById('fill-filter-cutoff') as HTMLInputElement | null;
-    if (slider) slider.value = String(Math.round(curSliderVal));
-
-    state.fillFilterCutoff = sliderToLogFreq(curSliderVal);
-    this.syncFillFilterUI();
-    this.audio.applyFillFilter();
-    this.updateFillFilterAutoUI(state.fillFilterAutoProgress);
-
     if (state.fillFilterAutoProgress >= 1) {
       this.stopFillFilterAuto(true);
       this.app.showToast(`Auto Filter ${totalSteps}-step sweep complete!`, 'on-mint');
       return;
+    }
+
+    if (ts - this.fillFilterAutoLastUpdateTs >= FILL_SWEEP_FRAME_INTERVAL_MS) {
+      this.fillFilterAutoLastUpdateTs = ts;
+      const startVal = state.fillFilterAutoStartSlider;
+      const curSliderVal = startVal + (1000 - startVal) * state.fillFilterAutoProgress;
+      state.fillFilterCutoff = sliderToLogFreq(curSliderVal);
+      this.audio.setFillFilterCutoff(state.fillFilterCutoff);
+
+      const stepsDone = Math.min(totalSteps, Math.floor(state.fillFilterAutoProgress * totalSteps) + 1);
+      this._updateFillFilterCutoffReadout(curSliderVal, state.fillFilterCutoff);
+      this._updateFillFilterAutoStepLeds(stepsDone, totalSteps);
     }
 
     this.fillFilterAutoRafId = requestAnimationFrame(this._stepFillFilterAuto);
@@ -167,13 +275,16 @@ export class FillsModule {
     }
 
     await this.audio.ensureReady();
-    const slider = document.getElementById('fill-filter-cutoff') as HTMLInputElement | null;
-    state.fillFilterAutoStartSlider = slider ? Number(slider.value) : 670;
+    state.fillFilterAutoStartSlider = this.fillFilterCutoffSlider
+      ? Number(this.fillFilterCutoffSlider.value)
+      : 670;
     state.fillFilterAutoSteps = steps;
     state.fillFilterOn = true;
     state.fillFilterAutoOn = true;
     state.fillFilterAutoProgress = 0;
-    this.fillFilterAutoLastTs = performance.now();
+    const now = performance.now();
+    this.fillFilterAutoLastTs = now;
+    this.fillFilterAutoLastUpdateTs = 0;
 
     this.syncFillFilterUI();
     this.audio.applyFillFilter();
@@ -189,25 +300,21 @@ export class FillsModule {
   syncAllRollUI(): void {
     const state = this.app.state;
     const active = state.allRollHold || state.allRollLatch;
-    const holdBtn = document.getElementById('btn-all-roll-hold');
-    const holdLed = document.getElementById('all-roll-hold-led');
-    const latchBtn = document.getElementById('btn-all-roll-latch');
-    const latchLed = document.getElementById('all-roll-latch-led');
-    const status = document.getElementById('all-roll-status');
 
-    if (holdBtn) holdBtn.classList.toggle('pressed', state.allRollHold);
-    if (holdLed) holdLed.className = state.allRollHold ? 'led on-cyan' : 'led';
-    if (latchBtn) latchBtn.classList.toggle('hw-btn-amber', state.allRollLatch);
-    if (latchLed) latchLed.className = state.allRollLatch ? 'led on-amber' : 'led';
-    if (status) {
-      status.textContent = active ? 'ROLLING' : 'IDLE';
-      status.className = active
-        ? 'font-mono-tech text-[9px] px-1.5 py-0.5 rounded bg-cyan-500/20 text-cyan-300 border border-cyan-500/40'
-        : 'font-mono-tech text-[9px] px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-400';
+    this.btnAllRollHold?.classList.toggle('pressed', state.allRollHold);
+    this.allRollHoldLed?.classList.toggle('on-cyan', state.allRollHold);
+    this.btnAllRollLatch?.classList.toggle('hw-btn-amber', state.allRollLatch);
+    this.allRollLatchLed?.classList.toggle('on-amber', state.allRollLatch);
+    if (this.allRollStatus) {
+      const nextText = active ? 'ROLLING' : 'IDLE';
+      if (this.allRollStatus.textContent !== nextText) {
+        this.allRollStatus.textContent = nextText;
+      }
+      this.allRollStatus.classList.toggle('all-roll-active', active);
     }
-    document.querySelectorAll<HTMLElement>('.roll-rate-btn').forEach((b) => {
+    for (const b of this.rollRateBtns) {
       b.classList.toggle('hw-btn-amber', Number(b.dataset.roll) === state.allRollRate);
-    });
+    }
   }
 
   releaseHoldRoll(): void {
@@ -221,32 +328,44 @@ export class FillsModule {
   // 3. 8-Beat Expanding Master Reverb
   // ---------------------------------------------------------------------------
 
+  private _updateFillReverbProgressDOM(progress: number, beatsDone: number): void {
+    const roomStr = `${(0.45 + progress * 6.05).toFixed(1)}s ROOM`;
+    if (this.fillVerbRoomVal && this.lastVerbRoomStr !== roomStr) {
+      this.lastVerbRoomStr = roomStr;
+      this.fillVerbRoomVal.textContent = roomStr;
+    }
+    if (beatsDone !== this.lastVerbBeatsDone) {
+      this.lastVerbBeatsDone = beatsDone;
+      if (this.fillVerbBeatVal) {
+        this.fillVerbBeatVal.textContent = `${beatsDone} / 8 BEATS`;
+      }
+      for (let idx = 0; idx < this.fillBeatLeds.length; idx++) {
+        this.fillBeatLeds[idx].classList.toggle('on-cyan', idx < beatsDone);
+      }
+    }
+  }
+
   updateFillReverbUI(progress: number): void {
     const state = this.app.state;
     const currentProgress = Math.max(0, Math.min(1, progress));
     const beatsDone = state.fillVerbRunning ? Math.min(8, Math.floor(currentProgress * 8) + 1) : 0;
-    const roomSec = (0.45 + currentProgress * 6.05).toFixed(1);
 
-    const roomEl = document.getElementById('fill-verb-room-val');
-    const beatEl = document.getElementById('fill-verb-beat-val');
-    const ledEl = document.getElementById('fill-verb-led');
-    const startBtn = document.getElementById('btn-fill-verb-start');
-    const wetSlider = document.getElementById('fill-verb-wet') as HTMLInputElement | null;
-    const wetVal = document.getElementById('fill-verb-wet-val');
-
-    if (roomEl) roomEl.textContent = `${roomSec}s ROOM`;
-    if (beatEl) beatEl.textContent = `${beatsDone} / 8 BEATS`;
-    if (ledEl) ledEl.className = state.fillVerbRunning ? 'led on-red' : 'led';
-    if (startBtn) {
-      startBtn.classList.toggle('hw-btn-red', state.fillVerbRunning);
-      startBtn.classList.toggle('hw-btn-amber', !state.fillVerbRunning);
+    this.fillVerbLed?.classList.toggle('on-red', state.fillVerbRunning);
+    if (this.btnFillVerbStart) {
+      this.btnFillVerbStart.classList.toggle('hw-btn-red', state.fillVerbRunning);
+      this.btnFillVerbStart.classList.toggle('hw-btn-amber', !state.fillVerbRunning);
     }
-    if (wetSlider) wetSlider.value = String(Math.round(state.fillVerbMaxWet * 100));
-    if (wetVal) wetVal.textContent = `${Math.round(state.fillVerbMaxWet * 100)}%`;
+    const wetPct = Math.round(state.fillVerbMaxWet * 100);
+    if (this.fillVerbWetSlider) {
+      const wetStr = String(wetPct);
+      if (this.fillVerbWetSlider.value !== wetStr) this.fillVerbWetSlider.value = wetStr;
+    }
+    if (this.fillVerbWetVal) {
+      const wetLbl = `${wetPct}%`;
+      if (this.fillVerbWetVal.textContent !== wetLbl) this.fillVerbWetVal.textContent = wetLbl;
+    }
 
-    document.querySelectorAll<HTMLElement>('.fill-beat-led').forEach((el, idx) => {
-      el.className = idx < beatsDone ? 'led fill-beat-led on-cyan' : 'led fill-beat-led';
-    });
+    this._updateFillReverbProgressDOM(currentProgress, beatsDone);
   }
 
   resetFillReverb(silent = false): void {
@@ -271,16 +390,19 @@ export class FillsModule {
     const eightBeatsSec = 8 * (60 / Math.max(70, state.bpm));
     state.fillVerbProgress = Math.min(1, state.fillVerbProgress + dtSec / eightBeatsSec);
 
-    const currentProgress = Math.max(0, Math.min(1, state.fillVerbProgress));
-    const beatsDone = state.fillVerbRunning ? Math.min(8, Math.floor(currentProgress * 8) + 1) : 0;
-
-    this.audio.applyFillReverbProgress(state.fillVerbProgress, beatsDone);
-    this.updateFillReverbUI(state.fillVerbProgress);
-
     if (state.fillVerbProgress >= 1) {
       this.resetFillReverb(true);
       this.app.showToast('8-Beat Reverb Build complete!', 'on-mint');
       return;
+    }
+
+    if (ts - this.fillVerbLastUpdateTs >= FILL_SWEEP_FRAME_INTERVAL_MS) {
+      this.fillVerbLastUpdateTs = ts;
+      const currentProgress = Math.max(0, Math.min(1, state.fillVerbProgress));
+      const beatsDone = Math.min(8, Math.floor(currentProgress * 8) + 1);
+
+      this.audio.applyFillReverbProgress(currentProgress, beatsDone);
+      this._updateFillReverbProgressDOM(currentProgress, beatsDone);
     }
 
     this.fillVerbRafId = requestAnimationFrame(this._stepFillReverbBuild);
@@ -288,11 +410,13 @@ export class FillsModule {
 
   async startFillReverbBuild(): Promise<void> {
     const state = this.app.state;
-    await this.audio.ensureReady();
+    await this.audio.ensureFillReverbReady();
     if (this.fillVerbRafId) cancelAnimationFrame(this.fillVerbRafId);
     state.fillVerbRunning = true;
     state.fillVerbProgress = 0;
-    this.fillVerbLastTs = performance.now();
+    const now = performance.now();
+    this.fillVerbLastTs = now;
+    this.fillVerbLastUpdateTs = 0;
     this.audio.applyFillReverbProgress(0, 0);
     this.updateFillReverbUI(0);
     this.fillVerbRafId = requestAnimationFrame(this._stepFillReverbBuild);
@@ -307,7 +431,7 @@ export class FillsModule {
     const state = this.app.state;
 
     // 1. Master Mix Filter & Auto Filter
-    document.getElementById('btn-fill-filter')?.addEventListener('click', async () => {
+    this.btnFillFilter?.addEventListener('click', async () => {
       state.fillFilterOn = !state.fillFilterOn;
       if (!state.fillFilterOn && state.fillFilterAutoOn) {
         this.stopFillFilterAuto(true);
@@ -318,7 +442,7 @@ export class FillsModule {
       this.app.notifyParameterChanged('master.fillFilterOn', state.fillFilterOn);
     });
 
-    document.querySelectorAll<HTMLElement>('.ffmode-btn').forEach((btn) => {
+    for (const btn of this.ffModeBtns) {
       btn.addEventListener('click', () => {
         const mode = btn.dataset.ffmode as JamBreakzFilterMode | undefined;
         if (!mode) return;
@@ -327,70 +451,72 @@ export class FillsModule {
         this.audio.applyFillFilter();
         this.app.notifyParameterChanged('master.fillFilterMode', mode);
       });
-    });
+    }
 
-    document.getElementById('fill-filter-cutoff')?.addEventListener('input', (e) => {
+    this.fillFilterCutoffSlider?.addEventListener('input', (e) => {
       if (state.fillFilterAutoOn) {
         this.stopFillFilterAuto(false);
       }
-      state.fillFilterCutoff = sliderToLogFreq(Number((e.target as HTMLInputElement).value));
-      this.syncFillFilterUI();
-      this.audio.applyFillFilter();
+      const rawVal = Number((e.target as HTMLInputElement).value);
+      state.fillFilterCutoff = sliderToLogFreq(rawVal);
+      this._updateFillFilterCutoffReadout(rawVal, state.fillFilterCutoff);
+      this.audio.setFillFilterCutoff(state.fillFilterCutoff);
       this.app.notifyParameterChanged('master.fillFilterCutoff', state.fillFilterCutoff);
     });
 
-    document.getElementById('fill-filter-q')?.addEventListener('input', (e) => {
+    this.fillFilterQSlider?.addEventListener('input', (e) => {
       state.fillFilterQ = Number((e.target as HTMLInputElement).value);
-      this.syncFillFilterUI();
-      this.audio.applyFillFilter();
+      if (this.fillFilterQVal) {
+        this.fillFilterQVal.textContent = state.fillFilterQ.toFixed(1);
+      }
+      this.audio.setFillFilterQ(state.fillFilterQ);
       this.app.notifyParameterChanged('master.fillFilterQ', state.fillFilterQ);
     });
 
-    document.getElementById('btn-fill-filter-auto4')?.addEventListener('click', () => {
+    this.btnFillFilterAuto4?.addEventListener('click', () => {
       void this.toggleFillFilterAuto(4);
     });
 
-    document.getElementById('btn-fill-filter-auto8')?.addEventListener('click', () => {
+    this.btnFillFilterAuto8?.addEventListener('click', () => {
       void this.toggleFillFilterAuto(8);
     });
 
     // 2. All-Channel Rolls
-    document.querySelectorAll<HTMLElement>('.roll-rate-btn').forEach((btn) => {
+    for (const btn of this.rollRateBtns) {
       btn.addEventListener('click', () => {
         state.allRollRate = Number(btn.dataset.roll);
         this.syncAllRollUI();
         this.app.notifyParameterChanged('master.allRollRate', String(state.allRollRate));
       });
-    });
+    }
 
-    document.getElementById('btn-all-roll-hold')?.addEventListener('pointerdown', (e) => {
+    this.btnAllRollHold?.addEventListener('pointerdown', (e) => {
       e.preventDefault();
       state.allRollHold = true;
       this.syncAllRollUI();
     });
 
-    document.getElementById('btn-all-roll-latch')?.addEventListener('click', () => {
+    this.btnAllRollLatch?.addEventListener('click', () => {
       state.allRollLatch = !state.allRollLatch;
       this.syncAllRollUI();
     });
 
     // 3. 8-Beat Master Reverb Build
-    document.getElementById('fill-verb-wet')?.addEventListener('input', (e) => {
+    this.fillVerbWetSlider?.addEventListener('input', (e) => {
       const val = Number((e.target as HTMLInputElement).value);
       state.fillVerbMaxWet = val / 100;
 
       const currentProgress = Math.max(0, Math.min(1, state.fillVerbProgress));
       const beatsDone = state.fillVerbRunning ? Math.min(8, Math.floor(currentProgress * 8) + 1) : 0;
 
-      const wetVal = document.getElementById('fill-verb-wet-val');
-      if (wetVal) wetVal.textContent = `${val}%`;
+      if (this.fillVerbWetVal) this.fillVerbWetVal.textContent = `${val}%`;
       if (state.fillVerbRunning) {
         this.audio.applyFillReverbProgress(state.fillVerbProgress, beatsDone);
       }
       this.app.notifyParameterChanged('master.fillVerbMaxWet', state.fillVerbMaxWet);
     });
 
-    document.getElementById('btn-fill-verb-start')?.addEventListener('click', () => {
+    this.btnFillVerbStart?.addEventListener('click', () => {
       void this.startFillReverbBuild();
     });
 
